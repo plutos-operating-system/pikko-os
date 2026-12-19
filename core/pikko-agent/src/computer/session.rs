@@ -1504,7 +1504,7 @@ impl Session {
             // True as the first wait began: so already (it changed since
             // the model looked), not the student's step. Their press can't
             // be. On a later round it is their change, made between rounds.
-            Ok(WaitOutcome::True { after_ms: 0 }) if !theirs && asked == 1 => {
+            Ok(WaitOutcome::True { after_ms: 0, .. }) if !theirs && asked == 1 => {
                 self.log(show_me::SHOW_ME_ALREADY.into());
             }
             Ok(WaitOutcome::True { .. }) => {

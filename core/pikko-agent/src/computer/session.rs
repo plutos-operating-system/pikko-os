@@ -1015,7 +1015,8 @@ impl Session {
                 n
             }
         };
-        self.lap.redact = t.elapsed();
+        // The crop counts as reading, not as writing the turn.
+        self.lap.redact = t.elapsed().saturating_sub(crop_read);
         self.lap.screen_bytes = screen;
 
         let window = self.window.take();

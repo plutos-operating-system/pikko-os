@@ -337,6 +337,8 @@ async fn bench_log_holds_no_screen_text() {
                         "settle_reads",
                         "settle_read_ms",
                         "settle_changes",
+                        "idle_wake_ms",
+                        "idle_stable_ms",
                         "prompt_tokens",
                         "screen_bytes",
                         "picture",
@@ -586,6 +588,8 @@ fn jsonl_sink_appends_one_line_per_step_and_is_private() {
         settle_reads: 4,
         settle_read_ms: 120.5,
         settle_changes: 1,
+        idle_wake_ms: Some(170.5),
+        idle_stable_ms: None,
         prompt_tokens: Some(321),
         screen_bytes: 77,
         picture: false,
@@ -599,7 +603,7 @@ fn jsonl_sink_appends_one_line_per_step_and_is_private() {
         got[0],
         json!({"path":"pap","task":"list-150","run":1,"step":3,"read_ms":1.5,"redact_ms":0.25,
                "model_ms":640.0,"act_ms":4.0,"settle_ms":180.0,"settle_reads":4,"settle_read_ms":120.5,
-               "settle_changes":1,"prompt_tokens":321,
+               "settle_changes":1,"idle_wake_ms":170.5,"idle_stable_ms":null,"prompt_tokens":321,
                "screen_bytes":77,"picture":false,"fallback":"guessed_point"})
     );
     let back: StepTiming = serde_json::from_value(got[1].clone()).unwrap();

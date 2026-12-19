@@ -1206,7 +1206,10 @@ mod tests {
         assert!(matches!(
             rec.take()[..],
             [Frame {
-                body: Body::Settle(pb::Settle { busy: true }),
+                body: Body::Settle(pb::Settle {
+                    busy: true,
+                    test_sent_unix_us: None
+                }),
                 ..
             }]
         ));

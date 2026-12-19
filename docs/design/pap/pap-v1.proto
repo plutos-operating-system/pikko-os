@@ -500,6 +500,10 @@ message TextDelta {
 // network call) or idle.
 message Settle {
   bool busy = 1;
+  // Test builds only (the stage 4 benchmark): when the provider sent this
+  // idle frame, in microseconds since the Unix epoch. Only the benchmark's
+  // log reads it; providers leave it out.
+  optional uint64 test_sent_unix_us = 2;
 }
 
 // Frame kind 1, for a carrier with no hello of its own (plutos_agent_v1 has

@@ -325,6 +325,11 @@ struct Lap {
     settle_reads: u32,
     settle_read: Duration,
     settle_changes: u32,
+    /// When this step's action began (wall clock, Unix microseconds), and
+    /// the stage 4 benchmark's times from an app's idle frame after it.
+    act_began_us: Option<u64>,
+    idle_wake: Option<Duration>,
+    idle_stable: Option<Duration>,
     tokens: Option<u64>,
     screen_bytes: usize,
     picture: bool,
@@ -345,12 +350,23 @@ impl Lap {
             settle_reads: 0,
             settle_read: Duration::ZERO,
             settle_changes: 0,
+            act_began_us: None,
+            idle_wake: None,
+            idle_stable: None,
             tokens: None,
             screen_bytes: 0,
             picture: false,
             open: false,
         }
     }
+}
+
+/// Now on the wall clock, in microseconds since the Unix epoch (the clock
+/// the apps' idle stamps use).
+fn unix_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 /// The text-first loop (Task 5): agentd's copy of the helper's desktop
@@ -629,6 +645,7 @@ impl Session {
             self.acted = false;
             self.wait_for = None;
             self.fallback = None;
+            self.lap.act_began_us = Some(unix_us());
             self.check_and_act(deps, yes.action, &elements, &agreed, now)
                 .await?;
             self.lap.act = t.elapsed();
@@ -1050,6 +1067,7 @@ impl Session {
         self.wait_for = None;
         self.fallback = None;
         let t = Instant::now();
+        self.lap.act_began_us = Some(unix_us());
         self.act_on_reply(deps, reply, &elements, now).await?;
         self.lap.act = t.elapsed();
         if std::mem::take(&mut self.acted) && self.state == SessionState::Running {
@@ -1244,6 +1262,19 @@ impl Session {
         let out = deps.helper.pap_wait(cond, timeout).await;
         self.lap.settle_reads += 1;
         self.lap.settle_read += t.elapsed();
+        // Stage 4's wait-for latency: an app's idle frame since the action
+        // began (a test build's stamp) to this wake.
+        if let Ok(WaitOutcome::True {
+            idle: Some(mark), ..
+        }) = &out
+            && self.lap.act_began_us.is_some_and(|a| mark.at_us >= a)
+        {
+            let woke = unix_us();
+            self.lap.idle_wake = Some(Duration::from_micros(woke.saturating_sub(mark.at_us)));
+            self.lap.idle_stable = mark
+                .stable_ms
+                .map(|ms| Duration::from_millis(u64::from(ms)));
+        }
         if theirs {
             // The helper's NeedsYou is on the bar: agentd's goes up again.
             self.bar = None;
@@ -2220,6 +2251,8 @@ fn timing(deps: &SessionDeps, step: u32, lap: &Lap, fallback: Option<Fallback>) 
         settle_reads: lap.settle_reads,
         settle_read_ms: ms(lap.settle_read),
         settle_changes: lap.settle_changes,
+        idle_wake_ms: lap.idle_wake.map(ms),
+        idle_stable_ms: lap.idle_stable.map(ms),
         prompt_tokens: lap.tokens,
         screen_bytes: lap.screen_bytes as u64,
         picture: lap.picture,

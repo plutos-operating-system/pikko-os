@@ -224,7 +224,8 @@ sleeping and looking again.
 - **Text delta:** an insert or delete range inside one node's value, so
   typing in a long essay doesn't resend the essay.
 - **Settle:** the app reports busy or idle for the surface. A page load, a
-  save or a network call sets busy.
+  save or a network call sets busy. In test builds an idle frame also says
+  when it was sent (`test_sent_unix_us`), for the stage 4 benchmark only.
 
 ### What agentd subscribes to
 

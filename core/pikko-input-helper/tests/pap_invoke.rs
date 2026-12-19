@@ -1603,7 +1603,10 @@ async fn done_waits_until_the_apps_tree_shows_it() {
             Taken::Applied(_)
         ));
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let f = w.provider.frame(Body::Settle(pb::Settle { busy: false }));
+        let f = w.provider.frame(Body::Settle(pb::Settle {
+            busy: false,
+            test_sent_unix_us: None,
+        }));
         assert!(matches!(
             native.lock().unwrap().get_mut(1).unwrap().take(&f),
             Taken::Applied(_)

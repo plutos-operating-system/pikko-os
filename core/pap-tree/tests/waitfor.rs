@@ -46,7 +46,14 @@ fn nothing(seq: u64) -> Frame {
 }
 
 fn settle(seq: u64, busy: bool) -> Frame {
-    frame(seq, seq - 1, Body::Settle(pb::Settle { busy }))
+    frame(
+        seq,
+        seq - 1,
+        Body::Settle(pb::Settle {
+            busy,
+            test_sent_unix_us: None,
+        }),
+    )
 }
 
 fn activated(seq: u64, node: u64, by_user: bool) -> Frame {
@@ -194,7 +201,10 @@ fn settled_needs_idle_and_no_frames_for_ms() {
     );
     assert_eq!(
         w.check(&m, t0 + ms(250)),
-        Some(WaitOutcome::True { after_ms: 250 })
+        Some(WaitOutcome::True {
+            after_ms: 250,
+            idle: None
+        })
     );
     // Woken once.
     assert_eq!(w.check(&m, t0 + ms(300)), None);
@@ -209,7 +219,10 @@ fn settled_needs_idle_and_no_frames_for_ms() {
     assert_eq!(w.check(&m, t0 + ms(1100)), None, "idle just now");
     assert_eq!(
         w.check(&m, t0 + ms(1250)),
-        Some(WaitOutcome::True { after_ms: 1250 })
+        Some(WaitOutcome::True {
+            after_ms: 1250,
+            idle: None
+        })
     );
 
     // A busy node holding the window counts as busy too.
@@ -257,7 +270,10 @@ fn busy_frame_resets_settle_timer() {
     assert_eq!(w.check(&m, t0 + ms(599)), None);
     assert_eq!(
         w.check(&m, t0 + ms(600)),
-        Some(WaitOutcome::True { after_ms: 600 })
+        Some(WaitOutcome::True {
+            after_ms: 600,
+            idle: None
+        })
     );
 }
 
@@ -288,7 +304,10 @@ fn pressed_matches_activated_by_user_only() {
     );
     assert_eq!(
         w.check(&gone, t0 + ms(30)),
-        Some(WaitOutcome::True { after_ms: 30 })
+        Some(WaitOutcome::True {
+            after_ms: 30,
+            idle: None
+        })
     );
 
     // By id, as the outline names a node without a key.
@@ -397,7 +416,11 @@ fn node_value_exists_and_gone_read_the_mirror() {
 #[test]
 fn wait_outcome_wire_shape_is_fixed() {
     assert_eq!(
-        serde_json::to_string(&WaitOutcome::True { after_ms: 12 }).unwrap(),
+        serde_json::to_string(&WaitOutcome::True {
+            after_ms: 12,
+            idle: None
+        })
+        .unwrap(),
         r#"{"true":{"after_ms":12}}"#
     );
     assert_eq!(

@@ -983,4 +983,13 @@ impl WaitView for LiveView<'_> {
         }
         h.finish()
     }
+
+    /// The newest test-stamped idle frame of the apps this wait reads (the
+    /// stage 4 benchmark; test builds of apps only).
+    fn idle_stamp(&self) -> Option<u64> {
+        self.scope(None)
+            .iter()
+            .filter_map(|(_, s)| s.mirror.idle_stamp())
+            .max()
+    }
 }

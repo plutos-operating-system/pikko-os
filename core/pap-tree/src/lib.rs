@@ -39,7 +39,7 @@ pub use risk::{
 };
 pub use roles::{is_control, role_name};
 pub use waitfor::{
-    CANT_WAIT, Cond, Found, StateWord, WaitOutcome, WaitView, Waiter, parse, ref_id,
+    CANT_WAIT, Cond, Found, IdleMark, StateWord, WaitOutcome, WaitView, Waiter, parse, ref_id,
 };
 
 /// A mirror (or a pending snapshot) holds at most this many nodes. A frame

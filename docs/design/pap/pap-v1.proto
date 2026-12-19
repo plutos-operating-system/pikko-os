@@ -500,9 +500,9 @@ message TextDelta {
 // network call) or idle.
 message Settle {
   bool busy = 1;
-  // Test builds only (the stage 4 benchmark): when the provider sent this
-  // idle frame, in microseconds since the Unix epoch. Only the benchmark's
-  // log reads it; providers leave it out.
+  // Test builds only (the stage 4 benchmark, ADR-0038): when the provider
+  // sent this idle frame, in microseconds since the Unix epoch. Providers
+  // MUST NOT set it; consumers ignore it outside test builds.
   optional uint64 test_sent_unix_us = 2;
 }
 

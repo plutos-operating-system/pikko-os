@@ -181,8 +181,9 @@ The bench log has one line per step (`computer::bench::StepTiming`):
   step's action began, the time from its idle frame to agentd waking from
   the wait, and from that frame to the screen's last change before it
   settled (null when the frame came before the wait began). Only test builds
-  of apps stamp their idle frames, so both are null with any other app, and
-  on the practice pages.
+  of apps stamp their idle frames, and only test builds of the helper and
+  agentd use the stamp (ADR-0038), so both are null anywhere else, and on
+  the practice pages.
 - **screen_bytes:** what the step sent about the screen. On the screenshot
   path, that is the PNG and the element list. On the PAP path, it is the
   outline or diff text, plus any picture.
@@ -255,7 +256,7 @@ the last picture it was shown: practice-app text only, for debugging a script.
 | Bytes per step | Mean `screen_bytes` |
 | Laptop cost (working) | CPU as % of one core (ticks over time), mean and peak RSS, and wakeups per second, while sessions ran |
 | Laptop cost (idle) | The same, with no session. A helper seen and then gone is "not running"; one never found is no data |
-| Wait-for latency (stage 4) | The PAP path's settles. Those an app's stamped idle frame came in: idle to awake (`idle_wake_ms`), idle to stable (`idle_stable_ms`) and their settle time, as medians and 95th percentiles (nearest rank). The others, where the helper looked again: their settle time. The gain is the second settle's median over the first's. Report only |
+| Wait-for latency (stage 4) | The PAP path's settles in three groups: an app's stamped idle frame came during the wait (idle to awake, `idle_wake_ms`; idle to stable, `idle_stable_ms`; the settle), or after the action but before the wait (idle to awake and the settle), or not at all, where the helper looked again (the settle). Medians and 95th percentiles by nearest rank; under 20 values the largest in place of the 95th. The groups may be different apps, so no ratio is drawn. Report only |
 
 **Targets**
 

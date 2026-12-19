@@ -94,7 +94,9 @@ pub struct Mirror {
     need_snapshot: bool,
     busy: bool,
     /// The last `Settle` frame's test stamp, when it said idle (test builds
-    /// of a provider only; the stage 4 benchmark).
+    /// of a provider only; the stage 4 benchmark). Kept as data: only the
+    /// helper's wait passes it on, and only when built with test hooks
+    /// (ADR-0038).
     idle_stamp: Option<u64>,
     /// The stream's string table (consumer side).
     strings: StringTable,

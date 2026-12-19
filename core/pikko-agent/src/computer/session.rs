@@ -1263,10 +1263,12 @@ impl Session {
         self.lap.settle_reads += 1;
         self.lap.settle_read += t.elapsed();
         // Stage 4's wait-for latency: an app's idle frame since the action
-        // began (a test build's stamp) to this wake.
-        if let Ok(WaitOutcome::True {
-            idle: Some(mark), ..
-        }) = &out
+        // began (a test build's stamp) to this wake. Test builds only: a
+        // shipped agentd never uses a stamp (ADR-0038).
+        if cfg!(feature = "test-hooks")
+            && let Ok(WaitOutcome::True {
+                idle: Some(mark), ..
+            }) = &out
             && self.lap.act_began_us.is_some_and(|a| mark.at_us >= a)
         {
             let woke = unix_us();

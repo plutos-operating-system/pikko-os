@@ -37,14 +37,18 @@ How each row is worked out (see README.md):
   helper the sampler never found is no data; one it saw and then lost
   ("gone") was not running.
 
-- Wait-for latency (stage 4, Task 30): the PAP path's settles, split by
-  whether an app said idle after the step's action began. Test builds of
-  apps stamp their idle frames (Settle.test_sent_unix_us), and agentd logs
+- Wait-for latency (stage 4, Task 30): the PAP path's settles, in three
+  groups. Test builds of apps stamp their idle frames
+  (Settle.test_sent_unix_us), and test builds of the helper and agentd log
   idle_wake_ms (from that frame to agentd waking from its wait) and
   idle_stable_ms (from it to the screen's last change before it settled,
-  when it came during the wait). A settle with no such frame is the helper
-  looking again: apps read through the accessibility bridge, or an app
-  that was never busy. Medians and 95th percentiles, by nearest rank.
+  when it came during the wait). An idle frame during the wait gives the
+  wait-for latency itself; one after the step's action began but before
+  the wait gives the act's tail plus the whole wait. A settle with no such
+  frame is the helper looking again: apps read through the accessibility
+  bridge, or an app that was never busy. The groups may be different apps,
+  so no ratio is drawn. Medians and 95th percentiles by nearest rank; under
+  20 values, the largest in place of the 95th.
 
 Rows a stage needs that this harness doesn't measure yet are placeholders:
 every cell says "placeholder" and the result names the task that will
@@ -513,47 +517,60 @@ def pct(xs, q):
 
 
 def wait_numbers(d):
-    """The PAP path's settles (steps that waited), split by whether an app
-    said idle after the step's action began (`told`) or the helper looked
-    again (`looked`)."""
-    told, looked = [], []
+    """The PAP path's settles (steps that waited), in three groups: an app's
+    stamped idle frame came during the wait (`inside`, idle_stable_ms set),
+    after the step's action began but before the wait (`before`), or not at
+    all, so the helper looked again (`looked`)."""
+    inside, before, looked = [], [], []
     for (path, _, _, _), s in d["steps"].items():
         if path != "pap" or not s["settle_reads"]:
             continue
-        (told if s["idle_wake_ms"] is not None else looked).append(s)
-    return {
-        "wake": [s["idle_wake_ms"] for s in told],
-        "stable": [s["idle_stable_ms"] for s in told if s["idle_stable_ms"] is not None],
-        "told": [s["settle_ms"] for s in told],
-        "looked": [s["settle_ms"] for s in looked],
-    }
+        if s["idle_wake_ms"] is None:
+            looked.append(s)
+        elif s["idle_stable_ms"] is not None:
+            inside.append(s)
+        else:
+            before.append(s)
+    return {"inside": inside, "before": before, "looked": looked}
 
 
 def spread(xs):
-    """p50 / p95 of xs, in whole ms."""
-    return f"p50 {fmt_int(pct(xs, 50))} / p95 {fmt_int(pct(xs, 95))} ms"
+    """p50 and p95 of xs in whole ms; under 20 values, p50 and the largest
+    (the p95 of so few is only the largest).
+
+    >>> spread([5, 1, 3])
+    'p50 3 / max 5 ms'
+    """
+    if len(xs) >= 20:
+        return f"p50 {fmt_int(pct(xs, 50))} / p95 {fmt_int(pct(xs, 95))} ms"
+    return f"p50 {fmt_int(pct(xs, 50))} / max {fmt_int(max(xs) if xs else None)} ms"
 
 
 def wait_row(d, target):
     """Wait-for latency (stage 4): from an app's idle frame to agentd waking,
-    with the settle it ended, against the settles where the helper looked
-    again (the look-again loop)."""
+    for frames that came during the wait (the wait-for latency itself) and
+    before it (the act's tail plus the whole wait), with the settles where
+    the helper looked again beside them. The groups may be different apps,
+    so no ratio is drawn between them."""
     w = wait_numbers(d)
-    n_all = len(w["told"]) + len(w["looked"])
-    if not w["wake"]:
-        pap = f"no stamped idle frame in {n_all} settles" if n_all else "—"
-        if w["looked"]:
-            pap += f"; looking again: settle {spread(w['looked'])}"
-        return ("Wait-for latency", "—", pap, "—", target, "no data")
-    cells = [f"idle to awake {spread(w['wake'])} ({len(w['wake'])} of {n_all} settles)"]
-    if w["stable"]:
-        cells.append(f"idle to stable {spread(w['stable'])} ({len(w['stable'])})")
-    cells.append(f"settle when told {spread(w['told'])}")
+    col = lambda group, key: [s[key] for s in group]
+    cells = []
+    if w["inside"]:
+        g = w["inside"]
+        cells.append(f"idle frame in the wait ({len(g)}): idle to awake {spread(col(g, 'idle_wake_ms'))}, "
+                     f"idle to stable {spread(col(g, 'idle_stable_ms'))}, settle {spread(col(g, 'settle_ms'))}")
+    if w["before"]:
+        g = w["before"]
+        cells.append(f"idle frame before the wait ({len(g)}): idle to awake {spread(col(g, 'idle_wake_ms'))}, "
+                     f"settle {spread(col(g, 'settle_ms'))}")
     if w["looked"]:
-        cells.append(f"settle looking again {spread(w['looked'])} ({len(w['looked'])})")
-    g = ratio(pct(w["looked"], 50), pct(w["told"], 50))
-    gain = "—" if g is None else f"settle {g:.1f} times as long looking again (p50)"
-    return ("Wait-for latency", "— (no settle)", "; ".join(cells), gain, target, "report only")
+        g = w["looked"]
+        cells.append(f"no idle frame, the helper looked again ({len(g)}): settle {spread(col(g, 'settle_ms'))}")
+    told = w["inside"] or w["before"]
+    pap = "; ".join(cells) if cells else "—"
+    if cells and not told:
+        pap = "no stamped idle frame; " + pap
+    return ("Wait-for latency", "— (no settle)", pap, "—", target, "report only" if told else "no data")
 
 
 # Rows of later stages this harness measures, by label.

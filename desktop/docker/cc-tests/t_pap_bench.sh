@@ -140,7 +140,7 @@ n="$(jq -c 'select(.step > 0 and .idle_wake_ms != null)' "$OUT4/steps.jsonl" | w
 [ "$n" -ge 2 ] || { echo "$n steps timed a wake from Notes's idle frame" >&2; cat "$OUT4/steps.jsonl" >&2; exit 1; }
 bad="$(jq -c 'select(.idle_wake_ms != null and (.idle_wake_ms < 0 or .idle_wake_ms > 10000))' "$OUT4/steps.jsonl" | wc -l | tr -d ' ')"
 rig_assert_eq "$bad" 0 "every wake comes after its idle frame, within the settle's bound"
-grep -F "| Wait-for latency |" "$TMP/report4.md" | grep -qE 'idle to awake p50 [0-9,]+ / p95 [0-9,]+ ms \([0-9]+ of [0-9]+ settles\).*\| report only \|$' \
+grep -F "| Wait-for latency |" "$TMP/report4.md" | grep -qE 'idle frame (in|before) the wait \([0-9]+\): idle to awake p50 [0-9,]+ / (p95|max) [0-9,]+ ms.*\| report only \|$' \
   || { echo "the stage 4 row has no wait-for latency" >&2; exit 1; }
 grep -qF "| Wait-for latency |" "$OUT4/report.md" || { echo "report.md has no stage 4 row" >&2; exit 1; }
 if grep -qF "placeholder" "$TMP/report4.md"; then

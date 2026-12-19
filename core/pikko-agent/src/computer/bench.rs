@@ -80,7 +80,9 @@ pub struct StepTiming {
     /// Wait-for latency (stage 4, Task 30): from the app's idle frame to
     /// agentd waking from its wait, when an app said idle after this step's
     /// action began. Only test builds of apps stamp their idle frames
-    /// (`Settle.test_sent_unix_us`), so this is null with any other app.
+    /// (`Settle.test_sent_unix_us`), and only test builds of agentd and the
+    /// helper use the stamp (ADR-0038), so this is null anywhere else. When
+    /// a step waits more than once, its last wait with a stamp counts.
     #[serde(default)]
     pub idle_wake_ms: Option<f64>,
     /// From that idle frame to the screen's last change before it settled,

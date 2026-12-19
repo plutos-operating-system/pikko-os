@@ -263,9 +263,9 @@ pub struct TextDelta {
 pub struct Settle {
     #[prost(bool, tag = "1")]
     pub busy: bool,
-    /// Test builds only (the stage 4 benchmark): when the provider sent this
-    /// idle frame, in microseconds since the Unix epoch. Only the benchmark's
-    /// log reads it; providers leave it out.
+    /// Test builds only (the stage 4 benchmark, ADR-0038): when the provider
+    /// sent this idle frame, in microseconds since the Unix epoch. Providers
+    /// MUST NOT set it; consumers ignore it outside test builds.
     #[prost(uint64, optional, tag = "2")]
     pub test_sent_unix_us: ::core::option::Option<u64>,
 }

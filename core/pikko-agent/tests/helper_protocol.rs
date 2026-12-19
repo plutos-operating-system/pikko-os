@@ -1629,3 +1629,32 @@ fn the_longest_wait_is_one_number() {
     assert_eq!(at(u64::from(MAX_WAIT_MS)), MAX_WAIT_MS);
     assert_eq!(at(u64::from(MAX_WAIT_MS) + 1), 1000, "past it: the default");
 }
+
+/// ADR-0040: a lesson needs a helper that confirms it (it then refuses the
+/// assistant's own input). An older helper answers a lesson's config with
+/// a plain Done: no lesson is started.
+#[tokio::test]
+async fn an_older_helper_cant_start_a_lesson() {
+    use pikko_agent::computer::pap::PapConfig;
+    use pikko_agent::computer::pap::wire::NO_LESSON_HERE;
+    let lesson = PapConfig {
+        lesson: true,
+        ..PapConfig::default()
+    };
+    let launcher = Arc::new(Scripted {
+        launches: AtomicUsize::new(0),
+        what: |_, s| answer_each_request_with(s, r#""kind":"done""#),
+    });
+    let remote = RemoteHelper::new(Box::new(ArcLaunch(launcher.clone())));
+    assert_eq!(
+        remote.pap_config(lesson.clone()).await,
+        Err(HelperError::Failed(NO_LESSON_HERE.into()))
+    );
+    // An ordinary session's config is as before.
+    assert_eq!(remote.pap_config(PapConfig::default()).await, Ok(()));
+    // Today's helper confirms it.
+    let fake = Arc::new(FakeHelper::new());
+    let (remote, _) = in_process(fake.clone());
+    assert_eq!(remote.pap_config(lesson).await, Ok(()));
+    assert!(fake.in_lesson());
+}

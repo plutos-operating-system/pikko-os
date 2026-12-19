@@ -1538,6 +1538,36 @@ mod lesson_tests {
         matches!(r, Err(HelperError::Failed(w)) if w == LESSON_REFUSES)
     }
 
+    /// Test builds: a named action held for the next wait (the rig's
+    /// `PIKKO_HELPER_TEST_INVOKE_IN_NEXT_WAIT_MS`) never runs in a lesson.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn a_held_invoke_never_runs_in_a_lesson() {
+        let h = helper();
+        let inv = PapInvoke {
+            node: Some(5),
+            action: "press".into(),
+            params: serde_json::json!({}),
+            change_id: uuid::Uuid::new_v4(),
+            pap_seq: 1,
+            risk: pap_tree::Risk::Read,
+            wait_for: None,
+            timeout_ms: 2000,
+        };
+        *h.held_invoke.lock().unwrap() = Some((inv, std::time::Duration::from_millis(1)));
+        h.pap_config(PapConfig {
+            lesson: true,
+            ..PapConfig::default()
+        })
+        .await
+        .unwrap();
+        let _ = h
+            .pap_wait("pressed save", std::time::Duration::from_millis(50))
+            .await;
+        assert_eq!(h.held_runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(h.held_invoke.lock().unwrap().is_none(), "dropped, not kept");
+    }
+
     #[tokio::test]
     async fn a_lesson_refuses_the_assistants_own_input() {
         let lesson = PapConfig {

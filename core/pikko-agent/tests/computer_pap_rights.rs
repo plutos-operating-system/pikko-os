@@ -1765,3 +1765,29 @@ async fn crop_never_goes_to_phone_or_model() {
     s.computer.decline(q.id).expect("ours");
     until("the session to end", || !s.computer.session_active()).await;
 }
+
+/// A session stopped while its card is open closes the question for every
+/// client: the dock drops the card and its picture on `QuestionClosed`
+/// (shell-core's `a_closed_question_drops_its_picture`), so nothing keeps
+/// or hands them again.
+#[tokio::test]
+async fn stop_closes_an_open_card_question() {
+    let s = svc(Some(MAIL_WITH_PIXELS));
+    s.computer.set_label_check(None);
+    s.helper.push_pap(snap(&card_desk(), 10));
+    s.model.push(ACT, send_by_name());
+    let ask = s.computer.start("Send the draft".into(), false).await;
+    s.computer.approve(approval_id(&ask)).await.expect("ours");
+    until("the send question", || s.computer.pending().len() == 1).await;
+    let q = s.computer.pending().remove(0);
+    let mut rx = s.events.subscribe();
+    s.computer.stop().await;
+    assert!(s.computer.pending().is_empty());
+    let mut closed = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        if let Response::QuestionClosed { id, .. } = e {
+            closed.push(id);
+        }
+    }
+    assert_eq!(closed, vec![q.id], "the card's question is closed");
+}

@@ -10,7 +10,9 @@
 //!   opens the choice: a small window of its own, toplevel app id
 //!   [`FILL_APP_ID`], which is on the never-show list: the assistant never
 //!   sees it, and agentd refuses any click or typing aimed at it. There is no
-//!   verb for filling.
+//!   verb for filling. A click on a row fills, and so does the person's Enter
+//!   on the chosen row (ADR-0037); the assistant's Enter never reaches the
+//!   window, as its click doesn't.
 //! - Every keyring call runs on a thread of its own ([`off_main`]): one can
 //!   wait on the keyring's unlock prompt, and the window never waits with it.
 //! - [`fill`] is the only place a secret is read, and only for the exact
@@ -669,9 +671,13 @@ fn fill_into(view: &WebView, f: Fill, note: Rc<dyn Fn(FillNote)>) {
 }
 
 /// The fill window: one row per saved sign-in, "<user>  Fill". Its toplevel
-/// app id is [`FILL_APP_ID`] from before it maps. Only a pointer click fills:
-/// the rows never take keyboard focus, and they wait [`FILL_ARM_MS`] after
-/// the window shows. Escape closes it.
+/// app id is [`FILL_APP_ID`] from before it maps. The rows wait
+/// [`FILL_ARM_MS`] after the window shows; then the first one is chosen. A
+/// click on a row fills, and so does Enter on the chosen row, as the
+/// founder decided (ADR-0037); the arrow keys and Tab choose another, Space
+/// never fills, and Escape closes the window. The assistant can do none of
+/// it: the window is never-show, so agentd refuses its clicks and its keys
+/// while the window has the keyboard.
 fn chooser_window(
     parent: &gtk4::Window,
     origin: &Origin,
@@ -702,7 +708,6 @@ fn chooser_window(
         row.append(&gtk4::Label::new(Some("Fill")));
         let button = gtk4::Button::new();
         button.set_child(Some(&row));
-        button.set_can_focus(false);
         button.set_focus_on_click(false);
         button.set_sensitive(false);
         button.set_vexpand(true);
@@ -714,17 +719,32 @@ fn chooser_window(
     }
     win.set_child(Some(&rows));
 
+    // Seen before the rows: Enter fills the chosen row the way a click on it
+    // does, and a row's own key bindings (Space) never fill.
     let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = win.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
+    let rows: Vec<glib::WeakRef<gtk4::Button>> = buttons.iter().map(|b| b.downgrade()).collect();
+    keys.connect_key_pressed(move |_, key, _, _| match key {
+        gdk::Key::Escape => {
             if let Some(w) = weak.upgrade() {
                 w.close();
             }
             glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
         }
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => {
+            // Nothing is chosen before the rows are armed.
+            if let Some(row) = rows
+                .iter()
+                .filter_map(glib::WeakRef::upgrade)
+                .find(|b| b.is_sensitive() && b.has_focus())
+            {
+                row.emit_clicked();
+            }
+            glib::Propagation::Stop
+        }
+        gdk::Key::space | gdk::Key::KP_Space => glib::Propagation::Stop,
+        _ => glib::Propagation::Proceed,
     });
     win.add_controller(keys);
 
@@ -733,6 +753,9 @@ fn chooser_window(
         glib::timeout_add_local_once(Duration::from_millis(FILL_ARM_MS), move || {
             for b in &buttons {
                 b.set_sensitive(true);
+            }
+            if let Some(first) = buttons.first() {
+                first.grab_focus();
             }
         });
     });

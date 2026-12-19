@@ -6,7 +6,7 @@
 //! nothing else, to a Firefox private window from a private window.
 //!
 //! Firefox is never the browser's child. It starts as a systemd unit of its
-//! own (`app-pikko-firefox-<rand>.service`), the way the shell starts apps,
+//! own (`app-pikko-firefox@<rand>.service`), the way the shell starts apps,
 //! so it never shares Plutos Browser's cgroup: the compositor names its
 //! windows as Firefox's, never as the browser's, and they never get the
 //! browser's rights. The unit runs the hand-off's words directly (no shell),
@@ -91,7 +91,7 @@ pub fn bar_for(url: &str) -> Option<Needs> {
 /// What systemd is asked to start for a hand-off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
-    /// `app-pikko-firefox-<rand>.service`.
+    /// `app-pikko-firefox@<rand>.service`.
     pub unit: String,
     /// `firefox`'s absolute path, from `PATH` in `env`.
     pub program: String,

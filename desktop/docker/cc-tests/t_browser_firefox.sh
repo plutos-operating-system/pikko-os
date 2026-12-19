@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open in Firefox from the real pikko-browser binary (Task 45j). Firefox is
 # never the browser's child: the browser asks systemd for a unit of its own
-# (StartTransientUnit "app-pikko-firefox-<rand>.service", as the shell starts
+# (StartTransientUnit "app-pikko-firefox@<rand>.service", as the shell starts
 # apps), and fails closed when it can't have one. The rig has no user
 # manager, so a systemd mock on the session bus (rig_mock_systemd_units)
 # starts the unit's ExecStart with exactly its Environment. A fake `firefox`
@@ -19,7 +19,7 @@
 #                                       the screen connection for apps, so
 #                                       Firefox wasn't opened.", and no unit
 #   firefox_is_not_in_the_browsers_unit the unit is Firefox's own
-#                                       (app-pikko-firefox-*.service), and
+#                                       (app-pikko-firefox@*.service), and
 #                                       firefox's parent is the user manager
 #                                       (the mock), never pikko-browser
 #   menu_runs_firefox_with_the_address  the page's address, and only it, is
@@ -134,8 +134,8 @@ reset_fake
 browser menu 'https://example.com/'
 ran_once
 expect_eq "$(units)" 1 "one unit asked for"
-grep -q 'StartTransientUnit "app-pikko-firefox-[0-9a-f]\{8\}.service" "fail"' "$RIG_SYSTEMD_CALLS" ||
-  { cat "$RIG_SYSTEMD_CALLS" >&2; fail "Firefox's unit is not its own app-pikko-firefox-*.service"; }
+grep -q 'StartTransientUnit "app-pikko-firefox@[0-9a-f]\{8\}.service" "fail"' "$RIG_SYSTEMD_CALLS" ||
+  { cat "$RIG_SYSTEMD_CALLS" >&2; fail "Firefox's unit is not its own app-pikko-firefox@*.service"; }
 expect_eq "$(cat "$TMP/parent")" "$MANAGER" "firefox's parent is the user manager"
 echo "ok: firefox_is_not_in_the_browsers_unit"
 

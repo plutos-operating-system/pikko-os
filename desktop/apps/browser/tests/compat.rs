@@ -63,7 +63,7 @@ fn firefox_gets_a_unit_of_its_own_with_only_the_address() {
     )
     .unwrap();
     // Its own service, named for Firefox (never the browser's unit).
-    assert_eq!(l.unit, "app-pikko-firefox-1234abcd.service");
+    assert_eq!(l.unit, "app-pikko-firefox@1234abcd.service");
     assert_eq!(l.program, bin.join("firefox").display().to_string());
     // The words exactly: no shell runs them (`;`, `$( )` and `~` stay
     // inside the one address word).

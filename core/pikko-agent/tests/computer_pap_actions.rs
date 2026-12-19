@@ -1585,7 +1585,7 @@ async fn crop_has_the_same_black_outs_as_any_look() {
         let in_password = x < 200 && (5..35).contains(&y);
         if in_password {
             assert_eq!(*p, Rgba([0, 0, 0, 255]), "password at {x},{y}");
-        } else if x > 200 || y < 5 || y > 35 {
+        } else if x > 200 || !(5..=35).contains(&y) {
             assert_eq!(*p, screen_px(10 + x, 55 + y), "at {x},{y}");
         }
     }

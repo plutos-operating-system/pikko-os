@@ -211,6 +211,9 @@ struct Active {
 #[derive(Default)]
 struct Slot {
     helper: Option<Arc<dyn InputHelper>>,
+    /// A lesson's flag (ADR-0040) may still be on in this helper: its end
+    /// wasn't confirmed. It is replaced before anything uses it again.
+    lesson_stale: bool,
     /// Bumped on every use; an idle timer only closes the helper if no use came after it.
     uses: u64,
 }
@@ -766,9 +769,18 @@ impl ComputerService {
             // The bar goes away on every path, and the apps' trees aren't
             // watched with no session to read them.
             let _ = helper.bar(BarState::Hidden).await;
-            if session.read_trees() {
+            if session.read_trees() && !session.lesson_flag_sent() {
                 let _ = helper.pap_end().await;
             }
+        }
+        // A lesson's flag lasts its session (ADR-0040): it is ended even
+        // when a call found the display gone (the helper may still run).
+        // If that isn't confirmed, the helper is replaced before its next use.
+        if session.lesson_flag_sent() && helper.pap_end().await.is_err() {
+            self.slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lesson_stale = true;
         }
         let mut view = view_of(&session, &estimate, place);
         if let Some(note) = final_note {
@@ -1146,6 +1158,11 @@ impl ComputerService {
 
     fn helper(&self) -> Result<Arc<dyn InputHelper>, String> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        // A helper that may still hold a lesson's flag would refuse every
+        // action and the person's Undo: a new one starts without it.
+        if std::mem::take(&mut slot.lesson_stale) {
+            slot.helper = None;
+        }
         if slot.helper.is_none() {
             slot.helper = Some(self.factory.start()?);
         }

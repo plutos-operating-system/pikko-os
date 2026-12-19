@@ -136,6 +136,9 @@ pub struct PikkoHelper {
     /// rig test can have the agent press something during a wait.
     #[cfg(feature = "test-hooks")]
     held_invoke: std::sync::Mutex<Option<(PapInvoke, std::time::Duration)>>,
+    /// How many held actions ran (test builds).
+    #[cfg(feature = "test-hooks")]
+    held_runs: std::sync::atomic::AtomicUsize,
     /// The connection thread to the trusted display, started on first use.
     pub(super) wl: tokio::sync::Mutex<Option<Arc<WlHandle>>>,
     /// The latest screen picture, in memory only and overwritten by the next.
@@ -238,9 +241,7 @@ fn a11y_release(
     }
 }
 
-/// What the helper answers the assistant's own input during a lesson
-/// (ADR-0040): a lesson only points; the person does each step.
-pub const LESSON_REFUSES: &str = "This is a lesson, so I don't use the screen myself.";
+use pikko_agent::computer::pap::wire::LESSON_REFUSES;
 
 impl PikkoHelper {
     /// A named action (Task 17), done now.
@@ -342,6 +343,8 @@ impl PikkoHelper {
                 .map(std::time::Duration::from_millis),
             #[cfg(feature = "test-hooks")]
             held_invoke: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            held_runs: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -984,6 +987,12 @@ impl InputHelper for PikkoHelper {
             if let Some((inv, after)) = held {
                 let (out, done) = tokio::join!(self.wait_now(cond, timeout), async {
                     tokio::time::sleep(after).await;
+                    // A lesson never acts, in test builds too (ADR-0040).
+                    if self.latch.lesson() {
+                        return Err(HelperError::Failed(LESSON_REFUSES.into()));
+                    }
+                    self.held_runs
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.invoke_now(inv).await
                 });
                 eprintln!("test hook: the held invoke ran during the wait: {done:?}");

@@ -17,7 +17,7 @@ use super::helper::{
 use super::pap::read::{fence, read_window};
 use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
-use super::pap::wire::{CANT_WAIT_HERE, MAX_PRESS_WAIT_MS, MAX_WAIT_MS};
+use super::pap::wire::{CANT_WAIT_HERE, MAX_PRESS_WAIT_MS, MAX_WAIT_MS, NO_LESSON_HERE};
 use super::pap::{
     CANT_INVOKE, CANT_READ_TREES, Mark, PapConfig, PapFilesQuery, PapInvoke, PapInvokeOutcome,
     PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn, canvas_elements,
@@ -338,6 +338,9 @@ pub struct Session {
     waited: Duration,
     /// Since when a lesson has been waiting for the person to resume it.
     idle_since: Option<Instant>,
+    /// A lesson's config went to the helper (ADR-0040): its flag must be
+    /// ended with the session, or the helper replaced.
+    lesson_flag_sent: bool,
 }
 
 /// One step's timings and what it sent (Task 7).
@@ -492,6 +495,7 @@ impl Session {
             show_me: false,
             waited: Duration::ZERO,
             idle_since: None,
+            lesson_flag_sent: false,
         }
     }
 
@@ -506,6 +510,32 @@ impl Session {
     /// True for a lesson.
     pub fn is_show_me(&self) -> bool {
         self.show_me
+    }
+
+    /// Whether a lesson's config was sent to the helper (ADR-0040): the
+    /// session's end must then end the lesson's flag in it, or replace it.
+    pub fn lesson_flag_sent(&self) -> bool {
+        self.lesson_flag_sent
+    }
+
+    /// A lesson past its wall-clock cap (ADR-0040) ends, whatever state it
+    /// is in: paused or handed over too. True when it ended it.
+    fn lesson_cap(&mut self, deps: &SessionDeps) -> bool {
+        if !self.show_me || !self.begun || self.is_over() {
+            return false;
+        }
+        let elapsed = deps.clock.now().saturating_duration_since(self.started);
+        if elapsed < deps.limits.max_lesson_time {
+            return false;
+        }
+        let mins = deps.limits.max_lesson_time.as_secs() / 60;
+        let _ = self.limit(
+            Limit::Time,
+            format!(
+                "I stopped because this lesson has gone on for {mins} minutes, the longest a lesson can take."
+            ),
+        );
+        true
     }
 
     /// The PAP tree the model is shown for its next action (the text loop,
@@ -630,6 +660,12 @@ impl Session {
     /// Only a running session looks or acts. Every action the model picks is
     /// treated as coming after untrusted screen content: risky clicks always ask.
     pub async fn step(&mut self, deps: &SessionDeps) -> SessionState {
+        // The lesson's hour holds while it is paused or handed over too:
+        // the driver calls this all along (ADR-0040).
+        if self.lesson_cap(deps) {
+            self.show_bar(deps).await;
+            return self.state.clone();
+        }
         if let Err(e) = self.run(deps).await {
             // The step's line is still the bench's, though the session ends
             // here (a read or an action the helper failed).
@@ -723,14 +759,8 @@ impl Session {
             );
         }
         let elapsed = now.duration_since(self.started);
-        if self.show_me && elapsed >= deps.limits.max_lesson_time {
-            let mins = deps.limits.max_lesson_time.as_secs() / 60;
-            return self.limit(
-                Limit::Time,
-                format!(
-                    "I stopped because this lesson has gone on for {mins} minutes, the longest a lesson can take."
-                ),
-            );
+        if self.lesson_cap(deps) {
+            return Ok(());
         }
         // In a lesson the person's time doesn't count: only the assistant's.
         if elapsed.saturating_sub(self.waited) >= deps.limits.max_time {
@@ -958,10 +988,17 @@ impl Session {
                 lesson: self.show_me,
                 ..deps.pap.helper_config()
             };
+            // Asked, so it must be ended, whatever the answer says.
+            self.lesson_flag_sent |= self.show_me;
             match h.pap_config(config).await {
                 Ok(()) => self.text.config_sent = true,
                 Err(HelperError::Failed(w)) if w == CANT_READ_TREES => {
                     return Ok(TextStep::NoTrees);
+                }
+                // An older helper can't run a lesson: none starts.
+                Err(HelperError::Failed(w)) if w == NO_LESSON_HERE => {
+                    self.end(SessionState::GaveUp { reason: w });
+                    return Ok(TextStep::Done);
                 }
                 Err(e) => return Err(e),
             }
@@ -1517,7 +1554,15 @@ impl Session {
             self.bar = Some(bar);
         }
         let step_ms = deps.pap.show_me_step_ms;
-        let step = Duration::from_millis(u64::from(step_ms));
+        // Never past the lesson's hour (ADR-0040).
+        let left = deps
+            .limits
+            .max_lesson_time
+            .saturating_sub(deps.clock.now().saturating_duration_since(self.started));
+        let step = Duration::from_millis(u64::from(step_ms)).min(left);
+        if step.is_zero() {
+            return Ok(()); // the next step ends the lesson at its hour
+        }
         // How long the helper waits at most each time it is asked.
         let each = if theirs {
             MAX_PRESS_WAIT_MS

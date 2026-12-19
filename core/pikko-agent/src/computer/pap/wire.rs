@@ -131,6 +131,16 @@ impl Default for PapConfig {
 /// What a helper without named actions answers `pap_invoke` with.
 pub const CANT_INVOKE: &str = "This helper can't use apps' named actions.";
 
+/// What a helper answers the assistant's own input during a lesson
+/// (ADR-0040): a lesson only points; the person does each step.
+pub const LESSON_REFUSES: &str = "This is a lesson, so I don't use the screen myself.";
+
+/// A helper that doesn't confirm a lesson's config (an older one): it
+/// wouldn't refuse the assistant's input or expect the person's, so no
+/// lesson starts.
+pub const NO_LESSON_HERE: &str =
+    "This screen helper can't run a lesson. Update Plutos and try again.";
+
 /// What the helper answers when the node, its verb or its risk is no
 /// longer what was judged in the tree `pap_seq` names.
 pub const CHANGED: &str = "It changed since you saw it, so I didn't do it.";

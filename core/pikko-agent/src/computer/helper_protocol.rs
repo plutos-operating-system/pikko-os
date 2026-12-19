@@ -285,6 +285,10 @@ pub enum Response {
         outcome: pap_tree::WaitOutcome,
     },
     Done,
+    /// The answer to a lesson's `PapConfig` (ADR-0040): the helper now
+    /// expects the person's input and refuses the assistant's own. An
+    /// older helper answers `Done`, and no lesson starts.
+    LessonOn,
     Error(HelperError),
 }
 
@@ -340,7 +344,16 @@ pub async fn handle(helper: &dyn InputHelper, req: Request) -> Response {
             .map(|u| Response::PapFrames {
                 frames: u.to_base64(),
             }),
-        Request::PapConfig { config } => helper.pap_config(config).await.map(|()| Response::Done),
+        Request::PapConfig { config } => {
+            let lesson = config.lesson;
+            helper.pap_config(config).await.map(|()| {
+                if lesson {
+                    Response::LessonOn
+                } else {
+                    Response::Done
+                }
+            })
+        }
         Request::PapEnd => helper.pap_end().await.map(|()| Response::Done),
         Request::PapRights { rights } => helper.pap_rights(rights).await.map(|()| Response::Done),
         Request::PapInvoke { invoke } => helper.pap_invoke(invoke).await.map(Response::PapInvoked),

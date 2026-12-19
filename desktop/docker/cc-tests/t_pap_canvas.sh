@@ -39,6 +39,10 @@ mkdir -p "$BIN"
 cp "$PWD/core/target/debug/examples/drive" "$BIN/agentd"
 DRIVE="$BIN/agentd"
 export PIKKO_INPUT_HELPER="$PWD/core/target/debug/pikko-input-helper"
+# The rig has no shell to ask whether the screen may be read: the driver
+# stands one in that says yes (nothing locked, shared or prompting).
+echo '{}' >"$TMP/guard.json"
+GUARD=(--fake-guard "$TMP/guard.json")
 
 CGROUPS="$TMP/cgroups"
 mkdir -p "$CGROUPS"
@@ -172,7 +176,7 @@ hidden_says "popup 250 150 80 60 00FF00"
 sleep 1
 # shellcheck disable=SC2086
 (
-  exec "$DRIVE" "$(rights "$ALL")" "pap-canvas:$SHOWN" pap-canvas-last "wait:$TMP/popped" pap-canvas-last \
+  exec "$DRIVE" "${GUARD[@]}" "$(rights "$ALL")" "pap-canvas:$SHOWN" pap-canvas-last "wait:$TMP/popped" pap-canvas-last \
     >"$TMP/s1.out" 2>"$TMP/s1.err"
 ) &
 DRIVE_PID=$!
@@ -216,14 +220,14 @@ fi
 # ---- canvas_without_pixels_right_gets_no_source
 # Without pixels Shown is no canvas; with it, then without, the canvas is
 # refused and nothing is copied.
-"$DRIVE" "$(rights "$NO_PIXELS")" "pap-canvas:$SHOWN" >"$TMP/s2.out" 2>"$TMP/s2.err" \
+"$DRIVE" "${GUARD[@]}" "$(rights "$NO_PIXELS")" "pap-canvas:$SHOWN" >"$TMP/s2.out" 2>"$TMP/s2.err" \
   || fail "drive failed: $(tail -n 5 "$TMP/s2.err")"
 python3 -c "$PICS" <"$TMP/s2.out" >"$TMP/s2.pics"
 cat "$TMP/s2.pics"
 check "canvas_without_pixels_right_gets_no_source (no canvas node)" "$(cat "$TMP/s2.pics")" "NODE none"
 check "canvas_without_pixels_right_gets_no_source (nothing asked of the screen)" \
   "$(grep -c 'canvas: \(opened\|kept\)' "$TMP/s2.err" || true)" 0
-"$DRIVE" "$(rights "$ALL")" "pap-canvas:$SHOWN" "$(rights "$NO_PIXELS")" pap-canvas-last \
+"$DRIVE" "${GUARD[@]}" "$(rights "$ALL")" "pap-canvas:$SHOWN" "$(rights "$NO_PIXELS")" pap-canvas-last \
   "$(rights "\"$HIDDEN\":11,$NO_PIXELS")" pap-canvas-last '{"op":"pap_end"}' pap-canvas-last \
   >"$TMP/s3.out" 2>"$TMP/s3.err" || fail "drive failed: $(tail -n 5 "$TMP/s3.err")"
 python3 -c "$PICS" <"$TMP/s3.out" >"$TMP/s3.pics"

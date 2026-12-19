@@ -27,6 +27,13 @@
 #                                          the fill window's centre: refused
 #                                          with the never-show reason, nothing
 #                                          filled)
+#   enter_fills_as_a_click_does           (ADR-0037: the person's Enter in the
+#                                          fill window fills the visible field,
+#                                          as their click on Fill does; the
+#                                          assistant's Enter, with the fill
+#                                          window holding the keyboard, is
+#                                          refused with the never-show reason
+#                                          and fills nothing)
 #   private_never_offers_or_fills
 #   save_bar_is_not_in_the_chrome_tree    (static until Tasks 45b and 45g: the
 #                                          save bar's root carries data-pap-omit)
@@ -50,7 +57,7 @@ RIG_PID=""
 AGENTD_PID=""
 CC_WATCH_PID=""
 # shellcheck disable=SC2154
-trap 'rc=$?; [ "$rc" -eq 0 ] || { for f in "$TMP"/rig-*.log "$TMP/keyring.log" "$TMP/sess.err" "$TMP/agentd.log" "$TMP/events.jsonl" "$TMP/dump/history.txt" "$RIG_OUT/labwc.log"; do echo "--- $f"; tail -n 40 "$f" >&2 2>/dev/null; done; echo "--- server"; tail -n 20 "$TMP/server.log" >&2; }; exec 6>&- 7>&- 8<&- 2>/dev/null; [ -z "$RIG_PID" ] || kill "$RIG_PID" 2>/dev/null; [ -z "$SESS_PID" ] || kill "$SESS_PID" 2>/dev/null; [ -z "$CC_WATCH_PID" ] || kill "$CC_WATCH_PID" 2>/dev/null; [ -z "$AGENTD_PID" ] || kill "$AGENTD_PID" 2>/dev/null; rig_down; rm -rf "$TMP"' EXIT
+trap 'rc=$?; [ "$rc" -eq 0 ] || { for f in "$TMP"/rig-*.log "$TMP/keyring.log" "$TMP/sess.err" "$TMP/agentd.log" "$TMP"/events-*.jsonl "$TMP"/dump/*/history.txt "$RIG_OUT/labwc.log"; do echo "--- $f"; tail -n 40 "$f" >&2 2>/dev/null; done; echo "--- server"; tail -n 20 "$TMP/server.log" >&2; }; exec 6>&- 7>&- 8<&- 2>/dev/null; [ -z "$RIG_PID" ] || kill "$RIG_PID" 2>/dev/null; [ -z "$SESS_PID" ] || kill "$SESS_PID" 2>/dev/null; [ -z "$CC_WATCH_PID" ] || kill "$CC_WATCH_PID" 2>/dev/null; [ -z "$AGENTD_PID" ] || kill "$AGENTD_PID" 2>/dev/null; rig_down; rm -rf "$TMP"' EXIT
 
 : "${RIG_LABWC:?run through desktop/docker/cc-tests/run.sh}"
 BROWSER=org.pikkoos.Browser
@@ -294,6 +301,41 @@ sign_in() {
   rig_wait '[ "$(report "$1" submitted)" = 1 ]' 10 || { echo "the person's submit never reached the page" >&2; exit 1; }
 }
 
+# assistant_tries SCRIPT GOAL N: agentd's screenshot loop with a pretend model
+# that follows SCRIPT (computer tool calls, the last one "done"), for one
+# session with GOAL. The session must go on to its end (Done) with exactly N
+# of its steps refused with the never-show reason.
+ASSIST_N=0
+assistant_tries() {
+  local script="$1" goal="$2" want="$3" events dump do_rc=0
+  ASSIST_N=$((ASSIST_N + 1))
+  events="$TMP/events-$ASSIST_N.jsonl"
+  dump="$TMP/dump/$ASSIST_N"
+  mkdir -p "$dump"
+  rm -f "$XDG_RUNTIME_DIR/pikko/agentd.sock"
+  rig_spawn "$AGENTD_BIN" --fake-system --fake-cloud --fake-vision-script "$script" \
+    --fake-vision-dump "$dump" --fake-vision-text "(pretend description)" >>"$TMP/agentd.log" 2>&1
+  AGENTD_PID="$RIG_LAST_PID"
+  rig_wait '[ -S "$XDG_RUNTIME_DIR/pikko/agentd.sock" ]' 15 || { echo "agentd did not start" >&2; exit 1; }
+  "$PIKKO" screen-access on
+  "$PIKKO" models set cloud_vision_model fake/vision >/dev/null 2>&1 || true
+  rig_wait '[ "$(shell_json "s[\"indicator\"]")" != "Assistant off" ]' 20 || true
+  cc_watch "$events"
+  CC_DO_OUT="$("$PIKKO" "do" "$goal" 2>&1)" || do_rc=$?
+  rig_assert_eq "$do_rc" 3 "pikko do asks first (exit 3): $CC_DO_OUT"
+  cc_answer_start >/dev/null
+  rig_wait 'case " Done HandedOver GaveUp Stopped LimitReached " in *" $(cc_phase "$events") "*) true ;; *) false ;; esac' 90 \
+    || { echo "the session never ended; phase: $(cc_phase "$events")" >&2; exit 1; }
+  rig_assert_eq "$(cc_phase "$events")" Done "the session went on to its next step"
+  rig_assert_eq "$(grep -cF "Skipped: $NOT_ALLOWED" "$dump/history.txt" || true)" "$want" \
+    "agentd refused $want step(s) with the never-show reason ($(cat "$dump/history.txt" 2>/dev/null))"
+  kill "$CC_WATCH_PID" 2>/dev/null || true
+  kill "$AGENTD_PID" 2>/dev/null || true
+  wait "$AGENTD_PID" 2>/dev/null || true
+  CC_WATCH_PID=""
+  AGENTD_PID=""
+}
+
 # ---- save_offered_after_a_persons_submit
 start_rig "$BROWSER" --url "$ORIGIN/login.html?run=1"
 sign_in 1 ada
@@ -372,31 +414,9 @@ rig_assert_eq "$(printf '%s' "$ANSWER" | jq -r .value.secure)" true "hidden whol
 # then says it is done.
 printf '[{"tool":"computer__pointer__click","args":{"x":%s,"y":%s}},{"tool":"computer__session__done","args":{"summary":"Done."}}]\n' \
   "$CX" "$CY" >"$TMP/click-fill.json"
-rm -f "$XDG_RUNTIME_DIR/pikko/agentd.sock"
-rig_spawn "$AGENTD_BIN" --fake-system --fake-cloud --fake-vision-script "$TMP/click-fill.json" \
-  --fake-vision-dump "$TMP/dump" --fake-vision-text "(pretend description)" >>"$TMP/agentd.log" 2>&1
-AGENTD_PID="$RIG_LAST_PID"
-rig_wait '[ -S "$XDG_RUNTIME_DIR/pikko/agentd.sock" ]' 15 || { echo "agentd did not start" >&2; exit 1; }
-"$PIKKO" screen-access on
-"$PIKKO" models set cloud_vision_model fake/vision >/dev/null 2>&1 || true
-rig_wait '[ "$(shell_json "s[\"indicator\"]")" != "Assistant off" ]' 20 || true
-cc_watch "$TMP/events.jsonl"
-DO_RC=0
-CC_DO_OUT="$("$PIKKO" "do" "Sign in to the page" 2>&1)" || DO_RC=$?
-rig_assert_eq "$DO_RC" 3 "pikko do asks first (exit 3): $CC_DO_OUT"
-cc_answer_start >/dev/null
-rig_wait 'case " Done HandedOver GaveUp Stopped LimitReached " in *" $(cc_phase "$TMP/events.jsonl") "*) true ;; *) false ;; esac' 90 \
-  || { echo "the session never ended; phase: $(cc_phase "$TMP/events.jsonl")" >&2; exit 1; }
-rig_assert_eq "$(cc_phase "$TMP/events.jsonl")" Done "the session went on to its next step"
-grep -qF "Skipped: $NOT_ALLOWED" "$TMP/dump/history.txt" \
-  || { echo "agentd did not refuse the click with the never-show reason" >&2; exit 1; }
+assistant_tries "$TMP/click-fill.json" "Sign in to the page" 1
 rig_assert_eq "$(report 5 filled)" "" "nothing was filled"
 fill_mapped || { echo "the fill window closed under the assistant's click" >&2; exit 1; }
-kill "$CC_WATCH_PID" 2>/dev/null || true
-kill "$AGENTD_PID" 2>/dev/null || true
-wait "$AGENTD_PID" 2>/dev/null || true
-CC_WATCH_PID=""
-AGENTD_PID=""
 echo "assistant_click_on_fill_window_is_refused OK"
 
 # The person's click on Fill fills the visible field of the exact site, and
@@ -411,6 +431,35 @@ rig_wait 'fill_mapped' 10 || { echo "the key icon opened no fill window" >&2; ex
 rig_key Escape
 rig_wait '! fill_mapped' 10 || { echo "Escape did not close the fill window" >&2; exit 1; }
 echo "fill_needs_a_real_click OK"
+
+# ---- enter_fills_as_a_click_does
+# A fresh page: the person's click on the password field offers the key
+# icon, and the key icon opens the fill window, which has the keyboard.
+rig_cmd "load $ORIGIN/login.html?run=7"
+read -r PX PY <<<"$(on_page 7 pw)"
+KEYS2="$(key_offers)"
+click_at "$PX" "$PY"
+rig_wait '[ "$(key_offers)" -gt "$KEYS2" ]' 10 || { echo "the person's click on the field offered no key icon" >&2; exit 1; }
+rig_cmd key
+rig_wait 'fill_mapped' 10 || { echo "the key icon opened no fill window" >&2; exit 1; }
+sleep 1
+rig_wait '[ "$(( $(field "$FILL" state) & 1 ))" -eq 1 ]' 10 || { echo "the fill window does not have the keyboard" >&2; exit 1; }
+# The assistant presses Enter there: refused with the never-show reason, and
+# nothing is filled.
+printf '[{"tool":"computer__keyboard__press","args":{"combo":"enter"}},{"tool":"computer__session__done","args":{"summary":"Done."}}]\n' \
+  >"$TMP/enter-fill.json"
+assistant_tries "$TMP/enter-fill.json" "Sign in to the page" 1
+sleep 1
+rig_assert_eq "$(report 7 filled)" "" "the assistant's Enter filled nothing"
+fill_mapped || { echo "the fill window closed under the assistant's Enter" >&2; exit 1; }
+# The person's own Enter fills the visible field of the exact site, as their
+# click on Fill does, and the window goes.
+rig_wait '[ "$(( $(field "$FILL" state) & 1 ))" -eq 1 ]' 10 || { echo "the fill window lost the keyboard" >&2; exit 1; }
+rig_key Return
+rig_wait '[ "$(report 7 filled)" = 1 ]' 10 || { echo "the person's Enter in the fill window did not fill" >&2; exit 1; }
+rig_assert_eq "$(report 7 hidden)" 0 "the field the page focused itself got nothing"
+rig_wait '! fill_mapped' 10 || { echo "the fill window stayed open after the fill" >&2; exit 1; }
+echo "enter_fills_as_a_click_does OK"
 
 # ---- frame_of_another_site_gets_nothing
 # A login form in a frame of another site: the person's click, typing and
@@ -482,7 +531,7 @@ echo "save_bar_is_not_in_the_chrome_tree OK (static until Tasks 45b and 45g)"
 # (The rig's trace of this script, trace-*.log, is left out: it holds the
 # commands that typed the password.)
 LEAKS="$(grep -rlF --exclude='trace-*' -- "$TEST_PW" "$TMP"/rig-*.log "$TMP"/bridge-*.jsonl "$TMP/server.log" "$TMP/keyring.log" \
-  "$TMP/sess.err" "$TMP/probe.out" "$TMP/agentd.log" "$TMP/events.jsonl" "$TMP/dump" "$RIG_OUT" "$HOME" \
+  "$TMP/sess.err" "$TMP/probe.out" "$TMP/agentd.log" "$TMP"/events-*.jsonl "$TMP/dump" "$RIG_OUT" "$HOME" \
   2>/dev/null || true)"
 rig_assert_eq "$LEAKS" "" "no log, bridge message or file holds the password"
 echo "secret_never_in_a_log_or_bridge_message OK"

@@ -16,10 +16,12 @@
 #
 # It loads a profile into the running kernel and sets the userns sysctl, so it
 # runs ONLY on GitHub's throwaway runners (a fresh VM per job), never on a
-# person's computer:
+# person's computer: in CI's desktop-apps-package job there (a full run), and
+# by hand with
 #   tools/remote-test.sh --runner ubuntu-24.04 -- 'bash desktop/docker/browser-apparmor-test.sh'
-# It builds desktop/docker/apps-package.Dockerfile (image pikko-apps-pkg) unless
-# that image exists, and copies the debs to test-artifacts/debs.
+# It builds desktop/docker/apps-package.Dockerfile (image $PKG_IMAGE, by default
+# pikko-apps-pkg) unless that image exists, and copies the debs to
+# test-artifacts/debs.
 # Inside a privileged throwaway container (Ubuntu 26.04, the debs' own
 # release) the doctor runs as an ordinary user under a headless labwc.
 set -euo pipefail
@@ -126,17 +128,18 @@ echo "userns-restrict=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_user
 [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ] || fail "could not turn the userns limit on"
 ! sudo aa-status 2>/dev/null | grep -q pikko-browser || fail "a pikko-browser profile is loaded before the test"
 
-docker image inspect pikko-apps-pkg >/dev/null 2>&1 ||
-  docker build -f desktop/docker/apps-package.Dockerfile -t pikko-apps-pkg .
+IMAGE="${PKG_IMAGE:-pikko-apps-pkg}"
+docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+  docker build -f desktop/docker/apps-package.Dockerfile -t "$IMAGE" .
 mkdir -p test-artifacts/debs
-id="$(docker create pikko-apps-pkg)"
+id="$(docker create "$IMAGE")"
 docker cp "$id:/debs/." test-artifacts/debs/
 docker rm "$id" >/dev/null
 
 C=pikko-browser-apparmor
 docker rm -f "$C" >/dev/null 2>&1 || true
 trap 'docker rm -f "$C" >/dev/null 2>&1 || true' EXIT
-docker run -d --privileged --name "$C" -v "$PWD:/src:ro" pikko-apps-pkg sleep infinity >/dev/null
+docker run -d --privileged --name "$C" -v "$PWD:/src:ro" "$IMAGE" sleep infinity >/dev/null
 inside() { docker exec "$C" bash /src/desktop/docker/browser-apparmor-test.sh --inside "$@"; }
 inside setup
 

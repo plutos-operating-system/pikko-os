@@ -15,6 +15,12 @@
 #   idle_canvas_is_not_copied_again
 #   a_change_on_the_canvas_sends_only_its_tiles
 #   canvas_without_pixels_right_gets_no_source
+#   a_stale_picture_is_never_sent_as_current (fix round 1: two canvases
+#     share their screen's copy session; one's copy never hides from the
+#     other what changed)
+#   a_kept_picture_follows_focus_to_a_hidden_app (fix round 1: nothing on
+#     the canvas changes, but focus moves to an app that isn't allowed, so
+#     the picture is black whole, as a picture of the screen would be)
 # shellcheck disable=SC2016
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
@@ -28,6 +34,7 @@ trap 'rc=$?; [ "$rc" -eq 0 ] || { for f in "$TMP"/*.out "$TMP"/*.err "${RIG_OUT:
 
 : "${RIG_LABWC:?run through desktop/docker/cc-tests/run.sh}"
 HIDDEN=org.pikkoos.Hidden
+HIDDEN_TOO=org.pikkoos.HiddenToo # Hidden's second window: the same process, so the same app
 SHOWN=org.pikkoos.Shown
 
 cargo build --quiet --manifest-path core/Cargo.toml -p pikko-wl-protocols --example probe
@@ -74,6 +81,7 @@ cat >"$TMP/cfg/rc.xml" <<XML
   <windowRules>
     <windowRule identifier="$HIDDEN"><action name="MoveTo" x="100" y="100"/></windowRule>
     <windowRule identifier="$SHOWN"><action name="MoveTo" x="200" y="150"/></windowRule>
+    <windowRule identifier="$HIDDEN_TOO"><action name="MoveTo" x="1000" y="600"/></windowRule>
   </windowRules>
 </labwc_config>
 XML
@@ -221,6 +229,35 @@ else
   echo "ok: a_change_on_the_canvas_sends_only_its_tiles ($SECOND of $ALL_TILES tiles)"
 fi
 
+# ---- a_stale_picture_is_never_sent_as_current
+# Both apps with pixels: Hidden's tooltip shows on Shown's canvas. Shown's
+# canvas is pictured; the tooltip goes; Hidden's canvas is pictured (its
+# copy takes what changed on the screen); Shown's again must show the
+# tooltip gone.
+hidden_says "popup 250 150 80 60 00FF00"
+sleep 1
+BOTH="\"$HIDDEN\":11,$ALL"
+(
+  exec "$DRIVE" "${GUARD[@]}" "$(rights "$BOTH")" "pap-canvas:$SHOWN" "wait:$TMP/popped2" "pap-canvas:$HIDDEN" "pap-canvas:$SHOWN" \
+    >"$TMP/s5.out" 2>"$TMP/s5.err"
+) &
+DRIVE_PID=$!
+rig_wait "grep -q '\"kind\":\"capture\"' '$TMP/s5.out'" 60 || fail "no first picture: $(cut -c -300 "$TMP/s5.out")"
+hidden_says "popdown"
+sleep 1
+touch "$TMP/popped2"
+wait "$DRIVE_PID" || fail "drive failed: $(tail -n 5 "$TMP/s5.err")"
+# shellcheck disable=SC2086
+python3 -c "$PICS" $TIP <"$TMP/s5.out" >"$TMP/s5.pics"
+cat "$TMP/s5.pics"
+grep 'canvas:' "$TMP/s5.err" || true
+mapfile -t S5 < <(grep '^PIC' "$TMP/s5.pics")
+[ "${#S5[@]}" -eq 3 ] || fail "three pictures wanted: $(cat "$TMP/s5.pics")"
+read -r _ _ _ _ _ G50 _ TIP50 _ <<<"${S5[0]}"
+read -r _ _ _ _ _ G52 _ TIP52 _ <<<"${S5[2]}"
+check "a_stale_picture_is_never_sent_as_current (the allowed tooltip shows at first)" "$TIP50 $([ "$G50" -gt 0 ] && echo green)" "#00FF00 green"
+check "a_stale_picture_is_never_sent_as_current (after the other canvas's copy, the tooltip is gone)" "$G52 $TIP52" "0 #0000FF"
+
 # ---- canvas_without_pixels_right_gets_no_source
 # Without pixels Shown is no canvas; with it, then without, the canvas is
 # refused and nothing is copied.
@@ -242,6 +279,34 @@ check "canvas_without_pixels_right_gets_no_source (refused three times: no right
   "$(grep -c '^ERROR.*I may not look at that drawing area' "$TMP/s3.pics")" 3
 check "canvas_without_pixels_right_gets_no_source (one copy session, for the picture)" \
   "$(grep -c 'canvas: \(opened\|kept\)' "$TMP/s3.err")" 1
+
+# ---- a_kept_picture_follows_focus_to_a_hidden_app
+# Shown's canvas is pictured; then Hidden maps a second window, far from the
+# canvas, which takes the focus. Nothing on the canvas changed, but a
+# picture of the screen would now be black whole (Task 24): so is the crop.
+(
+  exec "$DRIVE" "${GUARD[@]}" "$(rights "$ALL")" "pap-canvas:$SHOWN" "wait:$TMP/focused" pap-canvas-last \
+    >"$TMP/s4.out" 2>"$TMP/s4.err"
+) &
+DRIVE_PID=$!
+rig_wait "grep -q '\"kind\":\"capture\"' '$TMP/s4.out'" 60 || fail "no first picture: $(cut -c -300 "$TMP/s4.out")"
+hidden_says "window $HIDDEN_TOO FFFF00 200x150"
+rig_wait '[ -n "$(last_win "$HIDDEN_TOO")" ] && [ "$(( $(field "$HIDDEN_TOO" state) & 1 ))" -eq 1 ]' 15 \
+  || fail "HiddenToo never took the focus: $(tail -n 5 "$TMP/toplevels.out")"
+sleep 1
+touch "$TMP/focused"
+wait "$DRIVE_PID" || fail "drive failed: $(tail -n 5 "$TMP/s4.err")"
+# shellcheck disable=SC2086
+python3 -c "$PICS" $CORNER <"$TMP/s4.out" >"$TMP/s4.pics"
+cat "$TMP/s4.pics"
+grep 'canvas:' "$TMP/s4.err" || true
+mapfile -t S4 < <(grep '^PIC' "$TMP/s4.pics")
+[ "${#S4[@]}" -eq 2 ] || fail "two pictures wanted: $(cat "$TMP/s4.pics")"
+read -r _ _ _ _ _ _ B40 CORNER40 _ <<<"${S4[0]}"
+read -r _ _ _ _ _ _ B41 CORNER41 _ <<<"${S4[1]}"
+check "a_kept_picture_follows_focus_to_a_hidden_app (the canvas shows at first)" "$CORNER40 $([ "$B40" -gt 0 ] && echo blue)" "#0000FF blue"
+check "a_kept_picture_follows_focus_to_a_hidden_app (then it is black whole)" "$B41 $CORNER41" "0 #000000"
+hidden_says "unwindow"
 
 [ "${#failures[@]}" -eq 0 ] || fail "failed: ${failures[*]}"
 echo "pap_canvas OK"

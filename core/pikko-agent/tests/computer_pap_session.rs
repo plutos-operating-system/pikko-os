@@ -12,8 +12,9 @@ use pap_schema::{Body, StringTable, encode_frame, encode_parts};
 use pap_tree::{Mirror, Node, NodeValue, RectI, Refs, Role, States};
 use pikko_agent::computer::pap::{
     CANT_CROP, NO_CANVAS_PIXELS, PapConfig, PapRights, PapScope, PapSettings, TextContext, Turn,
-    canvas_to_crop, is_thin, load_pap_settings, node_to_element,
+    canvas_to_crop, is_thin, load_pap_settings, node_to_element, turns_text,
 };
+use pikko_agent::computer::session::CANVAS_NOT_SHOWN;
 use pikko_agent::computer::*;
 use pikko_agent::ipc::pap_rights::Rights;
 use serde_json::{Value, json};
@@ -1676,6 +1677,11 @@ async fn a_crop_the_helper_refuses_is_never_the_screen_instead() {
         assert_eq!(r.helper.canvases(), vec![20]);
         assert!(logs(&s).iter().any(|l| l == words), "{:?}", logs(&s));
         assert!(!matches!(state, SessionState::GaveUp { .. }), "{state:?}");
+        // The model is told, in plain words, that the canvas wasn't shown.
+        let call = &r.model.calls()[0];
+        let told = turns_text("", &call.turns);
+        assert!(told.contains(CANVAS_NOT_SHOWN), "{told}");
+        assert!(!told.contains(words), "the helper's words stay in the log");
     }
 }
 

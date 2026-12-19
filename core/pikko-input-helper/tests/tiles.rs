@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use pap::canvas::{CanvasConfig, CanvasSession, Canvases, Due, canvas_in, secure_bounds};
 use pap_tree::{Mirror, Node, RectI, Role, States};
-use pikko::layout::RgbaFrame;
+use pikko::layout::{BlackOut, RgbaFrame, Shown};
 use pikko::tiles::{self, PxRect, TileId};
 use pikko_agent::computer::pap::PapConfig;
 
@@ -48,6 +48,14 @@ fn paint(f: &mut RgbaFrame, r: PxRect, rgba: [u8; 4]) {
 fn px(f: &RgbaFrame, x: u32, y: u32) -> [u8; 4] {
     let i = (y * f.width + x) as usize * 4;
     f.rgba[i..i + 4].try_into().unwrap()
+}
+
+/// The black-out of a picture nothing covers and no focus rule blacks.
+fn seen() -> BlackOut {
+    BlackOut {
+        all_black: false,
+        over: vec![],
+    }
 }
 
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -114,7 +122,7 @@ fn tile_size_follows_tile_px() {
     // tile, each 32 px square.
     let mut s = CanvasSession::new(PxRect::new(0, 0, 128, 64), c, vec![]);
     let sent = s
-        .take(&screen(640, 480, BLUE), &[], Instant::now())
+        .take(&screen(640, 480, BLUE), &[], Instant::now(), seen())
         .expect("the canvas is in the picture");
     assert_eq!(sent.len(), 4 * 2);
     assert!(sent.iter().all(|t| t.rect.w == 32 && t.rect.h == 32));
@@ -127,7 +135,7 @@ fn unchanged_tiles_are_not_resent() {
     let t0 = Instant::now();
     let mut pic = screen(640, 480, BLUE);
     assert_eq!(
-        s.take(&pic, &[], t0).unwrap().len(),
+        s.take(&pic, &[], t0, seen()).unwrap().len(),
         4 * 2,
         "all, the first time"
     );
@@ -135,7 +143,9 @@ fn unchanged_tiles_are_not_resent() {
     paint(&mut pic, PxRect::new(100 + 70, 50 + 70, 10, 10), RED);
     paint(&mut pic, PxRect::new(10, 10, 20, 20), RED);
     s.damage(&[PxRect::new(170, 120, 10, 10), PxRect::new(10, 10, 20, 20)]);
-    let sent = s.take(&pic, &[], t0 + Duration::from_secs(1)).unwrap();
+    let sent = s
+        .take(&pic, &[], t0 + Duration::from_secs(1), seen())
+        .unwrap();
     assert_eq!(
         sent.iter().map(|t| t.id).collect::<Vec<_>>(),
         vec![TileId { col: 1, row: 1 }],
@@ -145,7 +155,7 @@ fn unchanged_tiles_are_not_resent() {
     // Damage that changed nothing on the canvas sends nothing.
     s.damage(&[area]);
     assert!(
-        s.take(&pic, &[], t0 + Duration::from_secs(2))
+        s.take(&pic, &[], t0 + Duration::from_secs(2), seen())
             .unwrap()
             .is_empty()
     );
@@ -162,7 +172,7 @@ fn secure_rect_tiles_are_black() {
     let mut s = CanvasSession::new(area, cfg(64, 5), vec![]);
     // A password box at 164,164 (screen picture), 64x64: the canvas's tile 1,1.
     let secure = [PxRect::new(164, 164, 64, 64), PxRect::new(0, 0, 50, 50)];
-    s.take(&screen(640, 480, BLUE), &secure, Instant::now())
+    s.take(&screen(640, 480, BLUE), &secure, Instant::now(), seen())
         .unwrap();
     let kept = s.kept().unwrap();
     let black = tiles::tile_hash(&screen(64, 64, BLACK), &PxRect::new(0, 0, 64, 64));
@@ -182,7 +192,12 @@ fn secure_rect_tiles_are_black() {
     paint(&mut pic, PxRect::new(170, 170, 20, 20), RED);
     s.damage(&[PxRect::new(170, 170, 20, 20)]);
     let sent = s
-        .take(&pic, &secure, Instant::now() + Duration::from_secs(1))
+        .take(
+            &pic,
+            &secure,
+            Instant::now() + Duration::from_secs(1),
+            seen(),
+        )
         .unwrap();
     assert!(sent.is_empty(), "{sent:?}");
 }
@@ -205,7 +220,7 @@ fn rate_never_exceeds_cap() {
         s.damage(&[PxRect::new(i % 300, 10, 4, 4)]);
         match s.due(now) {
             Due::Now => {
-                s.take(&pic, &[], now).unwrap();
+                s.take(&pic, &[], now, seen()).unwrap();
                 copies += 1;
             }
             Due::Wait(d) => assert!(d <= Duration::from_millis(200), "{d:?}"),
@@ -222,7 +237,7 @@ fn rate_never_exceeds_cap() {
         let now = t0 + Duration::from_millis(u64::from(i) * 10);
         s.damage(&[PxRect::new(5, 5, 1, 1)]);
         if s.due(now) == Due::Now {
-            s.take(&pic, &[], now).unwrap();
+            s.take(&pic, &[], now, seen()).unwrap();
             copies += 1;
         }
     }
@@ -237,7 +252,7 @@ fn idle_canvas_captures_nothing() {
     let pic = screen(640, 480, BLUE);
     // The first look takes a copy: there is no picture yet.
     assert_eq!(s.due(t0), Due::Now);
-    s.take(&pic, &[], t0).unwrap();
+    s.take(&pic, &[], t0, seen()).unwrap();
     // A second with nothing changed: never due.
     for i in 1..=100u64 {
         assert_eq!(s.due(t0 + Duration::from_millis(i * 10)), Due::Idle);
@@ -258,16 +273,19 @@ fn a_canvas_that_moves_or_another_mask_starts_afresh() {
     let pic = screen(640, 480, BLUE);
     let a = PxRect::new(0, 0, 128, 128);
     let apps = vec!["org.example.Paint".to_string()];
-    all.session(7, a, c, &apps).take(&pic, &[], Instant::now());
+    all.session(7, a, c, &apps)
+        .take(&pic, &[], Instant::now(), seen());
     assert_eq!(all.session(7, a, c, &apps).due(Instant::now()), Due::Idle);
     assert!(
         all.session(7, PxRect::new(1, 0, 128, 128), c, &apps)
             .kept()
             .is_none()
     );
-    all.session(7, a, c, &apps).take(&pic, &[], Instant::now());
+    all.session(7, a, c, &apps)
+        .take(&pic, &[], Instant::now(), seen());
     assert!(all.session(7, a, c, &[]).kept().is_none(), "another mask");
-    all.session(7, a, c, &apps).take(&pic, &[], Instant::now());
+    all.session(7, a, c, &apps)
+        .take(&pic, &[], Instant::now(), seen());
     all.clear();
     assert!(all.get(7).is_none());
 }
@@ -347,4 +365,47 @@ fn only_a_canvas_nothing_hides_is_copied() {
         assert!(secure.contains(&r.unwrap()), "{r:?} in {secure:?}");
     }
     assert!(!secure.contains(&rect(0, 40, 800, 560).unwrap()));
+}
+
+#[test]
+fn a_kept_picture_is_reused_only_under_the_same_black_out() {
+    // Fix round 1, Important 1: the kept picture was blacked out by the
+    // window list of its copy. Once focus moves to an app that isn't
+    // allowed (the whole picture black, Task 24), or a window over the
+    // canvas changes, it may not be sent again: a new copy is taken.
+    let area = PxRect::new(0, 0, 128, 128);
+    let mut s = CanvasSession::new(area, CanvasConfig::default(), vec![]);
+    let t0 = Instant::now();
+    s.take(&screen(640, 480, BLUE), &[], t0, seen()).unwrap();
+    assert!(s.kept_for(&seen()).is_some());
+    let focus_elsewhere = BlackOut {
+        all_black: true,
+        over: vec![],
+    };
+    assert!(s.kept_for(&focus_elsewhere).is_none());
+    let covered = BlackOut {
+        all_black: false,
+        over: vec![Shown {
+            rect: pikko_agent::computer::Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 50.0,
+                height: 50.0,
+            },
+            stacking: 0,
+            allowed: false,
+        }],
+    };
+    assert!(s.kept_for(&covered).is_none());
+    // A copy under the new black-out is kept under it.
+    s.take(
+        &screen(640, 480, BLACK),
+        &[],
+        t0 + Duration::from_secs(1),
+        focus_elsewhere.clone(),
+    )
+    .unwrap();
+    assert!(s.kept_for(&focus_elsewhere).is_some());
+    assert!(s.kept_for(&seen()).is_none());
+    assert_eq!(px(s.kept_for(&focus_elsewhere).unwrap(), 5, 5), BLACK);
 }

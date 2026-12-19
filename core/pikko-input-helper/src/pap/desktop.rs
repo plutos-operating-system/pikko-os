@@ -280,11 +280,6 @@ impl Desktop {
         self.sites = sites;
     }
 
-    /// The sites' rights last given.
-    pub fn sites(&self) -> Option<&HashMap<String, u8>> {
-        self.sites.as_ref()
-    }
-
     /// Turns `see text` for `app_id` on or off: while it is off no value of
     /// that app's (native or bridge) is sent. In stage 2 it is on for every
     /// built-in app.

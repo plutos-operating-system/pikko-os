@@ -1965,6 +1965,13 @@ impl InputHelper for Tee {
         let _call = self.call();
         self.note(self.inner.pap_rights(rights).await)
     }
+    async fn pap_sites(
+        &self,
+        sites: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_sites(sites).await)
+    }
     async fn pap_invoke(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
         let _call = self.call();
         self.note(self.inner.pap_invoke(inv).await)

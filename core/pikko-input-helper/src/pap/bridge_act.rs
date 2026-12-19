@@ -330,10 +330,9 @@ pub fn plan(
     // whose object isn't known gives no job (input stands in, by its rules).
     let page = path.iter().rev().find(|n| n.site.is_some());
     let page_job = match page {
-        Some(p) => match desktop.atspi_object(p.id) {
-            Some(doc) => Some(Some((doc, p.site.clone().unwrap_or_default()))),
-            None => None,
-        },
+        Some(p) => desktop
+            .atspi_object(p.id)
+            .map(|doc| Some((doc, p.site.clone().unwrap_or_default()))),
         None => Some(None),
     };
     let job = desktop

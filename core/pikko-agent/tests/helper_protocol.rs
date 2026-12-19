@@ -1154,6 +1154,7 @@ async fn pap_config_round_trips_and_is_recorded() {
         canvas_fps: 4,
         thin_min_nodes: 7,
         tile_px: 32,
+        lesson: false,
     };
     remote.pap_config(c.clone()).await.unwrap();
     assert_eq!(fake.pap_configs(), vec![c]);
@@ -1165,6 +1166,7 @@ async fn pap_config_round_trips_and_is_recorded() {
             canvas_fps: 5,
             thin_min_nodes: 5,
             tile_px: 64,
+            lesson: false,
         },
         "the [pap] defaults"
     );

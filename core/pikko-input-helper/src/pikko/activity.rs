@@ -532,6 +532,41 @@ mod tests {
         rt().block_on(l.on_hardware_input(Instant::now(), g));
     }
 
+    /// ADR-0040: in a lesson the person's clicks and typing are expected
+    /// all session: none latches, queues a Pause or counts for `since`,
+    /// and a press wait's end gives none of them back. Outside a lesson,
+    /// input pauses as ever.
+    #[test]
+    fn a_lesson_expects_the_persons_input_all_session() {
+        let ms = Duration::from_millis;
+        let (l, flag) = latch();
+        l.bar_sent(&BarState::Working);
+        assert!(!l.lesson());
+        l.set_lesson(true);
+        assert!(l.lesson());
+        let t0 = Instant::now();
+        assert!(
+            !l.note_kind(t0 + ms(10), KIND_UNKNOWN),
+            "a click doesn't pause"
+        );
+        assert!(!l.note_kind(t0 + ms(20), KIND_KEY), "nor typing");
+        assert!(!l.latched());
+        assert!(!flag.is_tripped());
+        assert!(l.take_events().is_empty());
+        assert_eq!(l.since(t0), Some(false));
+        // It is still heard, so a press is believed.
+        assert_eq!(l.input_between(t0, t0 + ms(30)), Some(true));
+        // A wait for a press, and its end: still theirs.
+        l.expect_press();
+        l.note_kind(t0 + ms(40), KIND_UNKNOWN);
+        l.press_over(None, ms(1000));
+        assert_eq!(l.since(t0), Some(false));
+        // The lesson is over: input pauses again.
+        l.set_lesson(false);
+        assert!(l.note_kind(t0 + ms(50), KIND_UNKNOWN));
+        assert_eq!(l.take_events(), vec![HelperEvent::Pause]);
+    }
+
     /// The watcher waits with no timer (Task 8: an idle helper woke 5 times
     /// a second, a 200 ms poll): nothing to read, nothing wakes it; a byte
     /// on the wake socket (a drop) does.

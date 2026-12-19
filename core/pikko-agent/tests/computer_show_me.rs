@@ -612,6 +612,7 @@ async fn a_change_between_rounds_is_the_students_step() {
 }
 
 /// The review's Minor 2: a lesson's time limit says it is the lesson's.
+/// Here the 10 minutes are the assistant's own (no wait for the person).
 #[tokio::test(start_paused = true)]
 async fn a_lessons_time_limit_says_so() {
     let clock = Arc::new(FakeClock::new());
@@ -624,8 +625,98 @@ async fn a_lessons_time_limit_says_so() {
     assert!(matches!(st, SessionState::LimitReached { .. }), "{st:?}");
     assert!(
         s.report()
-            .starts_with("I stopped because this lesson has gone on for 10 minutes"),
+            .starts_with("I stopped because I'd spent 10 minutes of my own time on this lesson"),
         "{}",
         s.report()
     );
+}
+
+// ---- ADR-0040: the person's input and time -----------------------------------
+
+/// A lesson tells the helper it is one: from then on the helper expects the
+/// person's clicks and typing, and refuses the assistant's own input. An
+/// ordinary session doesn't.
+#[tokio::test(start_paused = true)]
+async fn a_lesson_tells_the_helper_it_is_one() {
+    let r = rig(text_on());
+    let mut s = lesson();
+    step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
+    let configs = r.helper.pap_configs();
+    assert_eq!(configs.len(), 1);
+    assert!(configs[0].lesson);
+    let r = rig(text_on());
+    let mut s = Session::new("Export it");
+    s.approve(1);
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert!(!r.helper.pap_configs()[0].lesson);
+}
+
+/// The person's time on a step, and while the lesson is paused, doesn't
+/// count toward the 10-minute limit; the 40-step cap stays.
+#[tokio::test(start_paused = true)]
+async fn the_persons_time_doesnt_count() {
+    let clock = Arc::new(FakeClock::new());
+    let mut r = rig(text_on());
+    r.deps.clock = clock.clone();
+    let mut s = lesson();
+    // Three steps of 9 minutes each: 27 minutes of the person's time.
+    for _ in 0..3 {
+        let c = clock.clone();
+        r.helper
+            .push_wait_doing(Ok(WaitOutcome::True { after_ms: 540_000 }), move || {
+                c.advance(Duration::from_secs(540))
+            });
+        let st = step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
+        assert_eq!(st, SessionState::Running);
+    }
+    // Paused for 20 minutes (nothing done in time), then resumed.
+    r.helper.push_wait(Ok(WaitOutcome::TimedOut));
+    let st = step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
+    assert!(matches!(st, SessionState::Paused { .. }), "{st:?}");
+    clock.advance(Duration::from_secs(20 * 60));
+    s.resume();
+    let st = step(&r, &mut s, DONE, json!({ "summary": "Done." })).await;
+    assert!(matches!(st, SessionState::Done { .. }), "{st:?}");
+    // The step cap stays: 40 model calls, whatever the time.
+    let r = rig(text_on());
+    let mut s = lesson();
+    for _ in 0..40 {
+        step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
+    }
+    let st = step(&r, &mut s, DONE, json!({ "summary": "x" })).await;
+    assert_eq!(
+        st,
+        SessionState::LimitReached {
+            which: Limit::Steps
+        }
+    );
+}
+
+/// A whole lesson stops at 60 minutes of wall-clock time, in plain words.
+#[tokio::test(start_paused = true)]
+async fn a_lesson_stops_after_an_hour() {
+    let clock = Arc::new(FakeClock::new());
+    let mut r = rig(text_on());
+    r.deps.clock = clock.clone();
+    assert_eq!(r.deps.limits.max_lesson_time, Duration::from_secs(60 * 60));
+    let mut s = lesson();
+    for _ in 0..7 {
+        let c = clock.clone();
+        r.helper
+            .push_wait_doing(Ok(WaitOutcome::True { after_ms: 540_000 }), move || {
+                c.advance(Duration::from_secs(540))
+            });
+        let st = step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
+        assert_eq!(st, SessionState::Running);
+    }
+    // 63 minutes on the wall clock, almost none of it the assistant's.
+    let st = step(&r, &mut s, DONE, json!({ "summary": "x" })).await;
+    assert_eq!(st, SessionState::LimitReached { which: Limit::Time });
+    assert!(
+        s.report()
+            .starts_with("I stopped because this lesson has gone on for 60 minutes"),
+        "{}",
+        s.report()
+    );
+    assert_eq!(r.model.calls().len(), 7, "no model call after the cap");
 }

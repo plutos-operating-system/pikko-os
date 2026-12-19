@@ -7,8 +7,9 @@ Only what ships counts: the crates the workspaces' programs link (normal
 dependencies of workspace members, for Linux; not dev-dependencies, not
 build scripts or proc-macros) and the npm packages the UI bundles (the
 production dependencies in package-lock.json, not optional native add-ons),
-and the few files vendored into the tree ([`VENDORED`], with the licence file
-beside them).
+the few files vendored into the tree ([`VENDORED`], with the licence file
+beside them), and the data a package build fetches at a pinned version
+([`FETCHED`]: EasyPrivacy, Plutos Browser's tracker list).
 Libraries the programs load from Ubuntu (GTK, WebKitGTK, ...) carry their own
 copyright files in their own packages.
 
@@ -49,9 +50,36 @@ VENDORED = [
 ]
 
 
+# Data fetched when a package is built, pinned to one version by its sha256:
+# (folder with its licence file and its `pin`, whose VERSION= line names the
+# version, name, licence, upstream).
+FETCHED = [
+    ("desktop/apps/browser/data/easyprivacy", "EasyPrivacy", "GPL-3.0-or-later OR CC-BY-SA-3.0",
+     "https://easylist.to/"),
+]
+
+
+def pinned_version(folder):
+    with open(os.path.join(folder, "pin")) as f:
+        for line in f:
+            if line.startswith("VERSION="):
+                return line.split("=", 1)[1].strip()
+    raise SystemExit(f"{folder}/pin has no VERSION= line")
+
+
 def vendored():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     out = {}
+    for folder, name, licence, url in FETCHED:
+        path = os.path.join(root, folder)
+        version = pinned_version(path)
+        out[f"{name} {version}"] = {
+            "name": name,
+            "version": version,
+            "license": licence,
+            "url": url,
+            "texts": license_texts(path),
+        }
     for folder, name, version, licence, url in VENDORED:
         out[f"{name} {version}"] = {
             "name": name,

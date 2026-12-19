@@ -6,9 +6,10 @@
 //!
 //! The list:
 //! - is read from [`SHIPPED_LIST`] (test-hooks builds may name another in
-//!   `PIKKO_BROWSER_FILTERS`). Which list ships waits for the founder (D5):
-//!   until he picks one, none is packaged, so a release build runs with
-//!   tracking prevention only;
+//!   `PIKKO_BROWSER_FILTERS`). It is EasyPrivacy (the founder's pick, D5 and
+//!   ADR-0037), turned into WebKit's form when pikko-apps is built
+//!   (`desktop/apps/browser/data/easyprivacy/`); without it a build runs
+//!   with tracking prevention only;
 //! - is checked whole by [`validate_filter`] before WebKit sees it: one bad
 //!   rule refuses the whole list, so a list is never half applied;
 //! - is compiled once, under an id made from its bytes ([`filter_id`]): a
@@ -32,7 +33,7 @@ use pikko_browser_core::filters::{MAX_FILTER_BYTES, filter_id, validate_filter};
 use webkit6::prelude::*;
 use webkit6::{NetworkSession, UserContentFilter, UserContentFilterStore, UserContentManager};
 
-/// Where the tracker list is installed (Task 45l, after the founder's yes).
+/// Where the tracker list is installed: EasyPrivacy in WebKit's form (ADR-0037).
 pub const SHIPPED_LIST: &str = "/usr/share/pikko/browser/filters/trackers.json";
 /// The test rig's list (test-hooks builds only).
 pub const TEST_LIST_VARIABLE: &str = "PIKKO_BROWSER_FILTERS";

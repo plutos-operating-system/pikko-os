@@ -210,6 +210,9 @@ pub enum Popover {
     Menu,
     Downloads,
     Bookmarks,
+    /// About Plutos Browser: what it is built on, with credit for the tracker
+    /// list (EasyPrivacy, ADR-0037) and Reader view's Readability.
+    About,
 }
 
 /// Where a download is.
@@ -268,6 +271,8 @@ pub enum MenuItem {
     NewPrivateWindow,
     /// Task 45j: the front tab's address, alone, to Firefox.
     OpenInFirefox,
+    /// The About page, in the popover.
+    About,
 }
 
 /// `AppCall::BrowserBookmark`.

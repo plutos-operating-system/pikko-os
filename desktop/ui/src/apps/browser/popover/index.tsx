@@ -1,11 +1,12 @@
 // The popover (Task 45d): a small chrome page laid over the page area, in the chrome's own
-// context. The browser menu, the downloads list and the bookmarks open here, so nothing is ever
+// context. The browser menu, the downloads list, the bookmarks and the About page open here, so nothing is ever
 // drawn into a web page and a page can neither see nor click a menu. The host says what to show
 // (`tools.popover`); Escape closes it.
 import { useEffect, useState } from "preact/hooks";
 import type { BrowserState } from "../../../gen/apps/BrowserState";
 import { appCall, onHostEvent } from "../../../lib/appbridge";
 import { startApp } from "../../_shell";
+import { About } from "../About";
 import { Bookmarks } from "../Bookmarks";
 import { Downloads } from "../Downloads";
 import { Menu, menu } from "../Menu";
@@ -48,6 +49,7 @@ function Popover() {
       {tools.popover === "menu" ? <Menu tools={tools} /> : null}
       {tools.popover === "downloads" ? <Downloads items={tools.downloads} /> : null}
       {tools.popover === "bookmarks" ? <Bookmarks items={tools.bookmarks} /> : null}
+      {tools.popover === "about" ? <About /> : null}
     </div>
   );
 }

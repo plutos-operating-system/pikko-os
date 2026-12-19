@@ -205,3 +205,9 @@
   color: var(--quiet-on-dark);
   font-size: var(--fs-footnote);
 }
+.bt-about p {
+  margin: 0.5rem;
+}
+.bt-about .bt-sub {
+  white-space: normal;
+}

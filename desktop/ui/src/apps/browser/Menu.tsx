@@ -1,4 +1,5 @@
-// The browser menu (Task 45d; Task 45e's "New private window" and Task 45j's "Open in Firefox"). It is drawn in the popover, a small chrome view over the page,
+// The browser menu (Task 45d; Task 45e's "New private window", Task 45j's "Open in Firefox" and
+// "About Plutos Browser", which credits the tracker list, ADR-0037). It is drawn in the popover, a small chrome view over the page,
 // never in the page. Each item is one call to the host; the host does the work.
 import { useEffect, useRef } from "preact/hooks";
 import type { BrowserTools } from "../../gen/apps/BrowserTools";
@@ -77,6 +78,10 @@ export function Menu({ tools }: { tools: BrowserTools }) {
       </button>
       <button type="button" role="menuitem" class="bt-item" onClick={() => menu("bookmarks")}>
         Bookmarks
+      </button>
+      <hr class="bt-line" />
+      <button type="button" role="menuitem" class="bt-item" onClick={() => menu("about")}>
+        About Plutos Browser
       </button>
     </div>
   );

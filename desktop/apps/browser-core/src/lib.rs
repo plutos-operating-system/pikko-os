@@ -16,7 +16,8 @@
 //!   name, written as `<name>.part` until done (only the name reaches the
 //!   chrome); zoom and site permissions per exact origin, in `sites.sqlite`.
 //! - [`filters`] (Task 45e): the tracker list's shape is checked whole
-//!   before WebKit compiles it.
+//!   before WebKit compiles it; [`easylist`] turns EasyPrivacy, the list
+//!   that ships (ADR-0037), into that shape when the package is built.
 //! - [`sleep`] (Task 45f): when a background tab is put to sleep, and how
 //!   much memory the computer has left.
 //! - [`handoff`] (Task 45j): Open in Firefox hands over the address alone;
@@ -25,6 +26,7 @@
 
 pub mod bookmarks;
 pub mod downloads;
+pub mod easylist;
 pub mod filters;
 pub mod handoff;
 pub mod history;

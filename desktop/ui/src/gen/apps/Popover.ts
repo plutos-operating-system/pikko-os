@@ -3,4 +3,4 @@
 /**
  * The small chrome view over the page.
  */
-export type Popover = "menu" | "downloads" | "bookmarks";
+export type Popover = "menu" | "downloads" | "bookmarks" | "about";

@@ -193,6 +193,7 @@ pub fn menu(b: &Rc<Browser>, item: MenuItem) -> Result<Value, String> {
         MenuItem::Show => popover::show(b, Popover::Menu),
         MenuItem::Downloads => popover::show(b, Popover::Downloads),
         MenuItem::Bookmarks => popover::show(b, Popover::Bookmarks),
+        MenuItem::About => popover::show(b, Popover::About),
         MenuItem::Close => popover::close(b),
         MenuItem::Find => {
             popover::close(b);

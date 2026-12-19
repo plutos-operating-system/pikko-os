@@ -104,6 +104,11 @@ assets = [
   # sandbox works under Ubuntu's user-namespace limit. A conffile (cargo-deb
   # marks everything under /etc); debian/postinst loads it.
   ["../apps/data/apparmor/pikko-browser", "etc/apparmor.d/", "644"],
+  # Its tracker list (ADR-0037): EasyPrivacy as published, and the same rules
+  # in WebKit's form, which the browser reads. Made before `cargo deb` by
+  # desktop/apps/browser/data/easyprivacy/easyprivacy.sh (pinned by sha256).
+  ["../target/tracker-list/trackers.json", "usr/share/pikko/browser/filters/", "644"],
+  ["../target/tracker-list/easyprivacy.txt", "usr/share/pikko/browser/filters/", "644"],
   # Its web process extension (Task 45f, pikko-browser-pages): WebKit loads
   # every library in this folder into each page's web process, so the folder
   # is root's and holds this one library only.

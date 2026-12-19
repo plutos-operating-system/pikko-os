@@ -35,7 +35,7 @@ diagnostics() {
 : "${RIG_LABWC:?run through desktop/docker/cc-tests/run.sh}"
 
 # ---- the list, as the package build makes it
-desktop/apps/browser/data/easyprivacy/easyprivacy.sh build "$TMP/list"
+TRACKER_LIST_PROFILE=dev desktop/apps/browser/data/easyprivacy/easyprivacy.sh build "$TMP/list"
 [ -s "$TMP/list/trackers.json" ] || { echo "no trackers.json was made" >&2; exit 1; }
 
 cargo build --quiet --manifest-path desktop/Cargo.toml -p pikko-browser --features test-hooks
@@ -92,7 +92,8 @@ mkdir -p "$HOME"
 
 rig_spawn python3 "$TMP/proxy.py" "$TMP/requests.jsonl" >"$TMP/port"
 rig_wait '[ -s "$TMP/port" ]' 10 || { echo "the proxy did not start" >&2; exit 1; }
-export PIKKO_BROWSER_TEST_PROXY="http://127.0.0.1:$(head -n 1 "$TMP/port")"
+PIKKO_BROWSER_TEST_PROXY="http://127.0.0.1:$(head -n 1 "$TMP/port")"
+export PIKKO_BROWSER_TEST_PROXY
 from_host() { jq -c --arg h "$1" 'select(.host == $h)' "$TMP/requests.jsonl" 2>/dev/null; }
 
 rig_spawn "$BROWSER" "http://news.plutos-test.example/today.html" >"$TMP/browser.log" 2>&1

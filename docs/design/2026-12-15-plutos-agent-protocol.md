@@ -577,6 +577,28 @@ Three things the calculation shows:
   drops to 6.7 times, under the 10 times target. Outline size and how often
   it is resent need tuning in stage 1.
 
+### Measured, stage 4
+
+Scripted run on 19 December 2026, by `run_bench.sh --stage 4 --runs 5 --model script`:
+- **Where:** a test computer of the project's (Intel Core i7-8750H, 31 GB), GitHub run 50512429290, debug builds. This is not the 8 GB reference laptop.
+- **What:** every bench task, plus `notes-trip` in Notes on the PAP path: six actions a run (two New note presses, two titles, two appends), 5 runs. Notes's test build stamps each idle frame with when it was sent (`Settle.test_sent_unix_us`), and agentd logs the time from that frame to its wake. The practice pages send no idle frames: their settles are the helper looking again (Task 29's settle guess, a look every `settle_ms`).
+- **The look-again loop before Task 29** (agentd's own looks every 50 ms, Task 5): the early bench of 17 December 2026 (run 50148381943), 54 PAP steps.
+
+| Measure | Result |
+|---|---|
+| Wait-for latency: the app's idle frame to agentd awake (Notes) | p50 212 ms, p95 275 ms (191 to 287), 27 of 29 settles |
+| Of it, idle to stable: the app's last change after its idle frame | p50 30 ms, p95 33 ms (0 to 33), the 10 idle frames that came during the wait |
+| Of it, the 150 ms settle window | 150 ms |
+| Of it, the rest: the frame to the helper, the helper's last look at Stop, lock and prompts, and the answer to agentd | p50 53 ms, 28 to 110 ms (the same 10) |
+| The settle, as agentd timed it: Notes said idle | p50 159 ms, p95 250 ms (27) |
+| The settle, as agentd timed it: the helper looked again (practice pages) | p50 199 ms, p95 519 ms (137) |
+| The settle of the look-again loop before Task 29 (early bench) | p50 251 ms, p95 404 ms (54) |
+
+- The other 17 idle frames came before the wait began: Notes's verbs answer after their save, so the app was idle by the time agentd asked. Those waits took p50 156 ms, the settle window and little more.
+- **`settle_ms` stays 150.** p95 idle-to-stable in Notes is 33 ms, so the window still catches the redraw after an idle frame more than four times over. Only Notes is measured; Office's save and Files's operations are not in the bench yet.
+- The rest after the window (p50 53 ms, up to 110 ms) is the largest part that isn't the window itself. Which hop takes it is not measured yet.
+- The reference laptop run is still to do. It needs a test-hooks build of `pikko-app`, because only test builds stamp their idle frames.
+
 ### Measured, stage 7 (interim)
 
 Offline run on 18 December 2026, by `t_pap_offline.sh`:

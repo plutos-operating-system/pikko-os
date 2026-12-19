@@ -104,7 +104,11 @@ echo "Hidden at $HX,$HY; Shown at $SX,$SY ${SW}x$SH"
 TX=$((HX + 250)) TY=$((HY + 150))
 [ "$TX" -ge "$SX" ] && [ "$TY" -ge "$SY" ] && [ $((TX + 80)) -le $((SX + SW)) ] && [ $((TY + 60)) -le $((SY + SH)) ] \
   || fail "the tooltip would not lie over Shown; the windows are not where the rules put them"
-TIP="$((TX + 40)) $((TY + 30))"
+# A point of the tooltip outside Hidden's own window: Hidden is hidden
+# whole in the tree, so its window's rectangle is black in any picture of
+# the session, even where Shown covers it (as agentd's redaction does).
+TIP="$((TX + 65)) $((TY + 30))"
+[ "$((TX + 65))" -ge "$((HX + 300))" ] || fail "the tooltip point would lie in Hidden's window"
 CORNER="$((SX + SW - 20)) $((SY + SH - 20))"
 
 # stdin: drive's answers. Prints one line per answer: for a canvas node

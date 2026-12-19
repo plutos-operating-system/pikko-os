@@ -267,6 +267,17 @@ pub const MAX_PRESS_WAIT_MS: u32 = 300_000;
 /// helper, the Mac helper, a test stand-in) (Task 32).
 pub const CANT_TEACH: &str = "This helper can't show teaching marks.";
 
+/// What a helper that can't picture one canvas on its own answers
+/// `pap_canvas` with (an old helper, the Mac helper, a test stand-in)
+/// (Task 35). The step then goes on without a picture.
+pub const CANT_CROP: &str = "This helper can't show a drawing area on its own.";
+
+/// What the helper answers `pap_canvas` with for a node it may not
+/// picture: not a canvas it sent, gone, under a hidden or secure node, or
+/// in a window whose app isn't decided with `see`, `see text` and `pixels`
+/// (or is unproven) (Task 35). Nothing is copied.
+pub const NO_CANVAS_PIXELS: &str = "I may not look at that drawing area.";
+
 /// The most marks shown at once, counting each step of a `steps` mark and a
 /// canvas point's note (the shell draws at most this many).
 pub const MAX_MARKS: usize = 32;

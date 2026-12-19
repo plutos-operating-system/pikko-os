@@ -101,10 +101,13 @@ pub struct PikkoHelper {
     /// AT-SPI reader listens to the apps' events meanwhile, and only then.
     listening: Arc<std::sync::atomic::AtomicBool>,
     /// The PAP desktop tree's ids and the trees sent lately (Task 4).
-    desktop: Arc<std::sync::Mutex<Desktop>>,
+    pub(super) desktop: Arc<std::sync::Mutex<Desktop>>,
     /// agentd's `[pap]` values, from its last `PapConfig`.
-    // Kept now, read from Task 29 (the settle stage).
-    pap_config: std::sync::Mutex<PapConfig>,
+    // Kept now, read from Task 29 (the settle stage) and Task 35 (canvases).
+    pub(super) pap_config: std::sync::Mutex<PapConfig>,
+    /// Each canvas node's pictures (Task 35), until the rights change or
+    /// the session ends.
+    pub(super) canvases: tokio::sync::Mutex<crate::pap::canvas::Canvases>,
     /// The apps' rights the text-loop session decided (Task 24), until
     /// `pap_end`; None: today's loop, input goes by the other rules only.
     pub(super) pap_rights: Arc<std::sync::Mutex<Option<invoke::Decided>>>,
@@ -244,6 +247,17 @@ fn a11y_release(
 use pikko_agent::computer::pap::wire::LESSON_REFUSES;
 
 impl PikkoHelper {
+    /// Every canvas's kept picture goes, and the canvas copies' session
+    /// closes (Task 35): the rights changed, or the session ended.
+    async fn end_canvases(&self) {
+        self.canvases.lock().await.clear();
+        if let Some(wl) = self.wl.lock().await.as_ref() {
+            wl.canvas_end();
+        }
+    }
+}
+
+impl PikkoHelper {
     /// A named action (Task 17), done now.
     async fn invoke_now(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
         if !self.display_reachable() {
@@ -320,6 +334,7 @@ impl PikkoHelper {
             listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             desktop: Arc::new(std::sync::Mutex::new(Desktop::new())),
             pap_config: std::sync::Mutex::new(PapConfig::default()),
+            canvases: tokio::sync::Mutex::new(crate::pap::canvas::Canvases::default()),
             pap_rights: Arc::new(std::sync::Mutex::new(None)),
             teach: Arc::default(),
             teach_task: std::sync::Mutex::new(None),
@@ -906,6 +921,8 @@ impl InputHelper for PikkoHelper {
             .unwrap_or_else(|e| e.into_inner())
             .pixels_from(Some(&decided));
         *self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) = Some(decided);
+        // No canvas picture kept under the old rights is sent again.
+        self.end_canvases().await;
         Ok(())
     }
     async fn pap_end(&self) -> Result<(), HelperError> {
@@ -924,6 +941,7 @@ impl InputHelper for PikkoHelper {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pixels_from(None);
+        self.end_canvases().await;
         let live = self.rings.lock().await.live.take();
         if let Some(c) = live {
             c.stop().await;
@@ -941,6 +959,12 @@ impl InputHelper for PikkoHelper {
         .await;
         self.release_switch().await;
         Ok(())
+    }
+    async fn pap_canvas(&self, node: u64) -> Result<Capture, HelperError> {
+        if !self.display_reachable() {
+            return Err(HelperError::Unreachable);
+        }
+        self.canvas_now(node).await
     }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
         // A lesson (ADR-0040), or a session that isn't one.

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::action::{ComputerAction, Element, Point, Rect};
 use super::pap::{
-    CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, Mark, PapConfig, PapFiles,
-    PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope, PapUpdate,
+    CANT_CROP, CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, Mark, PapConfig,
+    PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope, PapUpdate,
 };
 
 /// A screen image. `scale` is pixels per point; a point `p` lands on pixel
@@ -244,6 +244,18 @@ pub trait InputHelper: Send + Sync {
         let _ = marks;
         Err(HelperError::Failed(CANT_TEACH.into()))
     }
+    /// A picture of canvas node `node` of the desktop tree alone (Task 35):
+    /// a crop of the screen where the canvas is, taken through the same
+    /// mask and black-out as a whole picture, at most `SNAPSHOT_WIDTH`
+    /// (720) pixels wide. `origin` and `scale` place it on the screen as
+    /// for `capture`. Refused, with nothing copied, for a node that isn't a
+    /// canvas the helper sent or whose app the session's decided rights
+    /// don't give `pixels` (`NO_CANVAS_PIXELS`). A helper that can't says
+    /// so (`CANT_CROP`).
+    async fn pap_canvas(&self, node: u64) -> Result<Capture, HelperError> {
+        let _ = node;
+        Err(HelperError::Failed(CANT_CROP.into()))
+    }
 }
 
 /// What a test's app does when it is invoked, before it answers.
@@ -275,6 +287,11 @@ struct State {
     perform_seqs: Vec<Option<u64>>,
     bars: Vec<BarState>,
     captures: usize,
+    /// The canvas nodes `pap_canvas` was asked for, in order.
+    canvases: Vec<u64>,
+    /// What `pap_canvas` answers: by default the current step's capture,
+    /// as `capture` does.
+    canvas_answer: Option<Result<Capture, HelperError>>,
     shared: bool,
     allow_shared: Vec<bool>,
     pap: VecDeque<Vec<Vec<u8>>>,
@@ -562,6 +579,14 @@ impl FakeHelper {
     pub fn captures(&self) -> usize {
         self.st().captures
     }
+    /// The canvas nodes `pap_canvas` was asked for, in order (Task 35).
+    pub fn canvases(&self) -> Vec<u64> {
+        self.st().canvases.clone()
+    }
+    /// What every `pap_canvas` answers from now on.
+    pub fn answer_canvas(&self, answer: Result<Capture, HelperError>) {
+        self.st().canvas_answer = Some(answer);
+    }
     fn check(&self) -> Result<(), HelperError> {
         match &self.st().fail {
             Some(e) => Err(e.clone()),
@@ -580,6 +605,18 @@ impl InputHelper for FakeHelper {
         self.check()?;
         let mut s = self.st();
         s.captures += 1;
+        s.current
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .ok_or_else(|| HelperError::Failed("There is nothing on screen to look at.".into()))
+    }
+    async fn pap_canvas(&self, node: u64) -> Result<Capture, HelperError> {
+        self.check()?;
+        let mut s = self.st();
+        s.canvases.push(node);
+        if let Some(a) = &s.canvas_answer {
+            return a.clone();
+        }
         s.current
             .as_ref()
             .map(|(_, c)| c.clone())

@@ -507,10 +507,43 @@ pub fn tree_elements(m: &Mirror) -> Vec<Element> {
     out
 }
 
+/// The canvas of window node `window` a thin step pictures on its own
+/// (Task 35): its biggest canvas node with bounds that no hidden or secure
+/// node holds (the first of equals, in reading order). None when it has
+/// none, or is hidden itself.
+pub fn canvas_to_crop(m: &Mirror, window: u64) -> Option<u64> {
+    let w = m.node(window)?;
+    if w.states.contains(States::HIDDEN) || w.is_secure() {
+        return None;
+    }
+    let area = |n: &Node| {
+        n.bounds
+            .map_or(0, |b| i64::from(b.w.max(0)) * i64::from(b.h.max(0)))
+    };
+    let mut best: Option<(&Node, i64)> = None;
+    let mut seen = HashSet::new();
+    let mut stack: Vec<u64> = w.children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = m.node(id) else { continue };
+        // Nothing under a hidden or secure node is shown.
+        if n.states.contains(States::HIDDEN) || n.is_secure() {
+            continue;
+        }
+        if n.role == Role::Canvas && area(n) > best.map_or(0, |(_, a)| a) {
+            best = Some((n, area(n)));
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    best.map(|(n, _)| n.id)
+}
+
 /// The canvases of every window whose app `may_capture` says no to, as
-/// elements `redact` always hides: until each canvas is captured on its own
-/// (Task 35), a picture of the screen shows a canvas only with its app's
-/// pixels right. A window with no app id counts as no.
+/// elements `redact` always hides: a picture of the screen (or of another
+/// canvas, Task 35) shows a canvas only with its app's pixels right. A
+/// window with no app id counts as no.
 pub fn canvas_elements(m: &Mirror, may_capture: impl Fn(&str) -> bool) -> Vec<Element> {
     let Some(root) = m.root() else {
         return Vec::new();

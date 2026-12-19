@@ -8,10 +8,12 @@
 //! (Task 17); `wait` waits for a condition on them (Task 28); `teach`
 //! places teaching marks on their nodes, frame by frame (Task 32);
 //! `bridge_act` does them on nodes the bridge read, through the apps' own
-//! accessibility actions (Task 41).
+//! accessibility actions (Task 41). `canvas` keeps each canvas node's
+//! pictures, damage-driven and capped (Task 35).
 
 pub mod bridge;
 pub mod bridge_act;
+pub mod canvas;
 #[cfg(target_os = "linux")]
 pub mod consumer;
 pub mod desktop;

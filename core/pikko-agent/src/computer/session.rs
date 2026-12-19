@@ -14,23 +14,32 @@ use super::bench::{BenchPath, BenchSink, Fallback, NoBench, StepTiming};
 use super::helper::{
     BarState, HELPER_STOPPED, HelperError, HelperEvent, INPUT_CUT_SHORT, InputHelper,
 };
+use super::pap::ocr::{LabelCheck, LabelWords, label_words};
 use super::pap::read::{fence, read_window};
 use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
 use super::pap::wire::{CANT_WAIT_HERE, MAX_PRESS_WAIT_MS, MAX_WAIT_MS, NO_LESSON_HERE};
 use super::pap::{
+<<<<<<< HEAD
     CANT_INVOKE, CANT_READ_TREES, Mark, PapConfig, PapFilesQuery, PapInvoke, PapInvokeOutcome,
     PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn, canvas_elements,
     focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
     node_to_element, resolve_marks, tree_elements,
+=======
+    CANT_CROP, CANT_INVOKE, CANT_READ_TREES, Mark, NO_CANVAS_PIXELS, PapFilesQuery, PapInvoke,
+    PapInvokeOutcome, PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn,
+    canvas_elements, canvas_to_crop, focused_window, hidden_elements, is_thin,
+    is_thin_without_canvas, is_unanswered, node_to_element, resolve_marks, tree_elements,
+>>>>>>> origin/main
 };
-use super::redact::{is_notification_owner, redact};
+use super::redact::{card_png, crop_redacted, is_notification_owner, ocr_png, redact};
 use super::rules::{
     LIMITED_UNDO, NO_ACT_WORDS, NeverShow, PapPlan, RIGHTS_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS,
     UNPROVEN_WORDS, Verdict, input_refused, judge, judge_pap_in, judge_text, namespace, path_at,
     path_to, plan_pap,
 };
 use super::show_me;
+use crate::ipc::CHECK_ON_COMPUTER;
 use crate::ipc::pap_rights::Rights;
 use crate::model::{ModelError, Usage};
 use crate::tier::Policy;
@@ -217,10 +226,14 @@ pub struct SessionDeps {
     /// first-use questions to ask; the service answers them. By default no
     /// gate.
     pub rights: Arc<Mutex<PapRights>>,
-    /// False: no picture is ever taken ("This device only", Task 38). The
-    /// text loop goes on without one where it would send one, and today's
-    /// screenshot loop is never run.
+    /// False: no picture is ever taken for the model ("This device only",
+    /// Task 38). The text loop goes on without one where it would send one,
+    /// and today's screenshot loop is never run. An approval card's picture
+    /// (Task 36) is still taken: it never leaves this computer.
     pub pictures: bool,
+    /// Reads the words in an approval card's picture (Task 36); none: no
+    /// check. agentd's sessions use tesseract when it is installed.
+    pub label_check: Option<Arc<dyn LabelCheck>>,
 }
 
 impl SessionDeps {
@@ -253,6 +266,7 @@ impl SessionDeps {
             changes: Arc::new(NoChanges),
             rights: Arc::new(Mutex::new(PapRights::open())),
             pictures: true,
+            label_check: None,
         }
     }
 }
@@ -269,6 +283,37 @@ pub enum SessionState {
     LimitReached { which: Limit },
 }
 
+/// What the question about a send, delete or spend step by name shows
+/// besides its words (Task 36): the thing it would press as it is on screen,
+/// so an app that names a button one thing and draws another is caught.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApprovalCard {
+    /// A PNG cut from today's picture of the screen at the node's bounds,
+    /// with the same black-outs as any look, taken while the node was where
+    /// the model's tree has it. It is for the person on this computer, so
+    /// it needs no Pixels switch (that is what the assistant may see, F19).
+    /// Only this computer's card shows it, from memory: never a model, a
+    /// request, a phone, a log or the disk.
+    pub picture: Option<Vec<u8>>,
+    /// The question's details, on every card (with the picture or without
+    /// it): what the label check found, or why there is no picture, then
+    /// "Check the screen on your computer before you approve."
+    pub notes: Vec<String>,
+}
+
+/// Why a card has no picture: no place on screen, a tree that can't be
+/// read again, or a picture that couldn't be taken or hidden.
+pub const CANT_SHOW_BUTTON: &str = "I can't show the button here.";
+
+/// Why a card has no picture: the node wasn't where the model's tree has
+/// it, just before or just after the picture was taken.
+pub const BUTTON_MOVED: &str = "The button moved while I looked, so I can't show it here.";
+
+/// The log's line when what the person said yes to changed before it was
+/// pressed: nothing is pressed, and they are asked again.
+pub const CHANGED_AFTER_YES: &str =
+    "What you said yes to changed on screen before I pressed it, so I didn't. I'll ask again.";
+
 /// What one step did, in words. Never holds a picture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StepLog {
@@ -281,6 +326,28 @@ struct Pending {
     preview: String,
     /// Earlier questions about this same action that already got a yes.
     agreed: Vec<String>,
+    /// The node a card's picture showed, as it was then (Task 36): the yes
+    /// is for it, and only while it is still so.
+    bound: Option<(u64, NodeSig)>,
+}
+
+/// What must not change about a node between its card's picture and the
+/// press: where it is, what it is and what it is called.
+#[derive(Debug, Clone, PartialEq)]
+struct NodeSig {
+    bounds: Option<pap_tree::RectI>,
+    role: Role,
+    name: String,
+}
+
+impl NodeSig {
+    fn of(n: &pap_tree::Node) -> NodeSig {
+        NodeSig {
+            bounds: n.bounds,
+            role: n.role,
+            name: n.name.clone(),
+        }
+    }
 }
 
 pub struct Session {
@@ -333,6 +400,7 @@ pub struct Session {
     /// Do-it-yourself mode (Task 33): the model only points, and each step
     /// waits for the person to do it. Nothing is ever done on screen.
     show_me: bool,
+<<<<<<< HEAD
     /// A lesson's time spent waiting for the person: its steps' waits, and
     /// while it was paused or handed over (ADR-0040).
     waited: Duration,
@@ -341,6 +409,10 @@ pub struct Session {
     /// A lesson's config went to the helper (ADR-0040): its flag must be
     /// ended with the session, or the helper replaced.
     lesson_flag_sent: bool,
+=======
+    /// The open question's picture and lines (Task 36), if it has them.
+    card: Option<ApprovalCard>,
+>>>>>>> origin/main
 }
 
 /// One step's timings and what it sent (Task 7).
@@ -493,9 +565,13 @@ impl Session {
             fallback: None,
             task: None,
             show_me: false,
+<<<<<<< HEAD
             waited: Duration::ZERO,
             idle_since: None,
             lesson_flag_sent: false,
+=======
+            card: None,
+>>>>>>> origin/main
         }
     }
 
@@ -560,6 +636,15 @@ impl Session {
         &self.state
     }
 
+    /// The open question's picture and lines (Task 36): a send, delete or
+    /// spend step by name has one; any other question none.
+    pub fn card(&self) -> Option<&ApprovalCard> {
+        match self.state {
+            SessionState::WaitingApproval { .. } => self.card.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Says yes to the question with this id. Any other id does nothing.
     pub fn approve(&mut self, id: u64) {
         if !matches!(&self.state, SessionState::WaitingApproval { id: waiting, .. } if *waiting == id)
@@ -567,6 +652,7 @@ impl Session {
             return;
         }
         self.approved = self.pending.take();
+        self.card = None;
         self.state = SessionState::Running;
         self.since = None;
     }
@@ -579,6 +665,7 @@ impl Session {
             return;
         }
         self.pending = None;
+        self.card = None;
         self.log("You said no, so I skipped it.".into());
         self.state = SessionState::Running;
         self.since = None;
@@ -596,6 +683,7 @@ impl Session {
         }
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -737,9 +825,14 @@ impl Session {
             self.acted = false;
             self.wait_for = None;
             self.fallback = None;
-            self.lap.act_began_us = Some(unix_us());
-            self.check_and_act(deps, yes.action, &elements, &agreed, now)
-                .await?;
+            // A yes to a card's picture is for that node as it was then.
+            if self.still_as_shown(deps, yes.bound.as_ref()).await {
+                self.lap.act_began_us = Some(unix_us());
+                self.check_and_act(deps, yes.action, &elements, &agreed, now)
+                    .await?;
+            } else {
+                self.ask_again(deps, yes.action, now).await?;
+            }
             self.lap.act = t.elapsed();
             if text && std::mem::take(&mut self.acted) {
                 let t = Instant::now();
@@ -1074,20 +1167,42 @@ impl Session {
         let refs = Refs::new(&tree);
         // A picture only when the tree can't show enough, or the model
         // asked; and never on the device, where the model is told so. A
-        // window thin only because of its canvases sends their pixels only
-        // with its app's pixels right (Task 34; Task 35 crops each canvas).
+        // window thin only because of its canvases sends the pixels of its
+        // biggest canvas alone, never the whole screen, and only with its
+        // app's pixels right (Tasks 34 and 35).
         let may_capture = |app: &str| pixels.contains(app);
         let min = deps.pap.thin_min_nodes;
-        let thin = focus.is_none_or(|w| {
-            is_thin_without_canvas(&tree, w, min)
-                || (is_thin(&tree, w, min)
-                    && tree
-                        .node(w)
-                        .and_then(|n| n.key.as_deref()?.strip_prefix("window."))
-                        .is_some_and(may_capture))
+        let crop = focus.and_then(|w| {
+            let only_canvas = !is_thin_without_canvas(&tree, w, min) && is_thin(&tree, w, min);
+            let app_may = tree
+                .node(w)
+                .and_then(|n| n.key.as_deref()?.strip_prefix("window."))
+                .is_some_and(may_capture);
+            (only_canvas && app_may)
+                .then(|| canvas_to_crop(&tree, w))
+                .flatten()
         });
+        let thin = crop.is_some() || focus.is_none_or(|w| is_thin_without_canvas(&tree, w, min));
         let look = std::mem::take(&mut self.look_next);
         let no_picture = (thin || look) && !deps.pictures;
+        // A thin step's canvas is pictured alone (Task 35), before the turn
+        // is written: a crop the helper refuses is said in it. A look the
+        // model asked for is of the screen (or the window it named).
+        let crop = crop.filter(|_| !look);
+        let crop_started = Instant::now();
+        let (canvas, not_shown) = match crop.filter(|_| deps.pictures) {
+            Some(node) => match h.pap_canvas(node).await {
+                Ok(c) => (Some(c), None),
+                // An older helper, or a canvas it may not show: no picture,
+                // never the whole screen in its place.
+                Err(HelperError::Failed(w)) if w == CANT_CROP || w == NO_CANVAS_PIXELS => {
+                    (None, Some(w))
+                }
+                Err(e) => return Err(e),
+            },
+            None => (None, None),
+        };
+        let crop_read = crop_started.elapsed();
 
         // The turn: a whole outline, or what changed since the last one shown.
         let moved = self
@@ -1110,6 +1225,9 @@ impl Session {
         let mut notes: Vec<String> = self.read_out.take().into_iter().collect();
         if no_picture {
             notes.push(PICTURE_NEEDS_CLOUD.to_string());
+        }
+        if not_shown.is_some() {
+            notes.push(CANVAS_NOT_SHOWN.to_string());
         }
         if !deps.pictures || self.show_me {
             notes.extend(
@@ -1151,13 +1269,27 @@ impl Session {
                 n
             }
         };
-        self.lap.redact = t.elapsed();
+        // The crop counts as reading, not as writing the turn.
+        self.lap.redact = t.elapsed().saturating_sub(crop_read);
         self.lap.screen_bytes = screen;
 
         let window = self.window.take();
+        self.lap.read += crop_read;
         let picture = if (thin || look) && deps.pictures {
+            match crop {
+                Some(_) => canvas,
+                None => {
+                    let t = Instant::now();
+                    let capture = h.capture(window.as_deref()).await?;
+                    self.lap.read += t.elapsed();
+                    Some(capture)
+                }
+            }
+        } else {
+            None
+        };
+        let picture = if let Some(capture) = picture {
             let t = Instant::now();
-            let capture = h.capture(window.as_deref()).await?;
             let mut hide = h.elements().await?;
             self.lap.read += t.elapsed();
             let t = Instant::now();
@@ -1194,6 +1326,10 @@ impl Session {
         if no_picture {
             // In the log, and not in the next turn's history: this turn says it.
             self.log(PICTURE_NEEDS_CLOUD.into());
+        }
+        if let Some(w) = not_shown {
+            // The helper's words, in the log only: this turn says it.
+            self.log(w);
         }
         self.lap.open = true;
         self.text.logged_upto = self.steps.len();
@@ -1261,6 +1397,130 @@ impl Session {
                 && p.y >= f64::from(b.y)
                 && p.y < f64::from(b.y) + f64::from(b.h)
         })
+    }
+
+    /// The card of a send, delete or spend question by name (Task 36):
+    /// the node cut from a picture of the screen taken now, through the
+    /// same black-outs as any look, and the label check. The tree is read
+    /// again just before and just after the picture: unless the node is
+    /// where the model's tree has it both times, no picture is shown. The
+    /// node as it was is given back with a picture, for the yes. When it
+    /// can't be shown, the card says so. It never fails the step.
+    async fn approval_card(
+        &mut self,
+        deps: &SessionDeps,
+        t: CardTarget,
+    ) -> (ApprovalCard, Option<(u64, NodeSig)>) {
+        let check = CHECK_ON_COMPUTER.to_string();
+        let without = |why: &str| {
+            (
+                ApprovalCard {
+                    picture: None,
+                    notes: vec![why.to_string(), check.clone()],
+                },
+                None,
+            )
+        };
+        let Some(b) = t.bounds.filter(|b| b.w > 0 && b.h > 0) else {
+            return without(CANT_SHOW_BUTTON);
+        };
+        match self.node_now(deps, t.id).await {
+            None => return without(CANT_SHOW_BUTTON),
+            Some(now) if now != t.sig => return without(BUTTON_MOVED),
+            Some(_) => {}
+        }
+        let area = Rect {
+            x: f64::from(b.x),
+            y: f64::from(b.y),
+            width: f64::from(b.w),
+            height: f64::from(b.h),
+        };
+        let Ok(capture) = deps.helper.capture(None).await else {
+            return without(CANT_SHOW_BUTTON);
+        };
+        let Ok(mut hide) = deps.helper.elements().await else {
+            return without(CANT_SHOW_BUTTON);
+        };
+        match self.node_now(deps, t.id).await {
+            None => return without(CANT_SHOW_BUTTON),
+            Some(now) if now != t.sig => return without(BUTTON_MOVED),
+            Some(_) => {}
+        }
+        hide.extend(t.hide);
+        hide.extend(self.blackout_elements());
+        let crop = crop_redacted(&capture, &hide, &self.never_show_now(deps), &area);
+        drop(capture);
+        let Some(png) = crop.as_ref().and_then(card_png) else {
+            return without(CANT_SHOW_BUTTON);
+        };
+        // A window's name is its title, not words on a button.
+        let mut words = LabelWords::NotChecked;
+        if !t.window
+            && let Some(reader) = deps.label_check.clone()
+            && let Some(read) = crop.as_ref().and_then(ocr_png)
+        {
+            let name = t.sig.name.clone();
+            words = tokio::task::spawn_blocking(move || label_words(&*reader, &read, &name))
+                .await
+                .unwrap_or(LabelWords::NotChecked);
+        }
+        let card = ApprovalCard {
+            picture: Some(png),
+            notes: vec![words.line().to_string(), check],
+        };
+        (card, Some((t.id, t.sig)))
+    }
+
+    /// Node `id` as the helper's tree has it now (agentd's copy read
+    /// again), or `None` when the tree can't be read or the node is gone.
+    async fn node_now(&mut self, deps: &SessionDeps, id: u64) -> Option<NodeSig> {
+        match self.read_tree(deps).await {
+            Ok(true) => self.text.mirror.node(id).map(NodeSig::of),
+            _ => None,
+        }
+    }
+
+    /// True when nothing binds the yes, or the node its card showed is
+    /// still as it was. A tree that can't be read counts as changed.
+    async fn still_as_shown(&mut self, deps: &SessionDeps, bound: Option<&(u64, NodeSig)>) -> bool {
+        let Some((id, sig)) = bound else {
+            return true;
+        };
+        self.node_now(deps, *id).await.as_ref() == Some(sig)
+    }
+
+    /// What the person said yes to changed before it was pressed: the yes
+    /// is set aside, and they are asked again about the node where it is
+    /// now, with a new picture (in the tree just read, as the next step
+    /// would show it). If that tree can't be shown as it is (an app waits
+    /// for its answer, its rights changed), the next step looks again.
+    async fn ask_again(
+        &mut self,
+        deps: &SessionDeps,
+        action: ComputerAction,
+        step_start: Instant,
+    ) -> Result<(), HelperError> {
+        self.log(CHANGED_AFTER_YES.into());
+        if !self.text.have_tree {
+            return Ok(());
+        }
+        let (gated, open) = {
+            let mut rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rights.gate_for(&self.text.mirror, deps.pictures && !self.show_me),
+                rights.is_open(),
+            )
+        };
+        let same_rights = open || self.text.rights_sent.as_ref() == Some(&gated.decided);
+        if !same_rights || !gated.undecided.is_empty() || gated.cant_hide {
+            return Ok(());
+        }
+        self.text.hidden_apps = gated.hidden;
+        self.text.blackout = gated.blackout;
+        self.text.no_act = gated.no_act;
+        self.text.waiting = gated.waiting;
+        self.show_tree(gated.tree);
+        self.act_by_name(deps, action, &[], step_start, false).await
     }
 
     /// Secure stand-ins for the windows a picture must black out (Task 24).
@@ -1880,6 +2140,7 @@ impl Session {
                     action,
                     preview: preview.clone(),
                     agreed: approved.to_vec(),
+                    bound: None,
                 });
                 self.state = SessionState::WaitingApproval { id, preview };
                 return Ok(());
@@ -2039,6 +2300,11 @@ impl Session {
         match verdict {
             Verdict::Allow => {}
             Verdict::AskFirst { preview } => {
+                // A send, delete or spend shows what it would press (Task 36).
+                let target = plan
+                    .as_ref()
+                    .filter(|p| p.risk >= Risk::Send)
+                    .and_then(|p| card_target(&view.mirror, p));
                 let id = self.next_id;
                 self.next_id += 1;
                 self.log(format!("Asked you first: {preview}"));
@@ -2046,7 +2312,18 @@ impl Session {
                     action,
                     preview: preview.clone(),
                     agreed: approved.to_vec(),
+                    bound: None,
                 });
+                self.card = match target {
+                    Some(t) => {
+                        let (card, bound) = self.approval_card(deps, t).await;
+                        if let Some(p) = self.pending.as_mut() {
+                            p.bound = bound;
+                        }
+                        Some(card)
+                    }
+                    None => None,
+                };
                 self.state = SessionState::WaitingApproval { id, preview };
                 return Ok(());
             }
@@ -2275,6 +2552,7 @@ impl Session {
         self.state = SessionState::Paused { why: why.into() };
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -2282,6 +2560,7 @@ impl Session {
         self.state = state;
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -2480,6 +2759,11 @@ const NO_TREE: &str = "I can't use apps' named actions here.";
 pub(crate) const CANT_READ_SCREEN: &str = "I couldn't read the screen.";
 /// What the on-device model is told, and the step log says, when the text
 /// loop would send a picture with "This device only" on (Task 38).
+/// What the model is told when a thin step's canvas couldn't be pictured
+/// (the helper refused the crop, or can't make one): it gets no picture,
+/// never the whole screen instead (Task 35).
+pub const CANVAS_NOT_SHOWN: &str =
+    "I couldn't show you the drawing area's pixels this time, so there is no picture of it.";
 pub const PICTURE_NEEDS_CLOUD: &str =
     "Part of this screen can only be read with a picture, which needs the cloud.";
 /// Why a session or a look on the device stops when the apps' trees can't
@@ -2559,6 +2843,30 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
                 Fallback::Picture
             }
         }
+    })
+}
+
+/// What a card's picture is cut from (Task 36): the node's bounds and
+/// name, whether it is a window, and what the tree says to black out
+/// besides the helper's list (hidden and never-readable windows, password
+/// fields, protected panes).
+struct CardTarget {
+    id: u64,
+    bounds: Option<pap_tree::RectI>,
+    /// The node as the model's tree has it.
+    sig: NodeSig,
+    window: bool,
+    hide: Vec<Element>,
+}
+
+fn card_target(m: &Mirror, p: &PapPlan) -> Option<CardTarget> {
+    let node = m.node(p.node?)?;
+    Some(CardTarget {
+        id: node.id,
+        bounds: node.bounds,
+        sig: NodeSig::of(node),
+        window: node.role == Role::Window,
+        hide: hidden_elements(m),
     })
 }
 

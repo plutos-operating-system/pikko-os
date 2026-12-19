@@ -37,7 +37,7 @@ diagnostics() {
   echo "--- what the model was shown last" >&2
   cat "$TMP/dump/outline.txt" >&2 2>/dev/null || echo "(none)" >&2
   echo "--- pap-rights.toml" >&2
-  cat "$RIGHTS" >&2 2>/dev/null || echo "(none)" >&2
+  cat "${RIGHTS:-/nonexistent}" >&2 2>/dev/null || echo "(none)" >&2
 }
 fail() { echo "$*" >&2; exit 1; }
 

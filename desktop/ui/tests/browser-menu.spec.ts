@@ -86,6 +86,8 @@ test("the menu answers the arrow keys", async ({ page }) => {
   await expect(page.getByRole("menuitem", { name: "Zoom out" })).toBeFocused();
   await page.keyboard.press("ArrowUp");
   await page.keyboard.press("ArrowUp");
+  await expect(page.getByRole("menuitem", { name: "About Plutos Browser" })).toBeFocused();
+  await page.keyboard.press("ArrowUp");
   await expect(page.getByRole("menuitem", { name: "Bookmarks" })).toBeFocused();
   await page.keyboard.press("Home");
   await expect(page.getByRole("menuitem", { name: "Find in page" })).toBeFocused();
@@ -146,6 +148,28 @@ test("bookmarks open and go", async ({ page }) => {
   await page.getByRole("button", { name: "Remove Maps" }).click();
   const ops = (await callsNamed(page, "browser_bookmark")).map((c) => (c as { args: { op: unknown } }).args.op);
   expect(ops).toEqual([{ kind: "open", id: 4 }, { kind: "remove", id: 9 }]);
+  expect(await serious(page)).toEqual([]);
+});
+
+// The tracker list, EasyPrivacy (ADR-0037), is credited where the person can read it: the
+// browser's About page names the list, its authors and its licences.
+test("About credits the tracker list", async ({ page }) => {
+  await mountApp(page, "browser/popover", { replies: { browser_ready: state({ popover: "menu" }) } });
+  await page.getByRole("menuitem", { name: "About Plutos Browser" }).click();
+  const last = (await callsNamed(page, "browser_menu")).at(-1) as { args: { item: string } };
+  expect(last.args.item).toBe("about");
+
+  await show(page, { popover: "about" });
+  const about = page.getByRole("region", { name: "About Plutos Browser" });
+  await expect(about).toBeVisible();
+  await expect(about).toContainText("Plutos Browser");
+  await expect(about).toContainText("Trackers are blocked with EasyPrivacy, by The EasyList authors (easylist.to)");
+  await expect(about).toContainText("Creative Commons Attribution-ShareAlike 3.0");
+  await expect(about).toContainText("GNU General Public License, version 3 or later");
+  await expect(about).toContainText("Readability, by Mozilla");
+  // Back to the menu, as from the other lists.
+  await page.getByRole("button", { name: "‹ Menu" }).click();
+  expect(((await callsNamed(page, "browser_menu")).at(-1) as { args: { item: string } }).args.item).toBe("show");
   expect(await serious(page)).toEqual([]);
 });
 

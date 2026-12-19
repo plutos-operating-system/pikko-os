@@ -175,6 +175,24 @@ dpkg-query -L pikko-apps | grep -qx "$X/libpikko_browser_pages.so" || fail "pikk
 nm -D --defined-only "$X/libpikko_browser_pages.so" | grep -qw webkit_web_process_extension_initialize ||
   fail "the extension has no WebKit entry point"
 echo "browser: binary and AppArmor profile OK"
+# Its tracker list (ADR-0037): EasyPrivacy as published, and the same rules
+# in WebKit's form, which the browser reads; root's, and credited in the
+# notices with the version that ships.
+F=/usr/share/pikko/browser/filters
+for f in trackers.json easyprivacy.txt; do
+  [ "$(stat -c '%U:%G %a' "$F/$f")" = "root:root 644" ] || fail "$F/$f is missing, or not root's 644"
+  dpkg-query -L pikko-apps | grep -qx "$F/$f" || fail "pikko-apps does not own $F/$f"
+done
+grep -qx '! Title: EasyPrivacy' "$F/easyprivacy.txt" || fail "$F/easyprivacy.txt is not EasyPrivacy"
+n="$(python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))
+assert all(set(x) == {"trigger", "action"} for x in r)
+print(len(r))' "$F/trackers.json")" || fail "$F/trackers.json is not a list of rules"
+[ "$n" -gt 40000 ] || fail "$F/trackers.json has only $n rules"
+v="$(sed -n 's/^! Version: //p' "$F/easyprivacy.txt")"
+grep -q "^EasyPrivacy $v (GPL-3.0-or-later OR CC-BY-SA-3.0) <https://easylist.to/>" /usr/share/doc/pikko-apps/THIRD-PARTY-NOTICES.txt ||
+  fail "the notices do not credit EasyPrivacy $v"
+echo "browser: tracker list OK ($n rules, EasyPrivacy $v)"
 
 for b in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts /usr/bin/pikko-camera /usr/libexec/pikko/pikko-scan \
   /usr/libexec/pikko/pikko-ringer /usr/bin/pikko-browser; do

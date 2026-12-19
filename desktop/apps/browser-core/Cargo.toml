@@ -16,4 +16,6 @@ toml = "~1.2"
 url = "~2.5"
 
 [dev-dependencies]
+# The tracker-list tests read the rules' addresses as WebKit would.
+regex = "1"
 tempfile = "3"

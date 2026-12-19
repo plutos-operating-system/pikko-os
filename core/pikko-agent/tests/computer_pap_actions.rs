@@ -1492,7 +1492,7 @@ fn rights_with_pixels(pixels: bool) -> Arc<Mutex<PapRights>> {
         "[apps.\"{APP}\"]\nsee = true\nsee_text = true\nact = true\npixels = {pixels}\nteach = true\n"
     );
     Arc::new(Mutex::new(PapRights::from_text(
-        Some(&text),
+        Some(text.as_str()),
         NeverShow::default(),
     )))
 }

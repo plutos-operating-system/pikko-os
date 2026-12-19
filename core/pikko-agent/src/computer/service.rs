@@ -745,8 +745,9 @@ impl ComputerService {
                         }
                     }
                 }
-                self.questions
-                    .remove_where(|q| matches!(q, Question::Click { sid: s, .. } if *s == sid));
+                // Answered, it is gone already; left open by a Stop, it is
+                // closed for every client (the dock drops its picture).
+                self.close_clicks(sid);
             } else {
                 let running = session.state() == &SessionState::Running;
                 {
@@ -809,8 +810,7 @@ impl ComputerService {
         if last.as_ref() != Some(&view) {
             self.publish_session(view);
         }
-        self.questions
-            .remove_where(|q| matches!(q, Question::Click { sid: s, .. } if *s == sid));
+        self.close_clicks(sid);
         // An unanswered first-use question goes with its session.
         for id in self
             .questions
@@ -837,6 +837,21 @@ impl ComputerService {
         // The helper is dropped after its idle time, like after a look.
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).uses += 1;
         self.schedule_idle_close();
+    }
+
+    /// Closes session `sid`'s open click question, if any, for every client
+    /// (`QuestionClosed`): a Stop, the helper going away or the session's end
+    /// leaves nothing waiting, and the dock drops its card and picture.
+    fn close_clicks(&self, sid: u64) {
+        for id in self
+            .questions
+            .drain_where(|q| matches!(q, Question::Click { sid: s, .. } if *s == sid))
+        {
+            self.events.publish(Response::QuestionClosed {
+                id,
+                how: Settled::Expired,
+            });
+        }
     }
 
     /// The apps the session reads, when that changed since the shell was

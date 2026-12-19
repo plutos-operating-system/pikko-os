@@ -784,11 +784,17 @@ fn bind_private(socket: &Path) -> std::io::Result<UnixListener> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     // No core file: a crash must not leave a picture of the screen (a look,
-    // or an approval card's, Task 36) on disk.
-    #[cfg(target_os = "linux")]
-    // SAFETY: prctl with PR_SET_DUMPABLE takes plain integers.
+    // or an approval card's, Task 36) on disk. The limit is inherited across
+    // fork and exec, so the input helper and the label reader have it too.
+    // (Not PR_SET_DUMPABLE: exec resets it, and it hides agentd's memory
+    // use from pikko-mem.)
+    // SAFETY: setrlimit reads a plain struct that outlives the call.
     unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
     }
     // Note the program file before the socket exists: anything that sees the
     // socket may already be replacing the file (an upgrade, or the restart

@@ -1423,9 +1423,8 @@ async fn an_old_helper_cant_show_marks() {
 
 use std::sync::Mutex;
 
-use pikko_agent::computer::pap::rights::app_name;
 use pikko_agent::computer::pap::{LabelCheck, MISMATCH, PapRights, TesseractCheck, label_says};
-use pikko_agent::computer::session::{CANT_SHOW_BUTTON, pixels_off_words};
+use pikko_agent::computer::session::CANT_SHOW_BUTTON;
 use pikko_agent::ipc::CHECK_ON_COMPUTER;
 
 /// The card tests' screen: 800x600, every pixel saying where it is.
@@ -1591,43 +1590,29 @@ async fn crop_has_the_same_black_outs_as_any_look() {
     }
 }
 
-/// The founder's rule for this task: a card never shows an app whose
-/// Pixels switch is off. It says so and keeps to the name. With the switch
-/// on, the picture comes from today's capture of the screen.
+/// The Pixels switch is what the assistant may see. The card's picture is
+/// for the person, on their own computer (F19): an app with Pixels off
+/// still gets one, cut from today's capture (`capture`), never a per-surface
+/// capture of the app.
 #[tokio::test]
-async fn crop_needs_the_pixels_right_and_says_so() {
+async fn crop_works_without_pixels_right() {
     let mut r = card_rig();
     r.deps.rights = rights_with_pixels(false);
     let mut s = session_on(tree());
-    let id = ask_send_on_save(&r, &mut s).await;
-    let card = s.card().expect("a card").clone();
-    assert_eq!(card.picture, None, "no picture of an app without Pixels");
-    assert_eq!(
-        card.notes,
-        vec![
-            pixels_off_words(&app_name(APP)),
-            CHECK_ON_COMPUTER.to_string()
-        ]
-    );
-    assert_eq!(card.away, None, "the lines already say it, everywhere");
-    assert_eq!(r.helper.captures(), 1, "no picture is taken for the card");
-    let SessionState::WaitingApproval { preview, .. } = s.state().clone() else {
-        panic!("still asking");
-    };
-    assert!(preview.contains("Save"), "the name only: {preview}");
-    s.decline(id);
-
-    r.deps.rights = rights_with_pixels(true);
-    let mut s = session_on(tree());
     ask_send_on_save(&r, &mut s).await;
-    assert!(s.card().unwrap().picture.is_some());
-    assert_eq!(r.helper.captures(), 3, "this step's look, then the card's");
-    // A window no app owns: no.
+    let card = s.card().expect("a card").clone();
+    let img = decoded(card.picture.as_deref().expect("a picture without Pixels"));
+    assert_eq!(img.dimensions(), (100, 40));
+    for (x, y, p) in img.enumerate_pixels() {
+        assert_eq!(*p, screen_px(120 + x, 10 + y), "at {x},{y}");
+    }
+    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    assert_eq!(card.away.as_deref(), Some(CHECK_ON_COMPUTER));
+    assert_eq!(r.helper.captures(), 2, "the step's look, then the card's");
+    // A window no app owns gets one too.
     let mut s = session_on(tree_with(|nodes| nodes[1].key = None));
     ask_send_on_save(&r, &mut s).await;
-    let card = s.card().unwrap();
-    assert_eq!(card.picture, None);
-    assert_eq!(card.notes[0], pixels_off_words("this app"));
+    assert!(s.card().unwrap().picture.is_some());
 }
 
 /// A node with no place on the picture: no picture, said plainly. ("This

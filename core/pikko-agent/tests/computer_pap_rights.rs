@@ -1575,7 +1575,7 @@ fn the_rights_switches_are_refused_in_any_loop_and_the_rest_of_settings_is_as_be
 // ---- approval cards show the real button (Task 36) -----------------------------
 
 use base64::Engine as _;
-use pikko_agent::computer::session::{CANT_SHOW_BUTTON, pixels_off_words};
+use pikko_agent::computer::session::CANT_SHOW_BUTTON;
 use pikko_agent::ipc::CHECK_ON_COMPUTER;
 
 const MAIL_WITH_PIXELS: &str = "[apps.\"org.example.Mail\"]\nsee = true\nsee_text = true\nact = true\npixels = true\nteach = true\n";
@@ -1583,7 +1583,12 @@ const MAIL_WITH_PIXELS: &str = "[apps.\"org.example.Mail\"]\nsee = true\nsee_tex
 /// Mail (0,0 100x75) with "Send" (6, at 80,10 40x20, `mail.send`), half
 /// over Notes (100,0 100x75, built in: its Pixels switch is off).
 fn card_desk() -> Mirror {
-    let nodes = vec![
+    card_desk_with(|_| {})
+}
+
+/// `card_desk()` with its nodes changed by `edit` first.
+fn card_desk_with(edit: impl FnOnce(&mut Vec<Node>)) -> Mirror {
+    let mut nodes = vec![
         Node {
             key: Some("desktop".into()),
             children: vec![2, 30],
@@ -1615,6 +1620,7 @@ fn card_desk() -> Mirror {
             ..node(31, Role::Button, "New note")
         },
     ];
+    edit(&mut nodes);
     let mut m = Mirror::from_tree(0, 1, nodes, Some(6));
     m.set_actions(vec![pap_tree::Action {
         index: 100,
@@ -1636,40 +1642,41 @@ fn send_by_name() -> Value {
     json!({ "node": "#6", "action": "mail.send" })
 }
 
+/// The card's picture is for the person (F19): the Pixels switch, which
+/// is what the assistant may see, changes nothing in it. A password field
+/// in it is black.
 #[tokio::test(start_paused = true)]
-async fn a_card_never_shows_an_app_whose_pixels_are_off() {
-    let r = rig(true, gate(Some(MAIL_WITH_PIXELS)));
-    r.helper.push_pap(snap(&card_desk(), 10));
-    let mut s = session();
-    let st = step(&r, &mut s, ACT, send_by_name()).await;
-    assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
-    let card = s.card().expect("a send shows what it would press");
-    let png = card.picture.as_deref().expect("Mail's Pixels switch is on");
-    let img = image::load_from_memory_with_format(png, ImageFormat::Png)
-        .unwrap()
-        .to_rgba8();
-    assert_eq!(img.dimensions(), (40, 20));
-    for (x, y, p) in img.enumerate_pixels() {
-        if x < 20 {
-            assert_eq!(*p, screen_px(80 + x, 10 + y), "Mail at {x},{y}");
-        } else {
-            assert_eq!(*p, Rgba([0, 0, 0, 255]), "Notes at {x},{y}");
+async fn a_card_shows_its_crop_whatever_the_pixels_switch() {
+    for saved in [MAIL_WITH_PIXELS, MAIL_SAVED] {
+        let r = rig(true, gate(Some(saved)));
+        // A password field under the left of "Send".
+        let desk = card_desk_with(|nodes| {
+            nodes[1].children.push(7);
+            nodes.push(Node {
+                states: States::ENABLED | States::SECURE,
+                bounds: rect(80, 10, 10, 20),
+                ..node(7, Role::PasswordInput, "Password")
+            });
+        });
+        r.helper.push_pap(snap(&desk, 10));
+        let mut s = session();
+        let st = step(&r, &mut s, ACT, send_by_name()).await;
+        assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
+        let card = s.card().expect("a send shows what it would press");
+        let png = card.picture.as_deref().expect("a picture, Pixels or not");
+        let img = image::load_from_memory_with_format(png, ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (40, 20));
+        for (x, y, p) in img.enumerate_pixels() {
+            if x < 10 {
+                assert_eq!(*p, Rgba([0, 0, 0, 255]), "password at {x},{y}");
+            } else {
+                assert_eq!(*p, screen_px(80 + x, 10 + y), "{saved}: at {x},{y}");
+            }
         }
+        assert!(card.notes.is_empty(), "{:?}", card.notes);
     }
-    // Without Mail's switch the card shows nothing of it, and says so.
-    let r = rig(true, gate(Some(MAIL_SAVED)));
-    r.helper.push_pap(snap(&card_desk(), 10));
-    let mut s = session();
-    step(&r, &mut s, ACT, send_by_name()).await;
-    let card = s.card().expect("a card");
-    assert_eq!(card.picture, None);
-    assert_eq!(
-        card.notes,
-        vec![
-            pixels_off_words(&app_name(MAIL)),
-            CHECK_ON_COMPUTER.to_string()
-        ]
-    );
 }
 
 #[tokio::test(start_paused = true)]

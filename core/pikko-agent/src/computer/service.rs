@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::consent::{PendingStore, QUESTION_TTL, ScreenAccess};
 pub use super::helper::HELPER_STOPPED;
 use super::helper::{BarState, Capture, HelperError, HelperEvent, InputHelper, Permission};
+use super::pap::ocr::{LabelCheck, TesseractCheck};
 use super::pap::rights::{ALWAYS, NO, THIS_TIME, app_name, question_details, question_summary};
 use super::pap::undo::{AppUndo, ScreenChanges, ScreenToken};
 use super::pap::{
@@ -246,6 +247,9 @@ pub struct ComputerService {
     /// `pap-rights.toml` (the shell writes it), read at each session's
     /// start; none: no rights gate (Task 24).
     pap_rights: Mutex<Option<PathBuf>>,
+    /// Reads the words in an approval card's picture (Task 36): tesseract
+    /// when it is installed, else none (no check).
+    label_check: Mutex<Option<Arc<dyn LabelCheck>>>,
 }
 
 impl ComputerService {
@@ -279,7 +283,16 @@ impl ComputerService {
             policy: Mutex::new(None),
             changes: Mutex::new(None),
             pap_rights: Mutex::new(None),
+            label_check: Mutex::new(
+                TesseractCheck::installed().map(|t| Arc::new(t) as Arc<dyn LabelCheck>),
+            ),
         })
+    }
+
+    /// Sessions read the words in approval cards' pictures with this
+    /// (none: no check). By default tesseract, when it is installed.
+    pub fn set_label_check(&self, check: Option<Arc<dyn LabelCheck>>) {
+        *self.label_check.lock().unwrap_or_else(|e| e.into_inner()) = check;
     }
 
     /// Sessions go by the apps' rights saved here (`pap-rights.toml`), read
@@ -419,6 +432,7 @@ impl ComputerService {
                 .collect(),
             approve_label: Some("Look".into()),
             place: Some(place_of(&route)),
+            away_note: None,
         };
         self.questions.add(
             question.clone(),
@@ -490,6 +504,7 @@ impl ComputerService {
             details,
             approve_label: Some("Start".into()),
             place: Some(place_of(&route)),
+            away_note: None,
         };
         self.questions.add(
             question.clone(),
@@ -645,6 +660,11 @@ impl ComputerService {
         deps.bench = super::bench::sink_for(&deps.pap);
         deps.policy = self.session_policy();
         deps.rights = rights.clone();
+        deps.label_check = self
+            .label_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(c) = self
             .changes
             .lock()
@@ -683,18 +703,31 @@ impl ComputerService {
             }
             if let SessionState::WaitingApproval { id, preview } = session.state().clone() {
                 let (tx, mut rx) = mpsc::unbounded_channel();
+                // A send, delete or spend by name: what it would press, for
+                // this computer's card only, and its lines (Task 36).
+                let card = session.card().cloned().unwrap_or_default();
                 let question = PendingQuestion {
                     id: Uuid::new_v4(),
                     summary: preview,
-                    details: Vec::new(),
+                    details: card.notes,
                     approve_label: Some("Click".into()),
                     place: Some(place),
+                    away_note: card.away,
                 };
                 self.questions.add(
                     question.clone(),
                     Question::Click { sid, answers: tx },
                     self.clock.now(),
                 );
+                if let Some(png) = &card.picture {
+                    use base64::Engine as _;
+                    // Before the question, as `PapAsk`: the card has it
+                    // when it shows. Never in `Pending` or `QuestionDetails`.
+                    self.events.publish(Response::QuestionPicture {
+                        id: question.id,
+                        png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+                    });
+                }
                 self.publish_question(&question);
                 self.publish_view(&mut last, &session, &estimate, place);
                 loop {
@@ -1075,6 +1108,7 @@ impl ComputerService {
                 details: vec![question_details(&name)],
                 approve_label: Some(THIS_TIME.into()),
                 place: None,
+                away_note: None,
             };
             self.questions.add(
                 question.clone(),

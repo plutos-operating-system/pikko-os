@@ -1035,6 +1035,7 @@ function CardView({ card, cardKey, armed, busy, note, headingRef, canRetry, aske
         "needs_approval",
         card.summary,
         <>
+          {card.picture && <Shot png={card.picture} />}
           <Details items={card.details} />
           {card.not_run.length > 0 && (
             <div class="not-run" data-part="not-run">
@@ -1099,6 +1100,48 @@ function CardView({ card, cardKey, armed, busy, note, headingRef, canRetry, aske
     case "assistant_too_old":
       return frame("assistant_too_old", "Plutos's assistant needs an update.", noteLine, closeBtn);
   }
+}
+
+/** What a risky screen step would press, as it is on this screen now
+ * (agentd's PNG, already checked to be base64 by the shell). Drawn on a
+ * canvas from the bytes, so no URL is ever loaded. A picture that can't be
+ * read leaves an empty box. Only this computer's card has one. */
+function pngBytes(b64: string) {
+  try {
+    return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  } catch {
+    return null;
+  }
+}
+
+function Shot({ png }: { png: string }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    let live = true;
+    const bytes = pngBytes(png);
+    if (!bytes) return;
+    void createImageBitmap(new Blob([bytes], { type: "image/png" }))
+      .then((bmp) => {
+        const c = ref.current;
+        if (live && c) {
+          c.width = bmp.width;
+          c.height = bmp.height;
+          c.getContext("2d")?.drawImage(bmp, 0, 0);
+          c.dataset.drawn = "true";
+        }
+        bmp.close();
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [png]);
+  return (
+    <figure class="card-shot" data-part="shot">
+      <canvas ref={ref} width={0} height={0} role="img" aria-label="What it would press, as on your screen now" />
+      <figcaption>On your screen now</figcaption>
+    </figure>
+  );
 }
 
 /** An approval's exact list: always its first items in view, scrollable

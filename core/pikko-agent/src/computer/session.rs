@@ -14,6 +14,7 @@ use super::bench::{BenchPath, BenchSink, Fallback, NoBench, StepTiming};
 use super::helper::{
     BarState, HELPER_STOPPED, HelperError, HelperEvent, INPUT_CUT_SHORT, InputHelper,
 };
+use super::pap::ocr::{LabelCheck, label_warning};
 use super::pap::read::{fence, read_window};
 use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
@@ -24,13 +25,14 @@ use super::pap::{
     focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
     node_to_element, resolve_marks, tree_elements,
 };
-use super::redact::{is_notification_owner, redact};
+use super::redact::{card_png, crop_redacted, is_notification_owner, ocr_png, redact};
 use super::rules::{
     LIMITED_UNDO, NO_ACT_WORDS, NeverShow, PapPlan, RIGHTS_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS,
     UNPROVEN_WORDS, Verdict, input_refused, judge, judge_pap_in, judge_text, namespace, path_at,
     path_to, plan_pap,
 };
 use super::show_me;
+use crate::ipc::CHECK_ON_COMPUTER;
 use crate::ipc::pap_rights::Rights;
 use crate::model::{ModelError, Usage};
 use crate::tier::Policy;
@@ -216,6 +218,9 @@ pub struct SessionDeps {
     /// text loop goes on without one where it would send one, and today's
     /// screenshot loop is never run.
     pub pictures: bool,
+    /// Reads the words in an approval card's picture (Task 36); none: no
+    /// check. agentd's sessions use tesseract when it is installed.
+    pub label_check: Option<Arc<dyn LabelCheck>>,
 }
 
 impl SessionDeps {
@@ -248,6 +253,7 @@ impl SessionDeps {
             changes: Arc::new(NoChanges),
             rights: Arc::new(Mutex::new(PapRights::open())),
             pictures: true,
+            label_check: None,
         }
     }
 }
@@ -263,6 +269,33 @@ pub enum SessionState {
     Stopped,
     LimitReached { which: Limit },
 }
+
+/// What the question about a send, delete or spend step by name shows
+/// besides its words (Task 36): the thing it would press as it is on screen,
+/// so an app that names a button one thing and draws another is caught.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApprovalCard {
+    /// A PNG cut from today's picture of the screen at the node's bounds,
+    /// with the same black-outs as any look, of an app whose Pixels switch
+    /// is on. Only this computer's card shows it: never a model, never a
+    /// phone.
+    pub picture: Option<Vec<u8>>,
+    /// Lines the question adds to its details, shown everywhere: why there
+    /// is no picture, or that the words on screen differ from the name.
+    pub notes: Vec<String>,
+    /// The line a card away from this computer shows in place of the
+    /// picture (`PendingQuestion::away_note`).
+    pub away: Option<String>,
+}
+
+/// Why a card has no picture: the app's Pixels switch is off.
+pub fn pixels_off_words(app: &str) -> String {
+    format!("Pixels is off for {app}, so I can't show the button here.")
+}
+
+/// Why a card has no picture: anything else (no place on screen, the
+/// picture couldn't be taken or hidden, "This device only").
+pub const CANT_SHOW_BUTTON: &str = "I can't show the button here.";
 
 /// What one step did, in words. Never holds a picture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -328,6 +361,8 @@ pub struct Session {
     /// Do-it-yourself mode (Task 33): the model only points, and each step
     /// waits for the person to do it. Nothing is ever done on screen.
     show_me: bool,
+    /// The open question's picture and lines (Task 36), if it has them.
+    card: Option<ApprovalCard>,
 }
 
 /// One step's timings and what it sent (Task 7).
@@ -464,6 +499,7 @@ impl Session {
             fallback: None,
             task: None,
             show_me: false,
+            card: None,
         }
     }
 
@@ -502,6 +538,15 @@ impl Session {
         &self.state
     }
 
+    /// The open question's picture and lines (Task 36): a send, delete or
+    /// spend step by name has one; any other question none.
+    pub fn card(&self) -> Option<&ApprovalCard> {
+        match self.state {
+            SessionState::WaitingApproval { .. } => self.card.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Says yes to the question with this id. Any other id does nothing.
     pub fn approve(&mut self, id: u64) {
         if !matches!(&self.state, SessionState::WaitingApproval { id: waiting, .. } if *waiting == id)
@@ -509,6 +554,7 @@ impl Session {
             return;
         }
         self.approved = self.pending.take();
+        self.card = None;
         self.state = SessionState::Running;
         self.since = None;
     }
@@ -521,6 +567,7 @@ impl Session {
             return;
         }
         self.pending = None;
+        self.card = None;
         self.log("You said no, so I skipped it.".into());
         self.state = SessionState::Running;
         self.since = None;
@@ -538,6 +585,7 @@ impl Session {
         }
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -1165,6 +1213,68 @@ impl Session {
                 && p.y >= f64::from(b.y)
                 && p.y < f64::from(b.y) + f64::from(b.h)
         })
+    }
+
+    /// The card of a send, delete or spend question by name (Task 36):
+    /// the node cut from a picture of the screen taken now, through the
+    /// same black-outs as any look, and the label check. Without its app's
+    /// Pixels switch no picture is taken; the card says so, and why there
+    /// is none when it can't be shown otherwise. It never fails the step.
+    async fn approval_card(&mut self, deps: &SessionDeps, t: CardTarget) -> ApprovalCard {
+        let without = |why: String| ApprovalCard {
+            picture: None,
+            notes: vec![why, CHECK_ON_COMPUTER.to_string()],
+            away: None,
+        };
+        if !may_show_pixels(deps, t.app.as_deref()) {
+            let app = t
+                .app
+                .as_deref()
+                .map_or_else(|| "this app".to_string(), app_name);
+            return without(pixels_off_words(&app));
+        }
+        let Some(b) = t.bounds.filter(|b| b.w > 0 && b.h > 0) else {
+            return without(CANT_SHOW_BUTTON.into());
+        };
+        // "This device only": no picture is ever taken.
+        if !deps.pictures {
+            return without(CANT_SHOW_BUTTON.into());
+        }
+        let area = Rect {
+            x: f64::from(b.x),
+            y: f64::from(b.y),
+            width: f64::from(b.w),
+            height: f64::from(b.h),
+        };
+        let Ok(capture) = deps.helper.capture(None).await else {
+            return without(CANT_SHOW_BUTTON.into());
+        };
+        let Ok(mut hide) = deps.helper.elements().await else {
+            return without(CANT_SHOW_BUTTON.into());
+        };
+        hide.extend(t.hide);
+        hide.extend(self.blackout_elements());
+        let crop = crop_redacted(&capture, &hide, &self.never_show_now(deps), &area);
+        drop(capture);
+        let Some(png) = crop.as_ref().and_then(card_png) else {
+            return without(CANT_SHOW_BUTTON.into());
+        };
+        let mut notes = Vec::new();
+        // A window's name is its title, not words on a button.
+        if !t.window
+            && let Some(check) = deps.label_check.clone()
+            && let Some(read) = crop.as_ref().and_then(ocr_png)
+        {
+            let name = t.name;
+            let warning =
+                tokio::task::spawn_blocking(move || label_warning(&*check, &read, &name)).await;
+            notes.extend(warning.ok().flatten().map(String::from));
+        }
+        ApprovalCard {
+            picture: Some(png),
+            notes,
+            away: Some(CHECK_ON_COMPUTER.to_string()),
+        }
     }
 
     /// Secure stand-ins for the windows a picture must black out (Task 24).
@@ -1914,6 +2024,11 @@ impl Session {
         match verdict {
             Verdict::Allow => {}
             Verdict::AskFirst { preview } => {
+                // A send, delete or spend shows what it would press (Task 36).
+                let target = plan
+                    .as_ref()
+                    .filter(|p| p.risk >= Risk::Send)
+                    .map(|p| card_target(deps, &view.mirror, p));
                 let id = self.next_id;
                 self.next_id += 1;
                 self.log(format!("Asked you first: {preview}"));
@@ -1922,6 +2037,10 @@ impl Session {
                     preview: preview.clone(),
                     agreed: approved.to_vec(),
                 });
+                self.card = match target {
+                    Some(t) => Some(self.approval_card(deps, t).await),
+                    None => None,
+                };
                 self.state = SessionState::WaitingApproval { id, preview };
                 return Ok(());
             }
@@ -2150,6 +2269,7 @@ impl Session {
         self.state = SessionState::Paused { why: why.into() };
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -2157,6 +2277,7 @@ impl Session {
         self.state = state;
         self.pending = None;
         self.approved = None;
+        self.card = None;
         self.pause_held = false;
     }
 
@@ -2435,6 +2556,67 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
             }
         }
     })
+}
+
+/// What a card's picture is cut from (Task 36): the node's bounds and
+/// name, whether it is a window, its window's app, and what the tree says
+/// to black out besides the helper's list.
+struct CardTarget {
+    bounds: Option<pap_tree::RectI>,
+    name: String,
+    window: bool,
+    app: Option<String>,
+    hide: Vec<Element>,
+}
+
+fn card_target(deps: &SessionDeps, m: &Mirror, p: &PapPlan) -> CardTarget {
+    let node = p.node.and_then(|id| m.node(id));
+    let app = p
+        .window
+        .as_ref()
+        .and_then(|(_, key)| key.as_deref()?.strip_prefix("window."))
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    // The tree's hidden parts and password fields, and every window of an
+    // app whose Pixels switch is off (whole, wherever it lies over the node).
+    let mut hide = hidden_elements(m);
+    if let Some(root) = m.root() {
+        for w in root.children.iter().filter_map(|c| m.node(*c)) {
+            let shown = w
+                .key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("window."))
+                .is_some_and(|a| may_show_pixels(deps, Some(a)));
+            if !shown && w.bounds.is_some() {
+                let mut e = node_to_element(w, w);
+                e.secure = true;
+                hide.push(e);
+            }
+        }
+    }
+    CardTarget {
+        bounds: node.and_then(|n| n.bounds),
+        name: node.map(|n| n.name.clone()).unwrap_or_default(),
+        window: node.is_some_and(|n| n.role == Role::Window),
+        app,
+        hide,
+    }
+}
+
+/// True when an approval card may show `app`'s pixels: its Pixels switch
+/// is on (or there is no gate at all). A window with no app id: no.
+fn may_show_pixels(deps: &SessionDeps, app: Option<&str>) -> bool {
+    let rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+    if rights.is_open() {
+        return true;
+    }
+    match app {
+        Some(a) => matches!(
+            rights.decision(a),
+            super::pap::Decision::Decided(r) if r.contains(Rights::PIXELS)
+        ),
+        None => false,
+    }
 }
 
 /// True when this session's rights let `app` be seen (and its text read).

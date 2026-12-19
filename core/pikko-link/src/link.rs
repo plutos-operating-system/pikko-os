@@ -164,6 +164,16 @@ fn where_json(p: Option<pikko_agent::ipc::Where>) -> Value {
     serde_json::to_value(p).unwrap_or(Value::Null)
 }
 
+/// A question as a phone is shown it: the line for cards away from the
+/// computer (`away_note`) goes last in its details, in place of what only
+/// the computer's card shows.
+pub fn for_phone(mut q: PendingQuestion) -> PendingQuestion {
+    if let Some(note) = q.away_note.take() {
+        q.details.push(note);
+    }
+    q
+}
+
 impl Link {
     /// Opens the state and starts everything: one room per paired phone, the
     /// agentd watcher. Nothing is reachable from a phone until a phone that
@@ -725,6 +735,12 @@ impl Link {
             }
             _ => {}
         }
+        let r = match r {
+            Response::Pending(items) => {
+                Response::Pending(items.into_iter().map(for_phone).collect())
+            }
+            other => other,
+        };
         match r {
             Response::Done { .. }
             | Response::NeedsApproval { .. }
@@ -797,6 +813,9 @@ impl Link {
                     let _ = self.inner.events.send(v);
                 }
             }
+            // What a risky screen step would press is for the computer's own
+            // card alone: never sent on, not even to say it exists.
+            Response::QuestionPicture { .. } => {}
             // Everything else (changes, cloud use, settled results) stays on the computer.
             _ => {}
         }
@@ -813,7 +832,7 @@ impl Link {
         let Response::Pending(mut items) = r else {
             return None;
         };
-        let q: PendingQuestion = items.pop()?;
+        let q = for_phone(items.pop()?);
         let left = lock(&self.inner.questions)
             .remaining(id, Instant::now())
             .unwrap_or_default();

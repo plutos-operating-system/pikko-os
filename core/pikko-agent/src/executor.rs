@@ -431,6 +431,7 @@ impl Executor {
                 details: p.plan.details.clone(),
                 approve_label: p.plan.approve_label.clone(),
                 place: None,
+                away_note: None,
             })
     }
 

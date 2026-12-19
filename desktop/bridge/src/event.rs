@@ -212,6 +212,10 @@ pub enum AgentCard {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         decline_label: Option<String>,
+        /// What a risky screen step would press, as on screen now (PNG, base64).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        picture: Option<String>,
     },
     Refused {
         message: String,

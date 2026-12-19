@@ -110,8 +110,9 @@ const TWINS: Record<string, string> = {
  * (the compositor's hello request says it instead). */
 const NO_TWIN = new Set(["IdList", "U32List", "RelationList", "ParamValue", "Hello"]);
 /** Proto fields with no JSON twin: the page sends strings inline, so the
- * string table (new_strings) is the host's alone. */
-const HOST_ONLY = new Set(["new_strings"]);
+ * string table (new_strings) is the host's alone, and a test build of the
+ * host stamps its idle frames itself (test_sent_unix_us, Task 30). */
+const HOST_ONLY = new Set(["new_strings", "test_sent_unix_us"]);
 /** Fields a page frame (Pap*Frame) has beside its body: header fields. */
 const FRAME_HEADER = new Set(["seq", "kind"]);
 

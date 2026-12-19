@@ -987,4 +987,17 @@ impl WaitView for LiveView<'_> {
         }
         h.finish()
     }
+
+    /// The newest test-stamped idle frame of the apps this wait reads (the
+    /// stage 4 benchmark). A helper built without test hooks ignores the
+    /// stamp, whoever sent it (ADR-0038).
+    fn idle_stamp(&self) -> Option<u64> {
+        if !cfg!(feature = "test-hooks") {
+            return None;
+        }
+        self.scope(None)
+            .iter()
+            .filter_map(|(_, s)| s.mirror.idle_stamp())
+            .max()
+    }
 }

@@ -224,7 +224,10 @@ sleeping and looking again.
 - **Text delta:** an insert or delete range inside one node's value, so
   typing in a long essay doesn't resend the essay.
 - **Settle:** the app reports busy or idle for the surface. A page load, a
-  save or a network call sets busy.
+  save or a network call sets busy. In test builds an idle frame also says
+  when it was sent (`test_sent_unix_us`), for the stage 4 benchmark only
+  (ADR-0038). Providers MUST NOT set it; consumers ignore it outside test
+  builds.
 
 ### What agentd subscribes to
 
@@ -575,6 +578,34 @@ Three things the calculation shows:
   resent every 5 steps, the average rises to 225 tokens a step and the gain
   drops to 6.7 times, under the 10 times target. Outline size and how often
   it is resent need tuning in stage 1.
+
+### Measured, stage 4
+
+Scripted run on 19 December 2026, by `run_bench.sh --stage 4 --runs 5 --model script`:
+- **Where:** a test computer of the project's (Intel Core i7-8750H, 31 GB), GitHub run 50512429290, debug builds. This is not the 8 GB reference laptop.
+- **What:** every bench task, plus `notes-trip` in Notes on the PAP path: six actions a run (two New note presses, two titles, two appends), 5 runs. Notes's test build stamps each idle frame with when it was sent (`Settle.test_sent_unix_us`), and agentd logs the time from that frame to its wake. The practice pages send no idle frames: their settles are the helper looking again (Task 29's settle guess, a look every `settle_ms`).
+- **The look-again loop before Task 29** (agentd's own looks every 50 ms, Task 5): the early bench of 17 December 2026 (run 50148381943), 54 PAP steps.
+
+Notes's 29 settles fall in three groups. An idle frame that came during the wait (10) gives the wait-for latency itself. One that came after the action began but before the wait (17: Notes's verbs answer after their save, so the app was already idle when agentd asked) gives the action's tail plus the whole wait. Two settles had no idle frame. Under 20 values the table gives the largest, not a p95.
+
+| Measure | Result |
+|---|---|
+| **Wait-for latency** (idle frame during the wait): the app's idle frame to agentd awake | p50 233 ms, max 287 ms (191 to 287), 10 settles |
+| Of it, idle to stable: the app's last change after its idle frame | p50 30 ms, max 33 ms (0 to 33) |
+| Of it, the 150 ms settle window | 150 ms |
+| Of it, the rest: the frame to the helper, the helper's last look at Stop, lock and prompts, and the answer to agentd | p50 53 ms, 28 to 110 ms |
+| Those waits, as agentd timed them | p50 219 ms, max 292 ms |
+| Idle frame before the wait: idle frame to agentd awake | p50 208 ms, max 237 ms, 17 settles |
+| Those waits, as agentd timed them | p50 157 ms, max 172 ms |
+| Another app, no idle frame, the helper looked again (the practice pages, read through the bridge) | settle p50 199 ms, p95 519 ms, 137 settles |
+| The look-again loop before Task 29 (agentd's own looks; early bench, older code, the practice pages) | settle p50 251 ms, p95 404 ms, 54 steps |
+
+- The last two rows are other apps, and the last is older code too, so they are context, not a like-for-like comparison. A fair one is the same app both ways in the same build: Notes over its own ring against Notes read through the accessibility bridge. That is not measured yet.
+- **`settle_ms` stays 150.** In Notes the app's tree stops changing at most 33 ms after its idle frame (10 samples), so the window still catches the redraw after an idle frame more than four times over. Only Notes is measured; Office's save and Files's operations are not in the bench yet.
+- The rest after the window (p50 53 ms, up to 110 ms) is the largest part that isn't the window itself. Which hop takes it is not measured yet.
+- "During the wait" means the helper first saw the idle frame during the wait, not that the app sent it then. In that group the median wait (219 ms) is shorter than the median idle to awake (233 ms): the median frame was sent about 14 ms before the wait began and was still on its way to the helper. So the rest includes that transit, some of it before the wait. Idle to stable, and the `settle_ms` decision, are not affected.
+- Only test builds of the apps, the helper and agentd make or use the stamp (ADR-0038), so these numbers come from test builds only.
+- The reference laptop run is still to do. It needs a test-hooks build of `pikko-app`, because only test builds stamp their idle frames.
 
 ### Measured, stage 7 (interim)
 

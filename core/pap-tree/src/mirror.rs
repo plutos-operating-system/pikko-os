@@ -93,6 +93,11 @@ pub struct Mirror {
     seq: u64,
     need_snapshot: bool,
     busy: bool,
+    /// The last `Settle` frame's test stamp, when it said idle (test builds
+    /// of a provider only; the stage 4 benchmark). Kept as data: only the
+    /// helper's wait passes it on, and only when built with test hooks
+    /// (ADR-0038).
+    idle_stamp: Option<u64>,
     /// The stream's string table (consumer side).
     strings: StringTable,
     pending: Option<Pending>,
@@ -172,6 +177,7 @@ impl Mirror {
             seq: 0,
             need_snapshot: true,
             busy: false,
+            idle_stamp: None,
             strings: StringTable::default(),
             pending: None,
             held: Held::default(),
@@ -245,6 +251,7 @@ impl Mirror {
             Body::TextDelta(d) => self.apply_delta(h, d).map(|done| out.complete = done),
             Body::Settle(s) => {
                 self.busy = s.busy;
+                self.idle_stamp = s.test_sent_unix_us.filter(|_| !s.busy);
                 self.chain(h);
                 Ok(())
             }
@@ -332,6 +339,14 @@ impl Mirror {
     /// The last `Settle` frame's busy flag.
     pub fn busy(&self) -> bool {
         self.busy
+    }
+
+    /// When the provider sent its last `Settle` frame, in microseconds
+    /// since the Unix epoch, if that frame said idle and carried the test
+    /// stamp (`Settle.test_sent_unix_us`, test builds only). The stage 4
+    /// benchmark times agentd's wake from it.
+    pub fn idle_stamp(&self) -> Option<u64> {
+        self.idle_stamp
     }
 
     /// The action descriptors, by index.
@@ -528,6 +543,7 @@ impl Mirror {
             seq: self.seq,
             need_snapshot: false,
             busy: self.busy,
+            idle_stamp: self.idle_stamp,
             strings: self.strings.clone(),
             pending: None,
             held: Held::default(),

@@ -1455,16 +1455,25 @@ async fn pap_wait_round_trips_and_is_recorded() {
         remote
             .pap_wait("settled 150", Duration::from_millis(1000))
             .await,
-        Ok(WaitOutcome::True { after_ms: 0 })
+        Ok(WaitOutcome::True {
+            after_ms: 0,
+            idle: None
+        })
     );
-    fake.push_wait(Ok(WaitOutcome::True { after_ms: 40 }));
+    fake.push_wait(Ok(WaitOutcome::True {
+        after_ms: 40,
+        idle: None,
+    }));
     fake.push_wait(Ok(WaitOutcome::TimedOut));
     fake.push_wait(Err(HelperError::Failed(CANT_WAIT.into())));
     assert_eq!(
         remote
             .pap_wait("node save enabled", Duration::from_millis(800))
             .await,
-        Ok(WaitOutcome::True { after_ms: 40 })
+        Ok(WaitOutcome::True {
+            after_ms: 40,
+            idle: None
+        })
     );
     assert_eq!(
         remote.pap_wait("gone #4", Duration::from_secs(2)).await,
@@ -1500,7 +1509,10 @@ async fn pap_wait_round_trips_and_is_recorded() {
     );
     assert_eq!(
         serde_json::to_string(&Response::PapWaited {
-            outcome: WaitOutcome::True { after_ms: 40 }
+            outcome: WaitOutcome::True {
+                after_ms: 40,
+                idle: None
+            }
         })
         .unwrap(),
         r#"{"kind":"pap_waited","value":{"outcome":{"true":{"after_ms":40}}}}"#

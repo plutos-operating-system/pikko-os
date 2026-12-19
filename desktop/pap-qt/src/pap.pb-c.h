@@ -463,10 +463,12 @@ struct  Plutos__Pap__V1__Settle
   ProtobufCMessage base;
   protobuf_c_boolean has_busy;
   protobuf_c_boolean busy;
+  protobuf_c_boolean has_test_sent_unix_us;
+  uint64_t test_sent_unix_us;
 };
 #define PLUTOS__PAP__V1__SETTLE__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&plutos__pap__v1__settle__descriptor) \
-    , 0, 0 }
+    , 0, 0, 0, 0 }
 
 
 struct  Plutos__Pap__V1__Hello

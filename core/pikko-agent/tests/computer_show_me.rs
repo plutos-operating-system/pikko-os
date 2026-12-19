@@ -302,7 +302,10 @@ async fn advances_only_on_student_press() {
     );
     // Resume: the model points again, and the person presses it.
     s.resume();
-    r.helper.push_wait(Ok(WaitOutcome::True { after_ms: 4000 }));
+    r.helper.push_wait(Ok(WaitOutcome::True {
+        after_ms: 4000,
+        idle: None,
+    }));
     let st = step(&r, &mut s, SHOW, arrow_on("export.pdf")).await;
     assert_eq!(st, SessionState::Running);
     assert!(
@@ -362,7 +365,10 @@ async fn a_typing_step_waits_for_what_the_model_said() {
     // until it comes, with the bar saying it is their turn.
     r.helper.push_wait(Ok(WaitOutcome::TimedOut));
     r.helper.push_wait(Ok(WaitOutcome::TimedOut));
-    r.helper.push_wait(Ok(WaitOutcome::True { after_ms: 100 }));
+    r.helper.push_wait(Ok(WaitOutcome::True {
+        after_ms: 100,
+        idle: None,
+    }));
     let args = json!({
         "marks": [{ "kind": "highlight", "node": "[#7]" }],
         "wait_for": "value [#7] = \"Asha\"",
@@ -560,7 +566,10 @@ async fn a_step_waits_only_for_what_the_student_changes() {
     );
     // True as the wait begins (it changed since the model looked): not
     // their step either.
-    r.helper.push_wait(Ok(WaitOutcome::True { after_ms: 0 }));
+    r.helper.push_wait(Ok(WaitOutcome::True {
+        after_ms: 0,
+        idle: None,
+    }));
     let st = step(&r, &mut s, SHOW, on_save("value [#7] = \"Asha\"")).await;
     assert_eq!(st, SessionState::Running);
     assert_eq!(r.helper.pap_waits().len(), 1);
@@ -584,7 +593,10 @@ async fn a_change_between_rounds_is_the_students_step() {
     let r = rig(text_on());
     let mut s = lesson();
     r.helper.push_wait(Ok(WaitOutcome::TimedOut));
-    r.helper.push_wait(Ok(WaitOutcome::True { after_ms: 0 }));
+    r.helper.push_wait(Ok(WaitOutcome::True {
+        after_ms: 0,
+        idle: None,
+    }));
     let args = json!({
         "marks": [{ "kind": "highlight", "node": "[#7]" }],
         "wait_for": "value [#7] = \"Asha\"",

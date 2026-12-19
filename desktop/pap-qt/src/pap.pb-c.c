@@ -1735,7 +1735,7 @@ const ProtobufCMessageDescriptor plutos__pap__v1__text_delta__descriptor =
   (ProtobufCMessageInit) plutos__pap__v1__text_delta__init,
   NULL,NULL,NULL    /* reserved[123] */
 };
-static const ProtobufCFieldDescriptor plutos__pap__v1__settle__field_descriptors[1] =
+static const ProtobufCFieldDescriptor plutos__pap__v1__settle__field_descriptors[2] =
 {
   {
     "busy",
@@ -1749,14 +1749,27 @@ static const ProtobufCFieldDescriptor plutos__pap__v1__settle__field_descriptors
     0,             /* flags */
     0,NULL,NULL    /* reserved1,reserved2, etc */
   },
+  {
+    "test_sent_unix_us",
+    2,
+    PROTOBUF_C_LABEL_OPTIONAL,
+    PROTOBUF_C_TYPE_UINT64,
+    offsetof(Plutos__Pap__V1__Settle, has_test_sent_unix_us),
+    offsetof(Plutos__Pap__V1__Settle, test_sent_unix_us),
+    NULL,
+    NULL,
+    0,             /* flags */
+    0,NULL,NULL    /* reserved1,reserved2, etc */
+  },
 };
 static const unsigned plutos__pap__v1__settle__field_indices_by_name[] = {
   0,   /* field[0] = busy */
+  1,   /* field[1] = test_sent_unix_us */
 };
 static const ProtobufCIntRange plutos__pap__v1__settle__number_ranges[1 + 1] =
 {
   { 1, 0 },
-  { 0, 1 }
+  { 0, 2 }
 };
 const ProtobufCMessageDescriptor plutos__pap__v1__settle__descriptor =
 {
@@ -1766,7 +1779,7 @@ const ProtobufCMessageDescriptor plutos__pap__v1__settle__descriptor =
   "Plutos__Pap__V1__Settle",
   "plutos.pap.v1",
   sizeof(Plutos__Pap__V1__Settle),
-  1,
+  2,
   plutos__pap__v1__settle__field_descriptors,
   plutos__pap__v1__settle__field_indices_by_name,
   1,  plutos__pap__v1__settle__number_ranges,

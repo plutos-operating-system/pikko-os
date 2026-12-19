@@ -846,6 +846,10 @@ impl PikkoHelper {
             eprintln!("canvas: refused");
             HelperError::Failed(NO_CANVAS_PIXELS.into())
         };
+        // Read before the rights: a change of rights (or the session's end)
+        // after it bumps the epoch, and no copy made under these rights is
+        // then kept or sent, on any try.
+        let epoch = self.canvases.lock().await.epoch();
         let Some(decided) = self
             .pap_rights
             .lock()
@@ -909,16 +913,14 @@ impl PikkoHelper {
             );
             let area = px_rect(fw, fh, &out, rect)
                 .ok_or_else(|| words("That window is off the screen."))?;
-            let (wait, restart, epoch) = {
+            let (wait, restart) = {
                 let mut canvases = self.canvases.lock().await;
-                let epoch = canvases.epoch();
+                if canvases.epoch() != epoch {
+                    return Err(refuse());
+                }
                 let session = canvases.session(node, area, cfg, &mask);
                 let restart = forced || session.kept().is_none();
-                (
-                    session.next_copy_in(std::time::Instant::now()),
-                    restart,
-                    epoch,
-                )
+                (session.next_copy_in(std::time::Instant::now()), restart)
             };
             // At most `canvas_fps` copies a second: the compositor copies
             // as soon as the screen changes, so the copy waits its turn.

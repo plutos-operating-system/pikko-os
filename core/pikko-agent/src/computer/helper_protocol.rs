@@ -116,6 +116,10 @@ pub enum Request {
     PapTeach {
         marks: Vec<Mark>,
     },
+    /// A picture of one canvas node alone (Task 35), answered as `Capture`.
+    PapCanvas {
+        node: u64,
+    },
 }
 
 /// Every request and answer line carries a number. The answer echoes its
@@ -350,6 +354,10 @@ pub async fn handle(helper: &dyn InputHelper, req: Request) -> Response {
             .await
             .map(|outcome| Response::PapWaited { outcome }),
         Request::PapTeach { marks } => helper.pap_teach(marks).await.map(|()| Response::Done),
+        Request::PapCanvas { node } => helper
+            .pap_canvas(node)
+            .await
+            .map(|c| Response::Capture(c.into())),
     };
     answer.unwrap_or_else(Response::Error)
 }

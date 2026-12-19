@@ -2,6 +2,11 @@
 //! with a command channel. It tracks the screens (hotplug included) and runs
 //! one capture at a time. The thread starts with the first screen request and
 //! ends when the handle is dropped.
+//!
+//! A canvas's pictures (PAP Task 35) keep one ext-image-copy-capture
+//! session of their screen open between copies (`State::watch`): the
+//! compositor then copies only once something on the screen changed, and
+//! says what (damage). While nothing changes, nothing is copied.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -26,6 +31,7 @@ use pikko_wl_protocols::plutos_agent::client::plutos_agent_capture_v1::PlutosAge
 use super::capture::{COPY_FAILED, Fail, Job, UNREADABLE, start_capture};
 use super::layout::{OutputInfo, RgbaFrame};
 use super::outputs::OutputEntry;
+use super::tiles::PxRect;
 
 /// How long one capture may take, from request to pixels.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +54,9 @@ pub struct State {
     pub masked: bool,
     pub job: Option<Job>,
     pub next_job: u64,
+    /// The canvas copies' session, kept between copies (its frame is in
+    /// `job` while one is under way).
+    pub watch: Option<Job>,
 }
 
 impl State {
@@ -73,8 +82,26 @@ impl State {
     }
 }
 
+/// What a canvas copy gives (Task 35).
+pub enum CanvasCopy {
+    /// A new picture of the screen, and the parts of it that changed since
+    /// the last one (all of it for a fresh session).
+    Frame(RgbaFrame, Vec<PxRect>),
+    /// Nothing on the screen changed in the wait: nothing was copied.
+    Unchanged,
+}
+
 enum Cmd {
     Outputs(oneshot::Sender<Vec<OutputInfo>>),
+    CanvasCopy {
+        output: String,
+        force_screencopy: bool,
+        mask: Option<Vec<String>>,
+        restart: bool,
+        wait: Duration,
+        reply: oneshot::Sender<Result<CanvasCopy, HelperError>>,
+    },
+    CanvasEnd,
     Capture {
         output: String,
         force_screencopy: bool,
@@ -159,6 +186,38 @@ impl WlHandle {
             reply,
         })?;
         rx.await.map_err(|_| HelperError::Unreachable)?
+    }
+
+    /// The next picture of the named screen for a canvas (Task 35), masked
+    /// as `capture` is. The screen's copy session stays open between calls
+    /// (`restart` opens a fresh one, whose first copy comes at once and is
+    /// all new): a copy comes only once something on the screen changed
+    /// since the last, with what changed; when nothing did within `wait`,
+    /// nothing is copied. Without ext-image-copy-capture every call is one
+    /// whole new picture.
+    pub async fn canvas_copy(
+        &self,
+        output: &str,
+        force_screencopy: bool,
+        mask: Option<Vec<String>>,
+        restart: bool,
+        wait: Duration,
+    ) -> Result<CanvasCopy, HelperError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(Cmd::CanvasCopy {
+            output: output.to_string(),
+            force_screencopy,
+            mask,
+            restart,
+            wait,
+            reply,
+        })?;
+        rx.await.map_err(|_| HelperError::Unreachable)?
+    }
+
+    /// No canvas is pictured for now: the copy session closes.
+    pub fn canvas_end(&self) {
+        let _ = self.send(Cmd::CanvasEnd);
     }
 }
 
@@ -277,7 +336,152 @@ fn handle(cmd: Cmd, conn: &Connection, queue: &mut EventQueue<State>, state: &mu
             };
             let _ = reply.send(result);
         }
+        Cmd::CanvasCopy {
+            output,
+            force_screencopy,
+            mask,
+            restart,
+            wait,
+            reply,
+        } => {
+            let masked = mask.is_some();
+            let result = if fresh {
+                set_mask(state, mask.as_deref())
+                    .and_then(|()| {
+                        canvas_copy(&output, force_screencopy, restart, wait, conn, queue, state)
+                    })
+                    .map_err(|e| match e {
+                        HelperError::Failed(w)
+                            if masked && (w == COPY_FAILED || w == UNREADABLE) =>
+                        {
+                            failed(pikko_agent::computer::session::CANT_HIDE)
+                        }
+                        e => e,
+                    })
+            } else {
+                end_watch(state);
+                Err(HelperError::Unreachable)
+            };
+            let _ = reply.send(result);
+        }
+        Cmd::CanvasEnd => {
+            end_watch(state);
+            let _ = conn.flush();
+        }
     }
+}
+
+/// Closes the canvas copies' session, if one is open.
+fn end_watch(state: &mut State) {
+    if let Some(job) = state.watch.take() {
+        job.destroy();
+    }
+}
+
+/// One canvas copy (see [`WlHandle::canvas_copy`]). A kept session that
+/// fails (the screen changed size, the session stopped) is closed and the
+/// copy tried once more on a fresh one.
+fn canvas_copy(
+    name: &str,
+    force_screencopy: bool,
+    restart: bool,
+    wait: Duration,
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+) -> Result<CanvasCopy, HelperError> {
+    let Some(entry) = state
+        .outputs
+        .iter()
+        .find(|o| o.info().is_some_and(|i| i.name == name))
+    else {
+        end_watch(state);
+        return Err(failed(SCREEN_GONE));
+    };
+    let (global, wl) = (entry.global, entry.wl.clone());
+    // No ext capture: one whole picture, all of it new.
+    if force_screencopy || state.ext_source_manager.is_none() || state.ext_copy_manager.is_none() {
+        end_watch(state);
+        let frame = capture(name, force_screencopy, conn, queue, state)?;
+        let all = PxRect::new(0, 0, frame.width, frame.height);
+        return Ok(CanvasCopy::Frame(frame, vec![all]));
+    }
+    if restart
+        || state
+            .watch
+            .as_ref()
+            .is_some_and(|j| j.output_global != global)
+    {
+        end_watch(state);
+    }
+    let qh = queue.handle();
+    let kept = state.watch.take();
+    let again = kept.is_some();
+    let deadline = match kept {
+        Some(mut job) => {
+            job.rearm(&qh);
+            state.job = Some(job);
+            Instant::now() + wait
+        }
+        None => {
+            if let Err(words) = start_capture(state, &qh, global, &wl, false) {
+                return Err(failed(words));
+            }
+            Instant::now() + CAPTURE_TIMEOUT
+        }
+    };
+    #[cfg(feature = "test-hooks")]
+    eprintln!(
+        "canvas: {} the copy session",
+        if again { "kept" } else { "opened" }
+    );
+    let outcome = loop {
+        if let Some(r) = state.job.as_mut().and_then(|j| j.result.take()) {
+            break Some(r);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        if pump(conn, queue, state, None, 50).is_err() {
+            break Some(Err(Fail::Other(
+                "I lost the connection to the screen.".to_string(),
+            )));
+        }
+    };
+    let Some(mut job) = state.job.take() else {
+        return Err(failed(COPY_FAILED));
+    };
+    let result = match outcome {
+        // Nothing changed in the wait: the frame goes, the session stays.
+        None if again => {
+            job.drop_frame();
+            state.watch = Some(job);
+            Ok(CanvasCopy::Unchanged)
+        }
+        None => {
+            job.destroy();
+            Err(failed(TOO_SLOW))
+        }
+        Some(Ok(frame)) => {
+            let damage = job.take_damage();
+            job.drop_frame();
+            state.watch = Some(job);
+            Ok(CanvasCopy::Frame(frame, damage))
+        }
+        Some(Err(f)) => {
+            job.destroy();
+            let _ = conn.flush();
+            if again {
+                return canvas_copy(name, false, true, wait, conn, queue, state);
+            }
+            Err(match f {
+                Fail::Gone => failed(SCREEN_GONE),
+                Fail::Other(w) => failed(&w),
+            })
+        }
+    };
+    let _ = conn.flush();
+    result
 }
 
 /// Puts the compositor's mask on (the apps named) or off before a capture.

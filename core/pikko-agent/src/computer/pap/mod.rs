@@ -30,17 +30,17 @@ pub mod wire;
 
 pub use config::{PapSettings, load_pap_settings};
 pub use context::{
-    SettleView, TextContext, Turn, UNANSWERED_WINDOW, canvas_elements, focused_window,
-    hidden_elements, is_thin, is_thin_without_canvas, is_unanswered, node_to_element,
-    tree_elements, turns_text,
+    SettleView, TextContext, Turn, UNANSWERED_WINDOW, canvas_elements, canvas_to_crop,
+    focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
+    node_to_element, tree_elements, turns_text,
 };
 pub use read::{CANT_READ_FIELD, MAX_READ_CHARS, read_text};
 pub use rights::{Decision, Gated, PapRights};
 pub use stream::PapOut;
 pub use teach::resolve_marks;
 pub use wire::{
-    APP_REFUSED, CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, CHANGED,
-    INVOKE_ANSWER_WITHIN, INVOKE_INPUT_BY, MAX_INVOKE_TIMEOUT_MS, MAX_MARKS, Mark, PapConfig,
-    PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope, PapUpdate,
-    marks_problem,
+    APP_REFUSED, CANT_CROP, CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, CHANGED,
+    INVOKE_ANSWER_WITHIN, INVOKE_INPUT_BY, MAX_INVOKE_TIMEOUT_MS, MAX_MARKS, Mark,
+    NO_CANVAS_PIXELS, PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead,
+    PapScope, PapUpdate, marks_problem,
 };

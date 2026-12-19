@@ -19,10 +19,10 @@ use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
 use super::pap::wire::CANT_WAIT_HERE;
 use super::pap::{
-    CANT_INVOKE, CANT_READ_TREES, Mark, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead,
-    PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn, canvas_elements,
-    focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
-    node_to_element, resolve_marks, tree_elements,
+    CANT_CROP, CANT_INVOKE, CANT_READ_TREES, Mark, NO_CANVAS_PIXELS, PapFilesQuery, PapInvoke,
+    PapInvokeOutcome, PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn,
+    canvas_elements, canvas_to_crop, focused_window, hidden_elements, is_thin,
+    is_thin_without_canvas, is_unanswered, node_to_element, resolve_marks, tree_elements,
 };
 use super::redact::{is_notification_owner, redact};
 use super::rules::{
@@ -913,18 +913,22 @@ impl Session {
         let refs = Refs::new(&tree);
         // A picture only when the tree can't show enough, or the model
         // asked; and never on the device, where the model is told so. A
-        // window thin only because of its canvases sends their pixels only
-        // with its app's pixels right (Task 34; Task 35 crops each canvas).
+        // window thin only because of its canvases sends the pixels of its
+        // biggest canvas alone, never the whole screen, and only with its
+        // app's pixels right (Tasks 34 and 35).
         let may_capture = |app: &str| pixels.contains(app);
         let min = deps.pap.thin_min_nodes;
-        let thin = focus.is_none_or(|w| {
-            is_thin_without_canvas(&tree, w, min)
-                || (is_thin(&tree, w, min)
-                    && tree
-                        .node(w)
-                        .and_then(|n| n.key.as_deref()?.strip_prefix("window."))
-                        .is_some_and(may_capture))
+        let crop = focus.and_then(|w| {
+            let only_canvas = !is_thin_without_canvas(&tree, w, min) && is_thin(&tree, w, min);
+            let app_may = tree
+                .node(w)
+                .and_then(|n| n.key.as_deref()?.strip_prefix("window."))
+                .is_some_and(may_capture);
+            (only_canvas && app_may)
+                .then(|| canvas_to_crop(&tree, w))
+                .flatten()
         });
+        let thin = crop.is_some() || focus.is_none_or(|w| is_thin_without_canvas(&tree, w, min));
         let look = std::mem::take(&mut self.look_next);
         let no_picture = (thin || look) && !deps.pictures;
 
@@ -994,9 +998,31 @@ impl Session {
         self.lap.screen_bytes = screen;
 
         let window = self.window.take();
+        // A look the model asked for is of the screen (or the window it
+        // named); a thin step's canvas is pictured alone (Task 35).
+        let crop = crop.filter(|_| !look);
         let picture = if (thin || look) && deps.pictures {
             let t = Instant::now();
-            let capture = h.capture(window.as_deref()).await?;
+            let capture = match crop {
+                Some(node) => match h.pap_canvas(node).await {
+                    Ok(c) => Some(c),
+                    // An older helper, or a canvas it may not show: no
+                    // picture, never the whole screen in its place.
+                    Err(HelperError::Failed(w)) if w == CANT_CROP || w == NO_CANVAS_PIXELS => {
+                        self.log(w);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => Some(h.capture(window.as_deref()).await?),
+            };
+            self.lap.read += t.elapsed();
+            capture
+        } else {
+            None
+        };
+        let picture = if let Some(capture) = picture {
+            let t = Instant::now();
             let mut hide = h.elements().await?;
             self.lap.read += t.elapsed();
             let t = Instant::now();

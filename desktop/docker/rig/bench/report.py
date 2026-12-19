@@ -789,6 +789,38 @@ def self_test():
         assert later[label][5].startswith("placeholder:"), later[label]
     assert "Laptop cost (idle)" in later
 
+    # Stage 4 (Task 30): wait-for latency. A step's idle times may come on
+    # either of its lines (a yes's action is the second).
+    steps5, _ = merge_steps([
+        {"path": "pap", "task": "t", "run": 1, "step": 1, "idle_wake_ms": None},
+        {"path": "pap", "task": "t", "run": 1, "step": 1, "idle_wake_ms": 12.5, "idle_stable_ms": 3}])
+    got = steps5[("pap", "t", 1, 1)]
+    assert (got["idle_wake_ms"], got["idle_stable_ms"]) == (12.5, 3.0), got
+    # No stamped idle frame: no data.
+    data5 = load(d)
+    rows5 = {r[0]: r for r in rows_for(data5, {4})}
+    assert tuple(rows5) == STAGE4_ROWS, tuple(rows5)
+    assert rows5["Wait-for latency"][5] == "no data", rows5
+    # Three settles an app's idle frame ended, one where the helper looked again.
+    pap_keys = sorted(k for k in data5["steps"] if k[0] == "pap")
+    for k in pap_keys:
+        data5["steps"][k]["settle_reads"] = 1.0
+    for k, wake, stable, settle in zip(pap_keys, (170.0, 180.0, 400.0), (10.0, None, 30.0),
+                                       (160.0, 175.0, 390.0)):
+        data5["steps"][k].update(idle_wake_ms=wake, idle_stable_ms=stable, settle_ms=settle)
+    data5["steps"][pap_keys[3]]["settle_ms"] = 350.0
+    row = rows_for(data5, {4})[0]
+    assert row[2] == ("idle to awake p50 180 / p95 400 ms (3 of 4 settles); "
+                      "idle to stable p50 10 / p95 30 ms (2); settle when told p50 175 / p95 390 ms; "
+                      "settle looking again p50 350 / p95 350 ms (1)"), row
+    assert row[3] == "settle 2.0 times as long looking again (p50)", row
+    assert row[4] == "Report against the look-again loop" and row[5] == "report only", row
+    # The screenshot path never counts, nor a step that didn't wait.
+    data5["steps"][("screenshot", "t", 1, 1)].update(settle_reads=1.0, idle_wake_ms=1.0)
+    data5["steps"][pap_keys[3]]["settle_reads"] = 0.0
+    assert "(3 of 3 settles)" in rows_for(data5, {4})[0][2]
+    assert "| Wait-for latency |" in render(data5, {4})
+
     text = render(load(d), {1})
     for label in STAGE1_ROWS:
         assert f"| {label} |" in text, label

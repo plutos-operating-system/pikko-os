@@ -1313,3 +1313,50 @@ fn a_sessions_bridge_look_leaves_out_the_apps_it_may_not_see() {
         "no see text: nothing of it"
     );
 }
+
+// ---- the stage 4 benchmark (Task 30) ------------------------------------------
+
+/// A test build of an app stamps its idle frame; the wait's outcome carries
+/// the stamp, and how long after it the app's tree last changed, so agentd
+/// can time its wake from the app's idle frame.
+#[tokio::test(start_paused = true)]
+async fn a_stamped_idle_frame_reaches_the_outcome() {
+    use pap_tree::IdleMark;
+    const STAMP: u64 = 1_700_000_000_000_000;
+    let w = world();
+    w.frame(Body::Settle(pb::Settle {
+        busy: true,
+        test_sent_unix_us: None,
+    }));
+    let (out, ()) = tokio::join!(wait_for(&w, "settled 150", ms(5000)), async {
+        tokio::time::sleep(ms(100)).await;
+        w.frame(Body::Settle(pb::Settle {
+            busy: false,
+            test_sent_unix_us: Some(STAMP),
+        }));
+        tokio::time::sleep(ms(30)).await;
+        w.change(States::empty(), "Saved");
+    });
+    assert_eq!(
+        out,
+        Ok(WaitOutcome::True {
+            after_ms: 280,
+            idle: Some(IdleMark {
+                at_us: STAMP,
+                stable_ms: Some(30),
+            }),
+        })
+    );
+    // The next wait: that frame came before it began.
+    let out = wait_for(&w, "settled 100", ms(5000)).await;
+    assert_eq!(
+        out,
+        Ok(WaitOutcome::True {
+            after_ms: 100,
+            idle: Some(IdleMark {
+                at_us: STAMP,
+                stable_ms: None,
+            }),
+        })
+    );
+}

@@ -30,7 +30,7 @@ import dbus.service  # noqa: E402
 import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gio, Gtk  # noqa: E402
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 ACC = "org.a11y.atspi.Accessible"
 COMP = "org.a11y.atspi.Component"
@@ -248,6 +248,10 @@ def main():
                 f"app-pikko-{a.app_id}@{os.getpid():x}.service\n"
             )
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    # The window's Wayland app id: GTK gives the program's name when the
+    # application has no id (a browser's id has no dots, which GApplication
+    # wouldn't take).
+    GLib.set_prgname(a.app_id)
     held = {}
 
     def on_activate(app):

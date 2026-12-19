@@ -314,8 +314,13 @@ R=/usr/libexec/pikko/pikko-ringer
 [ "$(head -c4 /usr/share/pikko/sounds/chime.wav)" = RIFF ] || fail "the chime is missing"
 grep -qx 'Wants=pikko-ringer.service' $U/pikko-session.target.d/pikko-ringer.conf || fail "pikko-ringer's drop-in"
 out="$(XDG_RUNTIME_DIR="$RUNTIME" systemd-analyze verify --user $U/pikko-ringer.service 2>&1)" || fail "systemd-analyze verify pikko-ringer.service: $out"
-out="$(XDG_DATA_HOME="$(mktemp -d)" dbus-run-session -- gdbus call --session --dest org.pikkoos.Ringer1 \
-  --object-path /org/pikkoos/Ringer1 --method org.pikkoos.Ringer1.Ringing 2>&1)" || fail "a call doesn't start pikko-ringer: $out"
+# Into a file, not a pipe, and at most a minute: the ringer the bus starts
+# inherits the bus's output, and a pipe it holds open would never end.
+rc=0
+XDG_DATA_HOME="$(mktemp -d)" timeout -k 5 60 dbus-run-session -- gdbus call --session --dest org.pikkoos.Ringer1 \
+  --object-path /org/pikkoos/Ringer1 --method org.pikkoos.Ringer1.Ringing >/tmp/ringer-call.log 2>&1 </dev/null || rc=$?
+out="$(cat /tmp/ringer-call.log)"
+[ "$rc" = 0 ] || fail "a call doesn't start pikko-ringer (exit $rc): $out"
 grep -q '"rings":\[\]' <<<"$out" || fail "pikko-ringer answered: $out"
 # What it makes the sound with, what the world clock goes by, and where its cities are from.
 grep -qx 'Exec=pikko-app clock' /usr/share/applications/org.pikkoos.Clock.desktop || fail "the Clock entry's Exec"

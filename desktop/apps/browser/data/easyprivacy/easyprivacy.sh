@@ -11,7 +11,7 @@
 # (release, the default, as the packages are; dev in the rig's tests).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/../../../.." && pwd)"
+ROOT="$(cd "$HERE/../../../../.." && pwd)"
 if [ "${1:-}" != build ] || [ -z "${2:-}" ]; then
   echo "usage: $0 build OUT_DIR" >&2
   exit 2

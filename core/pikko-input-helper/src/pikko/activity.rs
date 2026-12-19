@@ -44,6 +44,9 @@ struct Inner {
     expect: Option<Expect>,
     /// Whether the activity feed is connected. Until it is, nothing is known.
     watching: bool,
+    /// This session is a lesson (ADR-0040): every input is the person's
+    /// work, expected, never latched or counted.
+    lesson: bool,
     queue: EventQueue,
 }
 
@@ -106,6 +109,20 @@ impl PauseLatch {
         self.lock().watching = on;
     }
 
+    /// A lesson begins (or a session that isn't one, or the session ends):
+    /// while it is on, the person's clicks and typing are expected, so
+    /// none of them latches, queues a Pause or counts for `since`. The bar's
+    /// own Pause and Stop work as ever. Nothing the assistant does is
+    /// excused by it: in a lesson the helper refuses all of its input.
+    pub fn set_lesson(&self, on: bool) {
+        self.lock().lesson = on;
+    }
+
+    /// Whether this session is a lesson.
+    pub fn lesson(&self) -> bool {
+        self.lock().lesson
+    }
+
     /// The compositor's `last` answer: how long ago the last hardware input was.
     pub fn seed_last(&self, now: Instant, age: Option<std::time::Duration>) {
         if let Some(t) = age.and_then(|a| now.checked_sub(a)) {
@@ -161,6 +178,9 @@ impl PauseLatch {
     pub fn press_over(&self, press: Option<Instant>, within: std::time::Duration) {
         let mut i = self.lock();
         i.expect = None;
+        if i.lesson {
+            return; // in a lesson all of it was theirs, and stays so
+        }
         for h in i.heard.iter_mut().filter(|h| h.expected) {
             let near = press.is_some_and(|p| {
                 h.t <= p + within && p.checked_sub(within).is_none_or(|from| h.t >= from)
@@ -230,10 +250,10 @@ impl PauseLatch {
         eprintln!("wait-trace {}: input heard, kind {kind}", wall_ms());
         let mut i = self.lock();
         i.last_hw = Some(now);
-        let expected = kind == KIND_KEY && i.expect.is_some_and(|e| e.keys);
+        let expected = i.lesson || (kind == KIND_KEY && i.expect.is_some_and(|e| e.keys));
         i.hear(now, expected);
         if expected {
-            return false; // the press a wait asked the student for
+            return false; // the press a wait asked the student for, or a lesson's
         }
         if i.shown != Some(Shown::Session) || i.latched {
             return false; // a look only reads; hidden is nobody's session; already paused

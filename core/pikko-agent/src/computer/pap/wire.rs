@@ -104,6 +104,14 @@ pub struct PapConfig {
     pub canvas_fps: u8,
     pub thin_min_nodes: u16,
     pub tile_px: u16,
+    /// This session is a lesson (Task 33, ADR-0040): the helper expects the
+    /// person's clicks and typing all session (they end a step's wait, and
+    /// never pause it), and refuses every `Perform` and `PapInvoke` itself.
+    /// It lasts the session: `pap_end` clears it, and so does a helper
+    /// restart. Left out when false, so an older helper reads the line as
+    /// before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lesson: bool,
 }
 
 impl Default for PapConfig {
@@ -115,6 +123,7 @@ impl Default for PapConfig {
             canvas_fps: 5,
             thin_min_nodes: 5,
             tile_px: 64,
+            lesson: false,
         }
     }
 }

@@ -238,6 +238,10 @@ fn a11y_release(
     }
 }
 
+/// What the helper answers the assistant's own input during a lesson
+/// (ADR-0040): a lesson only points; the person does each step.
+pub const LESSON_REFUSES: &str = "This is a lesson, so I don't use the screen myself.";
+
 impl PikkoHelper {
     /// A named action (Task 17), done now.
     async fn invoke_now(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
@@ -826,6 +830,10 @@ impl InputHelper for PikkoHelper {
         a: &ComputerAction,
         pap_seq: Option<u64>,
     ) -> Result<(), HelperError> {
+        // A lesson never acts (ADR-0040): the helper refuses it itself.
+        if self.latch.lesson() {
+            return Err(HelperError::Failed(LESSON_REFUSES.into()));
+        }
         // The shell opens apps and needs no screen; everything else does.
         let on_screen = !matches!(
             a,
@@ -898,6 +906,8 @@ impl InputHelper for PikkoHelper {
         Ok(())
     }
     async fn pap_end(&self) -> Result<(), HelperError> {
+        // A lesson lasts its session.
+        self.latch.set_lesson(false);
         // The session is over: its teaching marks go (best effort).
         self.stop_teaching();
         let teacher = self.teacher();
@@ -930,6 +940,8 @@ impl InputHelper for PikkoHelper {
         Ok(())
     }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
+        // A lesson (ADR-0040), or a session that isn't one.
+        self.latch.set_lesson(c.lesson);
         // Kept for the stages that use it (settle, canvas).
         *self.pap_config.lock().unwrap_or_else(|e| e.into_inner()) = c;
         // A session reads from now: the AT-SPI reader listens at its next
@@ -939,6 +951,9 @@ impl InputHelper for PikkoHelper {
         Ok(())
     }
     async fn pap_invoke(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
+        if self.latch.lesson() {
+            return Err(HelperError::Failed(LESSON_REFUSES.into()));
+        }
         #[cfg(feature = "test-hooks")]
         if let Some(ms) = std::env::var("PIKKO_HELPER_TEST_INVOKE_IN_NEXT_WAIT_MS")
             .ok()
@@ -1153,6 +1168,9 @@ impl crate::pap::wait::WaitWatch for PikkoHelper {
     /// again after the wait.
     async fn your_turn(&self, words: &str) {
         let _ = InputHelper::bar(self, BarState::NeedsYou(words.to_string())).await;
+    }
+    fn lesson(&self) -> bool {
+        self.latch.lesson()
     }
 }
 

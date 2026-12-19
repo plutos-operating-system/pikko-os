@@ -935,7 +935,7 @@ impl Session {
         // is written: a crop the helper refuses is said in it. A look the
         // model asked for is of the screen (or the window it named).
         let crop = crop.filter(|_| !look);
-        let t = Instant::now();
+        let crop_started = Instant::now();
         let (canvas, not_shown) = match crop.filter(|_| deps.pictures) {
             Some(node) => match h.pap_canvas(node).await {
                 Ok(c) => (Some(c), None),
@@ -948,7 +948,7 @@ impl Session {
             },
             None => (None, None),
         };
-        let crop_read = t.elapsed();
+        let crop_read = crop_started.elapsed();
 
         // The turn: a whole outline, or what changed since the last one shown.
         let moved = self

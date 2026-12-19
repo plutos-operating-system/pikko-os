@@ -662,10 +662,13 @@ async fn the_persons_time_doesnt_count() {
     // Three steps of 9 minutes each: 27 minutes of the person's time.
     for _ in 0..3 {
         let c = clock.clone();
-        r.helper
-            .push_wait_doing(Ok(WaitOutcome::True { after_ms: 540_000 }), move || {
-                c.advance(Duration::from_secs(540))
-            });
+        r.helper.push_wait_doing(
+            Ok(WaitOutcome::True {
+                after_ms: 540_000,
+                idle: None,
+            }),
+            move || c.advance(Duration::from_secs(540)),
+        );
         let st = step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
         assert_eq!(st, SessionState::Running);
     }
@@ -702,10 +705,13 @@ async fn a_lesson_stops_after_an_hour() {
     let mut s = lesson();
     for _ in 0..7 {
         let c = clock.clone();
-        r.helper
-            .push_wait_doing(Ok(WaitOutcome::True { after_ms: 540_000 }), move || {
-                c.advance(Duration::from_secs(540))
-            });
+        r.helper.push_wait_doing(
+            Ok(WaitOutcome::True {
+                after_ms: 540_000,
+                idle: None,
+            }),
+            move || c.advance(Duration::from_secs(540)),
+        );
         let st = step(&r, &mut s, SHOW, arrow_on("[export.pdf]")).await;
         assert_eq!(st, SessionState::Running);
     }

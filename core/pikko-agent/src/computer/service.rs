@@ -432,7 +432,6 @@ impl ComputerService {
                 .collect(),
             approve_label: Some("Look".into()),
             place: Some(place_of(&route)),
-            away_note: None,
         };
         self.questions.add(
             question.clone(),
@@ -504,7 +503,6 @@ impl ComputerService {
             details,
             approve_label: Some("Start".into()),
             place: Some(place_of(&route)),
-            away_note: None,
         };
         self.questions.add(
             question.clone(),
@@ -704,7 +702,8 @@ impl ComputerService {
             if let SessionState::WaitingApproval { id, preview } = session.state().clone() {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 // A send, delete or spend by name: what it would press, for
-                // this computer's card only, and its lines (Task 36).
+                // this computer's card only, and its lines, which every card
+                // shows, with the picture or without it (Task 36).
                 let card = session.card().cloned().unwrap_or_default();
                 let question = PendingQuestion {
                     id: Uuid::new_v4(),
@@ -712,7 +711,6 @@ impl ComputerService {
                     details: card.notes,
                     approve_label: Some("Click".into()),
                     place: Some(place),
-                    away_note: card.away,
                 };
                 self.questions.add(
                     question.clone(),
@@ -722,7 +720,8 @@ impl ComputerService {
                 if let Some(png) = &card.picture {
                     use base64::Engine as _;
                     // Before the question, as `PapAsk`: the card has it
-                    // when it shows. Never in `Pending` or `QuestionDetails`.
+                    // when it shows. Never in `Pending` or `QuestionDetails`,
+                    // and held back from subscribers while locked.
                     self.events.publish(Response::QuestionPicture {
                         id: question.id,
                         png_base64: base64::engine::general_purpose::STANDARD.encode(png),
@@ -1108,7 +1107,6 @@ impl ComputerService {
                 details: vec![question_details(&name)],
                 approve_label: Some(THIS_TIME.into()),
                 place: None,
-                away_note: None,
             };
             self.questions.add(
                 question.clone(),

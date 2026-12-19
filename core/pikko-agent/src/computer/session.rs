@@ -14,7 +14,7 @@ use super::bench::{BenchPath, BenchSink, Fallback, NoBench, StepTiming};
 use super::helper::{
     BarState, HELPER_STOPPED, HelperError, HelperEvent, INPUT_CUT_SHORT, InputHelper,
 };
-use super::pap::ocr::{LabelCheck, label_warning};
+use super::pap::ocr::{LabelCheck, LabelWords, label_words};
 use super::pap::read::{fence, read_window};
 use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
@@ -214,9 +214,10 @@ pub struct SessionDeps {
     /// first-use questions to ask; the service answers them. By default no
     /// gate.
     pub rights: Arc<Mutex<PapRights>>,
-    /// False: no picture is ever taken ("This device only", Task 38). The
-    /// text loop goes on without one where it would send one, and today's
-    /// screenshot loop is never run.
+    /// False: no picture is ever taken for the model ("This device only",
+    /// Task 38). The text loop goes on without one where it would send one,
+    /// and today's screenshot loop is never run. An approval card's picture
+    /// (Task 36) is still taken: it never leaves this computer.
     pub pictures: bool,
     /// Reads the words in an approval card's picture (Task 36); none: no
     /// check. agentd's sessions use tesseract when it is installed.
@@ -276,22 +277,30 @@ pub enum SessionState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApprovalCard {
     /// A PNG cut from today's picture of the screen at the node's bounds,
-    /// with the same black-outs as any look. It is for the person on this
-    /// computer, so it needs no Pixels switch (that is what the assistant
-    /// may see, F19). Only this computer's card shows it, from memory: never
-    /// a model, a request, a phone, a log or the disk.
+    /// with the same black-outs as any look, taken while the node was where
+    /// the model's tree has it. It is for the person on this computer, so
+    /// it needs no Pixels switch (that is what the assistant may see, F19).
+    /// Only this computer's card shows it, from memory: never a model, a
+    /// request, a phone, a log or the disk.
     pub picture: Option<Vec<u8>>,
-    /// Lines the question adds to its details, shown everywhere: why there
-    /// is no picture, or that the words on screen differ from the name.
+    /// The question's details, on every card (with the picture or without
+    /// it): what the label check found, or why there is no picture, then
+    /// "Check the screen on your computer before you approve."
     pub notes: Vec<String>,
-    /// The line a card away from this computer shows in place of the
-    /// picture (`PendingQuestion::away_note`).
-    pub away: Option<String>,
 }
 
-/// Why a card has no picture: anything else (no place on screen, the
-/// picture couldn't be taken or hidden, "This device only").
+/// Why a card has no picture: no place on screen, a tree that can't be
+/// read again, or a picture that couldn't be taken or hidden.
 pub const CANT_SHOW_BUTTON: &str = "I can't show the button here.";
+
+/// Why a card has no picture: the node wasn't where the model's tree has
+/// it, just before or just after the picture was taken.
+pub const BUTTON_MOVED: &str = "The button moved while I looked, so I can't show it here.";
+
+/// The log's line when what the person said yes to changed before it was
+/// pressed: nothing is pressed, and they are asked again.
+pub const CHANGED_AFTER_YES: &str =
+    "What you said yes to changed on screen before I pressed it, so I didn't. I'll ask again.";
 
 /// What one step did, in words. Never holds a picture.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -305,6 +314,28 @@ struct Pending {
     preview: String,
     /// Earlier questions about this same action that already got a yes.
     agreed: Vec<String>,
+    /// The node a card's picture showed, as it was then (Task 36): the yes
+    /// is for it, and only while it is still so.
+    bound: Option<(u64, NodeSig)>,
+}
+
+/// What must not change about a node between its card's picture and the
+/// press: where it is, what it is and what it is called.
+#[derive(Debug, Clone, PartialEq)]
+struct NodeSig {
+    bounds: Option<pap_tree::RectI>,
+    role: Role,
+    name: String,
+}
+
+impl NodeSig {
+    fn of(n: &pap_tree::Node) -> NodeSig {
+        NodeSig {
+            bounds: n.bounds,
+            role: n.role,
+            name: n.name.clone(),
+        }
+    }
 }
 
 pub struct Session {
@@ -705,8 +736,13 @@ impl Session {
             self.acted = false;
             self.wait_for = None;
             self.fallback = None;
-            self.check_and_act(deps, yes.action, &elements, &agreed, now)
-                .await?;
+            // A yes to a card's picture is for that node as it was then.
+            if self.still_as_shown(deps, yes.bound.as_ref()).await {
+                self.check_and_act(deps, yes.action, &elements, &agreed, now)
+                    .await?;
+            } else {
+                self.ask_again(deps, yes.action, now).await?;
+            }
             self.lap.act = t.elapsed();
             if text && std::mem::take(&mut self.acted) {
                 let t = Instant::now();
@@ -1213,20 +1249,33 @@ impl Session {
 
     /// The card of a send, delete or spend question by name (Task 36):
     /// the node cut from a picture of the screen taken now, through the
-    /// same black-outs as any look, and the label check. When it can't be
-    /// shown, the card says so. It never fails the step.
-    async fn approval_card(&mut self, deps: &SessionDeps, t: CardTarget) -> ApprovalCard {
-        let without = |why: String| ApprovalCard {
-            picture: None,
-            notes: vec![why, CHECK_ON_COMPUTER.to_string()],
-            away: None,
+    /// same black-outs as any look, and the label check. The tree is read
+    /// again just before and just after the picture: unless the node is
+    /// where the model's tree has it both times, no picture is shown. The
+    /// node as it was is given back with a picture, for the yes. When it
+    /// can't be shown, the card says so. It never fails the step.
+    async fn approval_card(
+        &mut self,
+        deps: &SessionDeps,
+        t: CardTarget,
+    ) -> (ApprovalCard, Option<(u64, NodeSig)>) {
+        let check = CHECK_ON_COMPUTER.to_string();
+        let without = |why: &str| {
+            (
+                ApprovalCard {
+                    picture: None,
+                    notes: vec![why.to_string(), check.clone()],
+                },
+                None,
+            )
         };
         let Some(b) = t.bounds.filter(|b| b.w > 0 && b.h > 0) else {
-            return without(CANT_SHOW_BUTTON.into());
+            return without(CANT_SHOW_BUTTON);
         };
-        // "This device only": no picture is ever taken.
-        if !deps.pictures {
-            return without(CANT_SHOW_BUTTON.into());
+        match self.node_now(deps, t.id).await {
+            None => return without(CANT_SHOW_BUTTON),
+            Some(now) if now != t.sig => return without(BUTTON_MOVED),
+            Some(_) => {}
         }
         let area = Rect {
             x: f64::from(b.x),
@@ -1235,34 +1284,91 @@ impl Session {
             height: f64::from(b.h),
         };
         let Ok(capture) = deps.helper.capture(None).await else {
-            return without(CANT_SHOW_BUTTON.into());
+            return without(CANT_SHOW_BUTTON);
         };
         let Ok(mut hide) = deps.helper.elements().await else {
-            return without(CANT_SHOW_BUTTON.into());
+            return without(CANT_SHOW_BUTTON);
         };
+        match self.node_now(deps, t.id).await {
+            None => return without(CANT_SHOW_BUTTON),
+            Some(now) if now != t.sig => return without(BUTTON_MOVED),
+            Some(_) => {}
+        }
         hide.extend(t.hide);
         hide.extend(self.blackout_elements());
         let crop = crop_redacted(&capture, &hide, &self.never_show_now(deps), &area);
         drop(capture);
         let Some(png) = crop.as_ref().and_then(card_png) else {
-            return without(CANT_SHOW_BUTTON.into());
+            return without(CANT_SHOW_BUTTON);
         };
-        let mut notes = Vec::new();
         // A window's name is its title, not words on a button.
+        let mut words = LabelWords::NotChecked;
         if !t.window
-            && let Some(check) = deps.label_check.clone()
+            && let Some(reader) = deps.label_check.clone()
             && let Some(read) = crop.as_ref().and_then(ocr_png)
         {
-            let name = t.name;
-            let warning =
-                tokio::task::spawn_blocking(move || label_warning(&*check, &read, &name)).await;
-            notes.extend(warning.ok().flatten().map(String::from));
+            let name = t.sig.name.clone();
+            words = tokio::task::spawn_blocking(move || label_words(&*reader, &read, &name))
+                .await
+                .unwrap_or(LabelWords::NotChecked);
         }
-        ApprovalCard {
+        let card = ApprovalCard {
             picture: Some(png),
-            notes,
-            away: Some(CHECK_ON_COMPUTER.to_string()),
+            notes: vec![words.line().to_string(), check],
+        };
+        (card, Some((t.id, t.sig)))
+    }
+
+    /// Node `id` as the helper's tree has it now (agentd's copy read
+    /// again), or `None` when the tree can't be read or the node is gone.
+    async fn node_now(&mut self, deps: &SessionDeps, id: u64) -> Option<NodeSig> {
+        match self.read_tree(deps).await {
+            Ok(true) => self.text.mirror.node(id).map(NodeSig::of),
+            _ => None,
         }
+    }
+
+    /// True when nothing binds the yes, or the node its card showed is
+    /// still as it was. A tree that can't be read counts as changed.
+    async fn still_as_shown(&mut self, deps: &SessionDeps, bound: Option<&(u64, NodeSig)>) -> bool {
+        let Some((id, sig)) = bound else {
+            return true;
+        };
+        self.node_now(deps, *id).await.as_ref() == Some(sig)
+    }
+
+    /// What the person said yes to changed before it was pressed: the yes
+    /// is set aside, and they are asked again about the node where it is
+    /// now, with a new picture (in the tree just read, as the next step
+    /// would show it). If that tree can't be shown as it is (an app waits
+    /// for its answer, its rights changed), the next step looks again.
+    async fn ask_again(
+        &mut self,
+        deps: &SessionDeps,
+        action: ComputerAction,
+        step_start: Instant,
+    ) -> Result<(), HelperError> {
+        self.log(CHANGED_AFTER_YES.into());
+        if !self.text.have_tree {
+            return Ok(());
+        }
+        let (gated, open) = {
+            let mut rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rights.gate_for(&self.text.mirror, deps.pictures && !self.show_me),
+                rights.is_open(),
+            )
+        };
+        let same_rights = open || self.text.rights_sent.as_ref() == Some(&gated.decided);
+        if !same_rights || !gated.undecided.is_empty() || gated.cant_hide {
+            return Ok(());
+        }
+        self.text.hidden_apps = gated.hidden;
+        self.text.blackout = gated.blackout;
+        self.text.no_act = gated.no_act;
+        self.text.waiting = gated.waiting;
+        self.show_tree(gated.tree);
+        self.act_by_name(deps, action, &[], step_start, false).await
     }
 
     /// Secure stand-ins for the windows a picture must black out (Task 24).
@@ -1853,6 +1959,7 @@ impl Session {
                     action,
                     preview: preview.clone(),
                     agreed: approved.to_vec(),
+                    bound: None,
                 });
                 self.state = SessionState::WaitingApproval { id, preview };
                 return Ok(());
@@ -2016,7 +2123,7 @@ impl Session {
                 let target = plan
                     .as_ref()
                     .filter(|p| p.risk >= Risk::Send)
-                    .map(|p| card_target(&view.mirror, p));
+                    .and_then(|p| card_target(&view.mirror, p));
                 let id = self.next_id;
                 self.next_id += 1;
                 self.log(format!("Asked you first: {preview}"));
@@ -2024,9 +2131,16 @@ impl Session {
                     action,
                     preview: preview.clone(),
                     agreed: approved.to_vec(),
+                    bound: None,
                 });
                 self.card = match target {
-                    Some(t) => Some(self.approval_card(deps, t).await),
+                    Some(t) => {
+                        let (card, bound) = self.approval_card(deps, t).await;
+                        if let Some(p) = self.pending.as_mut() {
+                            p.bound = bound;
+                        }
+                        Some(card)
+                    }
                     None => None,
                 };
                 self.state = SessionState::WaitingApproval { id, preview };
@@ -2551,20 +2665,23 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
 /// besides the helper's list (hidden and never-readable windows, password
 /// fields, protected panes).
 struct CardTarget {
+    id: u64,
     bounds: Option<pap_tree::RectI>,
-    name: String,
+    /// The node as the model's tree has it.
+    sig: NodeSig,
     window: bool,
     hide: Vec<Element>,
 }
 
-fn card_target(m: &Mirror, p: &PapPlan) -> CardTarget {
-    let node = p.node.and_then(|id| m.node(id));
-    CardTarget {
-        bounds: node.and_then(|n| n.bounds),
-        name: node.map(|n| n.name.clone()).unwrap_or_default(),
-        window: node.is_some_and(|n| n.role == Role::Window),
+fn card_target(m: &Mirror, p: &PapPlan) -> Option<CardTarget> {
+    let node = m.node(p.node?)?;
+    Some(CardTarget {
+        id: node.id,
+        bounds: node.bounds,
+        sig: NodeSig::of(node),
+        window: node.role == Role::Window,
         hide: hidden_elements(m),
-    }
+    })
 }
 
 /// True when this session's rights let `app` be seen (and its text read).

@@ -7,7 +7,11 @@
 //! - It runs only if `/usr/bin/tesseract` is there. Nothing installs it,
 //!   and without it there is no check and no warning.
 //! - A read that fails or takes longer than [`READ_TIMEOUT`] is no read:
-//!   no warning either way.
+//!   no warning either way, and the card says the words weren't checked.
+//! - Words are compared whole: "Don't save" is not "Save".
+//! - What it can't catch: an app that draws an honest label and does
+//!   something else when it is pressed. The picture shows the button, not
+//!   what its handler does (the spec's "Apps that lie").
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +35,32 @@ const MAX_READ_BYTES: u64 = 16 * 1024;
 /// What the card adds when the words on screen aren't the node's name.
 pub const MISMATCH: &str =
     "The button on screen doesn't say what the app told me. Check before you approve.";
+
+/// What the card says when the words on screen are the node's name.
+pub const WORDS_MATCH: &str = "The words on the button match what the app told me.";
+
+/// What the card says when nothing read the words (no reader, a read that
+/// failed, a window, or a node with no name to compare).
+pub const WORDS_NOT_CHECKED: &str = "I didn't check the words on the button.";
+
+/// What the label check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelWords {
+    NotChecked,
+    Match,
+    Mismatch,
+}
+
+impl LabelWords {
+    /// The card's line for it.
+    pub fn line(self) -> &'static str {
+        match self {
+            LabelWords::NotChecked => WORDS_NOT_CHECKED,
+            LabelWords::Match => WORDS_MATCH,
+            LabelWords::Mismatch => MISMATCH,
+        }
+    }
+}
 
 /// Reads the words in a PNG. `None`: it couldn't (then nothing is said).
 pub trait LabelCheck: Send + Sync {
@@ -68,7 +98,28 @@ impl TesseractCheck {
 
 impl LabelCheck for TesseractCheck {
     fn read(&self, png: &[u8]) -> Option<String> {
-        let mut child = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // No core file: a crash must not leave the picture on disk. (A
+            // process's dumpable flag is reset by exec; the limit is not.)
+            // SAFETY: only setrlimit, which is async-signal-safe, runs
+            // between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    let none = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command
             .args(TESSERACT_ARGS)
             .env_clear()
             .env("OMP_THREAD_LIMIT", "1")
@@ -112,24 +163,38 @@ impl LabelCheck for TesseractCheck {
     }
 }
 
-/// Lower case with every run of spaces (and line breaks) made one space.
-fn folded(text: &str) -> String {
+/// The words of `text`: lower case, split at anything that isn't a letter
+/// or a digit.
+fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
-/// True when `read` (the words on screen) holds `name`, case folded and
-/// spaces squeezed. A name with no words has nothing to check.
-pub fn label_says(read: &str, name: &str) -> bool {
-    let name = folded(name);
-    name.is_empty() || folded(read).contains(&name)
+/// Whether `read` (the words on screen) is `name`, word for word, case
+/// folded and anything but letters and digits ignored. `None`: the name
+/// has no words, so there is nothing to compare.
+pub fn label_says(read: &str, name: &str) -> Option<bool> {
+    let name = words(name);
+    if name.is_empty() {
+        return None;
+    }
+    Some(words(read) == name)
 }
 
-/// The card's warning, when `check` read the picture and its words don't
-/// hold `name`. No check, no read, or a match: none.
-pub fn label_warning(check: &dyn LabelCheck, png: &[u8], name: &str) -> Option<&'static str> {
-    let read = check.read(png)?;
-    (!label_says(&read, name)).then_some(MISMATCH)
+/// What `check` makes of the picture against `name`.
+pub fn label_words(check: &dyn LabelCheck, png: &[u8], name: &str) -> LabelWords {
+    if words(name).is_empty() {
+        return LabelWords::NotChecked;
+    }
+    let Some(read) = check.read(png) else {
+        return LabelWords::NotChecked;
+    };
+    match label_says(&read, name) {
+        Some(true) => LabelWords::Match,
+        Some(false) => LabelWords::Mismatch,
+        None => LabelWords::NotChecked,
+    }
 }

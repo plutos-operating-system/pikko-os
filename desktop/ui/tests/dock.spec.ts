@@ -184,8 +184,8 @@ test("a risky screen step's card shows what it would press, from its own bytes",
   ]);
   const shot = card(page).locator('[data-part="shot"]');
   await expect(shot).toBeVisible();
-  await expect(shot).toContainText("On your screen now");
-  const canvas = shot.getByRole("img", { name: "What it would press, as on your screen now" });
+  await expect(shot).toContainText("On your screen when I asked");
+  const canvas = shot.getByRole("img", { name: "The button, as on your screen when I asked" });
   await expect(canvas).toHaveAttribute("data-drawn", "true");
   const px = await canvas.evaluate((c: HTMLCanvasElement) => {
     const d = c.getContext("2d")?.getImageData(0, 0, c.width, c.height).data ?? new Uint8ClampedArray(8);

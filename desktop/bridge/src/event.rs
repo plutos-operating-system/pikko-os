@@ -718,6 +718,11 @@ pub enum Event {
     /// The dock queues it like agentd's own cards, so it never replaces the
     /// card shown, nor is replaced by a later answer.
     AgentCardQueued(AgentCard),
+    /// Approval `id` closed (answered anywhere, expired, or its session
+    /// ended): the dock drops its picture (Task 36).
+    AgentCardClosed {
+        id: Uuid,
+    },
     A11y {
         high_contrast: bool,
         reduce_motion: bool,

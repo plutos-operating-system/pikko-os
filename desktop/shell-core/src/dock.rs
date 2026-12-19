@@ -390,7 +390,8 @@ pub struct DockAgent {
     always: Vec<(Uuid, String, String)>,
     /// What a risky screen step would press, from agentd's
     /// `QuestionPicture` just before its question: a PNG as base64 text (at
-    /// most [`MAX_UNANSWERED`]). Only this computer's card shows it.
+    /// most [`MAX_UNANSWERED`]), until it moves onto its card or the
+    /// question closes. Only this computer's card shows it.
     pictures: Vec<(Uuid, String)>,
 }
 
@@ -652,6 +653,16 @@ impl DockAgent {
                 if self.always.len() > MAX_UNANSWERED {
                     self.always.remove(0);
                 }
+                None
+            }
+            // A question closed (answered anywhere, expired, or its session
+            // ended): its picture is dropped, and its card is never handed
+            // to a dock made again (Task 36).
+            AgentSignal::Event(Response::QuestionClosed { id, .. }) => {
+                self.pictures.retain(|(i, _)| i != id);
+                self.unanswered.retain(
+                    |(_, c)| !matches!(c, AgentCard::NeedsApproval { id: i, .. } if i == id),
+                );
                 None
             }
             // The next question shows what it would press (a risky screen step).

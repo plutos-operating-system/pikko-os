@@ -37,7 +37,9 @@ pub use context::{
     hidden_elements, is_thin, is_thin_without_canvas, is_unanswered, node_to_element,
     tree_elements, turns_text,
 };
-pub use ocr::{LabelCheck, MISMATCH, TesseractCheck, label_says};
+pub use ocr::{
+    LabelCheck, LabelWords, MISMATCH, TesseractCheck, WORDS_MATCH, WORDS_NOT_CHECKED, label_says,
+};
 pub use read::{CANT_READ_FIELD, MAX_READ_CHARS, read_text};
 pub use rights::{Decision, Gated, PapRights};
 pub use stream::PapOut;

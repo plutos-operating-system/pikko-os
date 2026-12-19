@@ -18,8 +18,7 @@ use uuid::Uuid;
 /// 6: `approve_always` and the `pap_grant` event (the rights of apps, PAP),
 /// with the `pap_reading` event and `pap_stop_reading` (the looking dot),
 /// and `show_me` on `do` (do-it-yourself mode), and the `question_picture`
-/// event with `away_note` on pending questions (approval cards that show
-/// the real button). Protocol 6 isn't in a release yet, so all of them are
+/// event (approval cards that show the real button). Protocol 6 isn't in a release yet, so all of them are
 /// in it.
 pub const PROTOCOL_VERSION: u32 = 6;
 
@@ -684,17 +683,12 @@ pub struct PendingQuestion {
     pub approve_label: Option<String>,
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Where>,
-    /// A line for a card shown away from this computer (a phone), which
-    /// can't show what this computer's card does: the picture of what a
-    /// risky screen step would press (`QuestionPicture`). A phone shows it
-    /// after `details`; this computer's card leaves it out. Left out when
-    /// there is none, so older lines are unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub away_note: Option<String>,
 }
 
-/// What a card away from this computer says in place of the picture of a
-/// risky screen step (`PendingQuestion::away_note`).
+/// The last line of every question about a risky screen step (a send,
+/// delete or spend by name), on every card: this computer's, which may
+/// also show its picture (`QuestionPicture`), and a phone's, which never
+/// does.
 pub const CHECK_ON_COMPUTER: &str = "Check the screen on your computer before you approve.";
 
 /// Where a screen session is.
@@ -992,13 +986,17 @@ pub enum Response {
         expires_in_secs: u64,
     },
     /// Event, just before the `NeedsApproval` of question `id` (a send,
-    /// delete or spend step of a screen session): what it would press, as
-    /// it is on screen now. One PNG, base64 text, cut from the same picture
-    /// of the screen a look takes, with the same parts blacked out, and only
-    /// of an app whose Pixels switch is on. It is for this computer's card
-    /// alone: it is never in `Pending` or `QuestionDetails`, pikko-link
-    /// never passes it to a phone, and no model is sent it. A client that
-    /// doesn't know it shows the question without it.
+    /// delete or spend of a screen session by name): what it would press,
+    /// as it was on screen when the question was asked. One PNG, base64
+    /// text, cut from the same picture of the screen a look takes, with the
+    /// same parts blacked out (password fields, never-readable and hidden
+    /// windows, protected panes). It is for the person on this computer, so
+    /// no Pixels switch is needed. It is never in `Pending` or
+    /// `QuestionDetails`, pikko-link never passes it to a phone, no model is
+    /// sent it, and no subscriber is sent it while the screen is locked. The
+    /// dock drops it when the question closes (`QuestionClosed`). A client
+    /// that doesn't know it shows the question without it; the question's
+    /// own lines still say to check the screen.
     QuestionPicture {
         id: Uuid,
         png_base64: String,

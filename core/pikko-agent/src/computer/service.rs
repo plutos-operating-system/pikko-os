@@ -542,6 +542,11 @@ impl ComputerService {
         let Some(me) = self.me.upgrade() else {
             return Self::refused("I can't start that right now.");
         };
+        // Busy first: fetching the helper may replace one (a lesson's flag
+        // not confirmed ended), which must never be one a session still uses.
+        if self.session_active() {
+            return Self::refused(BUSY_WORDS);
+        }
         let helper = match self.helper() {
             Ok(h) => h,
             Err(words) => return Self::refused(words),

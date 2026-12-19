@@ -1658,3 +1658,41 @@ async fn an_older_helper_cant_start_a_lesson() {
     assert_eq!(remote.pap_config(lesson).await, Ok(()));
     assert!(fake.in_lesson());
 }
+
+/// ADR-0040: a lesson's config that agentd gave up on (the call was
+/// cancelled, so whether the helper took the flag is unknown) takes the
+/// helper with it: the child is killed, and the next call starts a new one.
+#[tokio::test]
+async fn a_cancelled_lesson_config_kills_the_helper() {
+    use pikko_agent::computer::pap::PapConfig;
+    let launcher = Arc::new(SilentThenFake {
+        fake: Arc::new(FakeHelper::new()),
+        launches: AtomicUsize::new(0),
+        silent_pid: Mutex::new(None),
+        held: Mutex::new(Vec::new()),
+    });
+    let remote = RemoteHelper::new(Box::new(ArcLaunch(launcher.clone())));
+    let lesson = PapConfig {
+        lesson: true,
+        ..PapConfig::default()
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), remote.pap_config(lesson))
+            .await
+            .is_err(),
+        "the call is given up on"
+    );
+    let pid = launcher
+        .silent_pid
+        .lock()
+        .unwrap()
+        .expect("the child was started");
+    let start = std::time::Instant::now();
+    while alive(pid) && start.elapsed() < Duration::from_secs(3) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!alive(pid), "the helper that may hold the flag was killed");
+    // The next call starts a new helper, without the flag.
+    assert_eq!(remote.pap_config(PapConfig::default()).await, Ok(()));
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+}

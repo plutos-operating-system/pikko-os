@@ -20,17 +20,10 @@ use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
 use super::pap::wire::{CANT_WAIT_HERE, MAX_PRESS_WAIT_MS, MAX_WAIT_MS, NO_LESSON_HERE};
 use super::pap::{
-<<<<<<< HEAD
-    CANT_INVOKE, CANT_READ_TREES, Mark, PapConfig, PapFilesQuery, PapInvoke, PapInvokeOutcome,
-    PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn, canvas_elements,
-    focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
-    node_to_element, resolve_marks, tree_elements,
-=======
-    CANT_CROP, CANT_INVOKE, CANT_READ_TREES, Mark, NO_CANVAS_PIXELS, PapFilesQuery, PapInvoke,
-    PapInvokeOutcome, PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn,
-    canvas_elements, canvas_to_crop, focused_window, hidden_elements, is_thin,
+    CANT_CROP, CANT_INVOKE, CANT_READ_TREES, Mark, NO_CANVAS_PIXELS, PapConfig, PapFilesQuery,
+    PapInvoke, PapInvokeOutcome, PapRead, PapRights, PapScope, PapSettings, PapUpdate, TextContext,
+    Turn, canvas_elements, canvas_to_crop, focused_window, hidden_elements, is_thin,
     is_thin_without_canvas, is_unanswered, node_to_element, resolve_marks, tree_elements,
->>>>>>> origin/main
 };
 use super::redact::{card_png, crop_redacted, is_notification_owner, ocr_png, redact};
 use super::rules::{
@@ -400,7 +393,6 @@ pub struct Session {
     /// Do-it-yourself mode (Task 33): the model only points, and each step
     /// waits for the person to do it. Nothing is ever done on screen.
     show_me: bool,
-<<<<<<< HEAD
     /// A lesson's time spent waiting for the person: its steps' waits, and
     /// while it was paused or handed over (ADR-0040).
     waited: Duration,
@@ -409,10 +401,8 @@ pub struct Session {
     /// A lesson's config went to the helper (ADR-0040): its flag must be
     /// ended with the session, or the helper replaced.
     lesson_flag_sent: bool,
-=======
     /// The open question's picture and lines (Task 36), if it has them.
     card: Option<ApprovalCard>,
->>>>>>> origin/main
 }
 
 /// One step's timings and what it sent (Task 7).
@@ -565,13 +555,10 @@ impl Session {
             fallback: None,
             task: None,
             show_me: false,
-<<<<<<< HEAD
             waited: Duration::ZERO,
             idle_since: None,
             lesson_flag_sent: false,
-=======
             card: None,
->>>>>>> origin/main
         }
     }
 
@@ -1808,13 +1795,9 @@ impl Session {
     ///   they have done it.
     async fn lesson_wait(&mut self, deps: &SessionDeps, cond: &str) -> Result<(), HelperError> {
         let theirs = pap_tree::parse(cond).is_ok_and(|c| c.waits_for_the_student());
-        if !theirs {
-            let bar = BarState::NeedsYou(SHOW_ME_YOUR_TURN.into());
-            let _ = deps.helper.bar(bar.clone()).await;
-            self.bar = Some(bar);
-        }
         let step_ms = deps.pap.show_me_step_ms;
-        // Never past the lesson's hour (ADR-0040).
+        // Never past the lesson's hour (ADR-0040), and no "Your turn" for
+        // a step there is no time left for.
         let left = deps
             .limits
             .max_lesson_time
@@ -1822,6 +1805,11 @@ impl Session {
         let step = Duration::from_millis(u64::from(step_ms)).min(left);
         if step.is_zero() {
             return Ok(()); // the next step ends the lesson at its hour
+        }
+        if !theirs {
+            let bar = BarState::NeedsYou(SHOW_ME_YOUR_TURN.into());
+            let _ = deps.helper.bar(bar.clone()).await;
+            self.bar = Some(bar);
         }
         // How long the helper waits at most each time it is asked.
         let each = if theirs {

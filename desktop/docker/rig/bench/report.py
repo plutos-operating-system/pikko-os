@@ -885,7 +885,8 @@ def self_test():
     rows5 = {r[0]: r for r in rows_for(data5, {4})}
     assert tuple(rows5) == STAGE4_ROWS, tuple(rows5)
     assert rows5["Wait-for latency"][5] == "no data", rows5
-    # Three settles an app's idle frame ended, one where the helper looked again.
+    # Three settles an app's idle frame ended (two of the frames came during
+    # the wait, one before it began), one where the helper looked again.
     pap_keys = sorted(k for k in data5["steps"] if k[0] == "pap")
     for k in pap_keys:
         data5["steps"][k]["settle_reads"] = 1.0
@@ -894,15 +895,22 @@ def self_test():
         data5["steps"][k].update(idle_wake_ms=wake, idle_stable_ms=stable, settle_ms=settle)
     data5["steps"][pap_keys[3]]["settle_ms"] = 350.0
     row = rows_for(data5, {4})[0]
-    assert row[2] == ("idle to awake p50 180 / p95 400 ms (3 of 4 settles); "
-                      "idle to stable p50 10 / p95 30 ms (2); settle when told p50 175 / p95 390 ms; "
-                      "settle looking again p50 350 / p95 350 ms (1)"), row
-    assert row[3] == "settle 2.0 times as long looking again (p50)", row
+    assert row[2] == ("idle frame in the wait (2): idle to awake p50 170 / max 400 ms, "
+                      "idle to stable p50 10 / max 30 ms, settle p50 160 / max 390 ms; "
+                      "idle frame before the wait (1): idle to awake p50 180 / max 180 ms, "
+                      "settle p50 175 / max 175 ms; "
+                      "no idle frame, the helper looked again (1): settle p50 350 / max 350 ms"), row
+    # The groups may be different apps: no ratio between them.
+    assert row[3] == "—", row
     assert row[4] == "Report against the look-again loop" and row[5] == "report only", row
+    # From 20 values on, the spread is a p95; below that, the largest.
+    assert spread(list(range(1, 21))) == "p50 10 / p95 19 ms", spread(list(range(1, 21)))
+    assert spread([1, 2, 3]) == "p50 2 / max 3 ms"
     # The screenshot path never counts, nor a step that didn't wait.
     data5["steps"][("screenshot", "t", 1, 1)].update(settle_reads=1.0, idle_wake_ms=1.0)
     data5["steps"][pap_keys[3]]["settle_reads"] = 0.0
-    assert "(3 of 3 settles)" in rows_for(data5, {4})[0][2]
+    row = rows_for(data5, {4})[0]
+    assert "(1): settle p50 350" not in row[2] and "in the wait (2)" in row[2], row
     assert "| Wait-for latency |" in render(data5, {4})
 
     text = render(load(d), {1})

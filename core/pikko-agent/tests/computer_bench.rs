@@ -710,7 +710,9 @@ fn unix_us() -> u64 {
 }
 
 /// From an app's idle frame (a test build's stamp) to agentd waking from
-/// its wait, when the app said idle after the step's action began.
+/// its wait, when the app said idle after the step's action began. Test
+/// builds of agentd only.
+#[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn the_wake_after_an_apps_idle_frame_is_logged() {
     let r = rig(true);
@@ -755,4 +757,30 @@ async fn the_wake_after_an_apps_idle_frame_is_logged() {
             "{l}"
         );
     }
+}
+
+/// agentd built without test hooks never uses a stamp, even one a helper
+/// passed on (ADR-0038).
+#[cfg(not(feature = "test-hooks"))]
+#[tokio::test(start_paused = true)]
+async fn a_release_agentd_ignores_an_idle_stamp() {
+    let r = rig(true);
+    r.helper.push_pap(snap(&desk(), 10));
+    r.helper.push_wait_with(|| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        Ok(pap_tree::WaitOutcome::True {
+            after_ms: 160,
+            idle: Some(pap_tree::IdleMark {
+                at_us: unix_us() - 10_000,
+                stable_ms: Some(12),
+            }),
+        })
+    });
+    let mut s = session();
+    step(&r, &mut s, SCROLL, scroll()).await;
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    let got = steps(&r.log);
+    assert_eq!(got[0]["settle_reads"], 1, "{:?}", got[0]);
+    assert!(got[0]["idle_wake_ms"].is_null(), "{:?}", got[0]);
+    assert!(got[0]["idle_stable_ms"].is_null(), "{:?}", got[0]);
 }

@@ -1451,7 +1451,9 @@ fn a_sessions_bridge_look_leaves_out_the_apps_it_may_not_see() {
 
 /// A test build of an app stamps its idle frame; the wait's outcome carries
 /// the stamp, and how long after it the app's tree last changed, so agentd
-/// can time its wake from the app's idle frame.
+/// can time its wake from the app's idle frame. Test builds of the helper
+/// only.
+#[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn a_stamped_idle_frame_reaches_the_outcome() {
     use pap_tree::IdleMark;
@@ -1490,6 +1492,32 @@ async fn a_stamped_idle_frame_reaches_the_outcome() {
                 at_us: STAMP,
                 stable_ms: None,
             }),
+        })
+    );
+}
+
+/// A helper built without test hooks ignores the stamp whoever sent it
+/// (ADR-0038): no provider's clock reaches agentd.
+#[cfg(not(feature = "test-hooks"))]
+#[tokio::test(start_paused = true)]
+async fn a_release_helper_drops_a_providers_stamp() {
+    let w = world();
+    w.frame(Body::Settle(pb::Settle {
+        busy: true,
+        test_sent_unix_us: None,
+    }));
+    let (out, ()) = tokio::join!(wait_for(&w, "settled 150", ms(5000)), async {
+        tokio::time::sleep(ms(100)).await;
+        w.frame(Body::Settle(pb::Settle {
+            busy: false,
+            test_sent_unix_us: Some(1_700_000_000_000_000),
+        }));
+    });
+    assert_eq!(
+        out,
+        Ok(WaitOutcome::True {
+            after_ms: 250,
+            idle: None,
         })
     );
 }

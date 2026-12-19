@@ -457,6 +457,7 @@ fn idle_at(seq: u64, at_us: u64) -> Frame {
 
 const STAMP: u64 = 1_700_000_000_000_000;
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn an_idle_frame_during_the_wait_marks_the_outcome() {
     let t0 = Instant::now();
@@ -484,6 +485,7 @@ fn an_idle_frame_during_the_wait_marks_the_outcome() {
     );
 }
 
+#[cfg(feature = "test-hooks")]
 #[test]
 fn an_idle_frame_from_before_the_wait_has_no_stable_time() {
     let t0 = Instant::now();
@@ -567,5 +569,27 @@ fn only_a_stamped_idle_frame_marks_the_outcome() {
             after_ms: 12,
             idle: None,
         }
+    );
+}
+
+/// Built without test hooks, a waiter never sees a stamp (ADR-0038); the
+/// mirror keeps it as data.
+#[cfg(not(feature = "test-hooks"))]
+#[test]
+fn a_release_waiter_ignores_the_stamp() {
+    let t0 = Instant::now();
+    let mut m = notes(10, States::ENABLED, "");
+    m.apply(&settle(11, true)).unwrap();
+    let mut w = Waiter::new(cond("settled 150"), ms(5000), t0);
+    assert_eq!(w.check(&m, t0), None);
+    m.apply(&idle_at(12, STAMP)).unwrap();
+    assert_eq!(m.idle_stamp(), Some(STAMP));
+    assert_eq!(w.check(&m, t0 + ms(100)), None);
+    assert_eq!(
+        w.check(&m, t0 + ms(250)),
+        Some(WaitOutcome::True {
+            after_ms: 250,
+            idle: None,
+        })
     );
 }

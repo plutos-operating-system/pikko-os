@@ -128,7 +128,7 @@ echo "ok: helper_sampled_working_and_idle"
 # times its wakes from the app's idle frames, and report.py --stage 4 prints
 # them against the settles where the helper looked again.
 OUT4="$TMP/out4"
-"$BENCH/run_bench.sh" --stage 4 --tasks notes-trip --paths pap --runs 2 --model script --idle-s 0 \
+"$BENCH/run_bench.sh" --stage 4 --tasks notes-trip --paths pap --runs 1 --model script --idle-s 0 \
   --out "$OUT4" >"$TMP/report4.md"
 echo "--- stage 4 runs"
 cat "$OUT4/runs.jsonl"

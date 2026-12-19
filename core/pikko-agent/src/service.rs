@@ -576,6 +576,9 @@ impl Service {
         if self.clock.is_some() {
             f.push(ACCEPT_CLOCK_ROWS.into());
         }
+        if self.computer.is_some() {
+            f.push(crate::ipc::FEATURE_SHOW_ME.into());
+        }
         f
     }
 
@@ -861,8 +864,9 @@ impl Service {
             Request::Do {
                 goal,
                 allow_while_shared,
+                show_me,
             } => match &self.computer {
-                Some(c) => c.start(goal, allow_while_shared).await,
+                Some(c) => c.start_mode(goal, allow_while_shared, show_me).await,
                 None => Response::Refused {
                     message: NO_SESSIONS.into(),
                     place: None,

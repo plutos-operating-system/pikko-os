@@ -8,7 +8,7 @@ and is reused in stages 2 to 7. The report's rows are the Benchmarks rows of
 
 | File | What it is |
 |---|---|
-| `tasks.json` | The fixed task list: id, practice page, goal, success lines, and the questions to approve |
+| `tasks.json` | The fixed task list: id, practice page (or `app:<name>`, a built-in app), goal, the paths it runs on, success lines, and the questions to approve |
 | `run_bench.sh` | Runs every task on each path, each run its own `pikko do` session |
 | `sample_helper.py` | Samples the helper from `/proc` at 10 Hz |
 | `report.py` | Prints the markdown table; `--per-task` prints one line per task and path; `--self-test` checks its arithmetic |
@@ -34,6 +34,25 @@ desktop/docker/rig-run.sh desktop/docker/rig/bench/run_bench.sh --runs 5 --model
 
 The report is printed at the end and saved as `out/<time>-script/report.md`,
 with the per-task table beside it in `per-task.md`.
+
+### Stage 4: wait-for latency (Task 30)
+
+```sh
+desktop/docker/rig-run.sh desktop/docker/rig/bench/run_bench.sh --stage 4 --runs 5 --model script
+```
+
+This runs every task, plus `notes-trip`: Notes, the built-in app, on the
+PAP path only, fresh for each run, read over its own ring as
+`t_pap_offline.sh` reads it. Its test build (`pikko-app` with test hooks)
+stamps each idle frame with the time it was sent
+(`Settle.test_sent_unix_us`), and agentd logs the time from that frame to
+its wake. The practice pages send no idle frames, so their settles are the
+helper looking again, and the report sets the two side by side.
+
+`--model cloud` skips the built-in app tasks: an installed app sends no
+stamps, and the harness never touches the person's own notes. On the
+reference laptop, stage 4 needs a test-hooks build of `pikko-app` and the
+rig's way of starting it; that run is still to do.
 
 ### With the real model, on the 8 GB reference laptop (Task 8)
 
@@ -129,8 +148,9 @@ The bench log has one line per step (`computer::bench::StepTiming`):
 ```json
 {"path":"pap","task":"list-150","run":1,"step":3,"read_ms":1.5,"redact_ms":0.3,
  "model_ms":640.0,"act_ms":4.0,"settle_ms":180.0,"settle_reads":4,
- "settle_read_ms":120.5,"settle_changes":1,"prompt_tokens":321,
- "screen_bytes":77,"picture":false,"fallback":null}
+ "settle_read_ms":120.5,"settle_changes":1,"idle_wake_ms":null,
+ "idle_stable_ms":null,"prompt_tokens":321,"screen_bytes":77,
+ "picture":false,"fallback":null}
 ```
 
 **Which line is which**
@@ -157,6 +177,13 @@ The bench log has one line per step (`computer::bench::StepTiming`):
   watches the apps' frames itself, so agentd sees no changes and
   `settle_changes` is 0. The next step's `read_ms` is a real read of the whole
   desktop.
+- **idle_wake_ms, idle_stable_ms** (stage 4): when an app said idle after the
+  step's action began, the time from its idle frame to agentd waking from
+  the wait, and from that frame to the screen's last change before it
+  settled (null when the frame came before the wait began). Only test builds
+  of apps stamp their idle frames, and only test builds of the helper and
+  agentd use the stamp (ADR-0038), so both are null anywhere else, and on
+  the practice pages.
 - **screen_bytes:** what the step sent about the screen. On the screenshot
   path, that is the PNG and the element list. On the PAP path, it is the
   outline or diff text, plus any picture.
@@ -229,6 +256,7 @@ the last picture it was shown: practice-app text only, for debugging a script.
 | Bytes per step | Mean `screen_bytes` |
 | Laptop cost (working) | CPU as % of one core (ticks over time), mean and peak RSS, and wakeups per second, while sessions ran |
 | Laptop cost (idle) | The same, with no session. A helper seen and then gone is "not running"; one never found is no data |
+| Wait-for latency (stage 4) | The PAP path's settles in three groups: an app's stamped idle frame came during the wait (idle to awake, `idle_wake_ms`; idle to stable, `idle_stable_ms`; the settle), or after the action but before the wait (idle to awake and the settle), or not at all, where the helper looked again (the settle). Medians and 95th percentiles by nearest rank; under 20 values the largest in place of the 95th. The groups may be different apps, so no ratio is drawn. Report only |
 
 **Targets**
 
@@ -250,7 +278,8 @@ plus the stage 3 rows (protocol overhead, snapshot time, ring overflow and
 resync, invoke round trip) that this harness doesn't measure yet. Those are
 **placeholders**: every cell says `placeholder` and the result says
 `placeholder: not measured yet (Task 27)`, so nobody reads them as results.
-The same goes for stages 4, 6 and 7 (Tasks 30, 37 and 39).
+The same goes for stages 6 and 7 (Tasks 37 and 39). `--stage 4` prints the
+wait-for latency row.
 
 ## Known limits (stage 1)
 

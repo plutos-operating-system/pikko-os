@@ -86,6 +86,8 @@ jobs:
       - run: cargo test --workspace --locked
       # The helper's own tests, with the test seams its integration tests use.
       - run: cargo test -p pikko-input-helper --features test-hooks --locked
+      # The stage 4 bench's idle stamps, which only test builds use (ADR-0038).
+      - run: cargo test -p pap-tree -p pikko-agent --features pap-tree/test-hooks,pikko-agent/test-hooks --locked
       # The phone link with its rig seam (a file for the secret store), and agentd with its.
       - run: cargo clippy -p pikko-link -p agentd --features pikko-link/test-hooks,agentd/test-hooks --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

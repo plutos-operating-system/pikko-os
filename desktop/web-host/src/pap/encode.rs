@@ -732,6 +732,47 @@ mod tests {
         assert_eq!(m.node(1).unwrap().children, [2, 3, 4]);
     }
 
+    /// The stage 4 benchmark (Task 30): a test build's idle frame says when
+    /// it was sent, so agentd's wake can be timed from it. A busy frame never
+    /// does, nor a frame of any other build.
+    #[test]
+    fn an_idle_frame_says_when_it_was_sent_in_test_builds() {
+        let now_us = || {
+            let d = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            u64::try_from(d.as_micros()).unwrap()
+        };
+        let (mut s, rec, _) = surface(Layout::Single);
+        s.page_frame(page(save_snapshot(1))).unwrap();
+        s.page_frame(page(json!({"kind": "settle", "seq": 2, "busy": true})))
+            .unwrap();
+        let before = now_us();
+        s.page_frame(page(json!({"kind": "settle", "seq": 3, "busy": false})))
+            .unwrap();
+        let after = now_us();
+        let frames = rec.take();
+        let settles: Vec<(bool, Option<u64>)> = frames
+            .iter()
+            .filter_map(|f| match &f.body {
+                Body::Settle(st) => Some((st.busy, st.test_sent_unix_us)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settles.len(), 2, "{settles:?}");
+        assert_eq!(settles[0], (true, None), "a busy frame has no stamp");
+        let (busy, stamp) = settles[1];
+        assert!(!busy);
+        if cfg!(feature = "test-hooks") {
+            let t = stamp.expect("a test build stamps its idle frame");
+            assert!((before..=after).contains(&t), "{before} <= {t} <= {after}");
+        } else {
+            assert_eq!(stamp, None, "only test builds stamp");
+        }
+        // The helper's copy keeps the stamp of the last idle frame.
+        assert_eq!(consumer(&frames).idle_stamp(), stamp);
+    }
+
     #[test]
     fn result_seq_is_translated_to_surface_seq() {
         let (mut s, rec, events) = surface_at(Layout::Single, 41);
@@ -1165,7 +1206,10 @@ mod tests {
         assert!(matches!(
             rec.take()[..],
             [Frame {
-                body: Body::Settle(pb::Settle { busy: true }),
+                body: Body::Settle(pb::Settle {
+                    busy: true,
+                    test_sent_unix_us: None
+                }),
                 ..
             }]
         ));

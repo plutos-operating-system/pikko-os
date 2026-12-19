@@ -1297,12 +1297,17 @@ async fn a_pressed_wait_waits_for_a_person_and_other_input_still_pauses() {
     r.helper.push_pap(snap(&desk(), 10));
     let mut s = session();
     // A step before it: the bar shows Working.
-    r.helper
-        .push_wait(Ok(pap_tree::WaitOutcome::True { after_ms: 0 }));
+    r.helper.push_wait(Ok(pap_tree::WaitOutcome::True {
+        after_ms: 0,
+        idle: None,
+    }));
     step(&r, &mut s, SCROLL, scroll()).await;
     let (helper, at) = (r.helper.clone(), clock.clone());
     r.helper.push_wait_doing(
-        Ok(pap_tree::WaitOutcome::True { after_ms: 5000 }),
+        Ok(pap_tree::WaitOutcome::True {
+            after_ms: 5000,
+            idle: None,
+        }),
         move || {
             // Input the helper didn't excuse, during the wait.
             at.advance(Duration::from_millis(5000));

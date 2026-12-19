@@ -1013,8 +1013,7 @@ function PrivacyCard({ which, apps, hidden, onClose }: { which: Capture; apps: s
 /** What the looking dot calls an app it reads: its name, and for a browser
  * the site of the page, as the browser gave it ("Firefox, mail.example.com"). */
 function readingName(a: PapReadingView): string {
-  // RED: switched off until the next commit.
-  return a.site === undefined ? a.name : a.name;
+  return a.site ? `${a.name}, ${a.site}` : a.name;
 }
 
 /** The looking dot's card: the apps Plutos's screen session reads now, as
@@ -1040,7 +1039,7 @@ function ReadingCard({ apps, onStop, onClose }: { apps: PapReadingView[]; onStop
       <ul class="privacy-apps reading-apps" aria-label="Apps">
         {apps.map((a) => (
           <li key={a.app_id}>
-            {a.site === "RED: switched off until the next commit" ? (
+            {a.site ? (
               <p class="reading-site" dir="ltr">
                 {`${a.name} shows ${a.site}`}
               </p>

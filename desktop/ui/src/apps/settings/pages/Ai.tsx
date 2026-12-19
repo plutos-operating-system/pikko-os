@@ -190,8 +190,7 @@ function PapApps({
   busy: string | null;
   onFlip(app: AiPapApp, key: keyof AiPapSwitches, on: boolean): void;
 }) {
-  // RED: switched off until the next commit.
-  const sites: AiPapSite[] = reply.sites === undefined ? [] : [];
+  const sites = reply.sites ?? [];
   const appIds = new Set(reply.apps.map((a) => a.id));
   const under = (id: string) => sites.filter((s) => s.browser === id);
   const elsewhere = sites.filter((s) => s.browser === null || !appIds.has(s.browser));

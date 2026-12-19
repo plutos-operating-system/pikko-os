@@ -35,10 +35,6 @@ impl Site {
     /// The site of `url`, an address as a browser reports it: None unless
     /// it is `https` (or `http`/`https` on `localhost`) with a host.
     pub fn from_url(url: &str) -> Option<Site> {
-        // RED: switched off until the next commit.
-        if !url.is_empty() {
-            return None;
-        }
         let (scheme, rest) = url.split_once(':')?;
         if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;

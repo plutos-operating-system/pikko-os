@@ -3,7 +3,7 @@
 //! `pikko-app <calculator|notes|files|viewer> [--place <home|recent|bin>] [FILE_OR_URI…]`,
 //! plus `store [--detail <source>:<id>]`, `docs|sheets|slides|photos|music [FILE_OR_URI…]`
 //! and `made <id>` (sub-project 7).
-//! and `pikko-app settings [--page <id>]`.
+//! and `pikko-app settings [--page <id>]`, and `pikko-app clock [--alarm <id>]`.
 //! Fixed arguments only (5.3.2); anything else exits 2 before any toolkit
 //! starts. One process per app (GApplication id `org.pikkoos.<App>`): a second
 //! launch hands its arguments to the running one. Each process has its own
@@ -26,6 +26,7 @@ mod pick;
 mod secret_dialog;
 #[cfg(feature = "test-hooks")]
 mod test_hooks;
+mod top;
 mod window;
 
 use gtk4::prelude::*;

@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use crate::event::RingKind;
+
 /// What a standing job's run may touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +142,32 @@ pub struct HomeFile {
     pub folder: String,
     pub size_kb: Option<u32>,
     pub modified_unix: Option<u32>,
+}
+
+/// An alarm or a timer in an answer. `name` is the person's own text, shown as
+/// a text node only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub struct HomeClockRow {
+    pub id: u32,
+    pub kind: RingKind,
+    /// "7:00", or "10 minute timer".
+    pub title: String,
+    /// "Weekdays", or "Ready at 15:20".
+    pub when: String,
+    pub on: bool,
+    pub name: Option<String>,
+}
+
+/// What a button on the row of an alarm or a timer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub enum HomeClockAct {
+    /// Opens Clock, at this alarm.
+    Change,
+    /// Switches the alarm off, or stops the timer.
+    TurnOff,
 }
 
 /// How the assistant runs, for the composer.

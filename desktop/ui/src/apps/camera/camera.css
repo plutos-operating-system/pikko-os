@@ -1,18 +1,43 @@
-/* Camera: a short strip of controls under the native preview. Dark ground behind, blue for the one
-   thing to do, green for "on this device". Type is in rem so the text scale applies. */
+/* Camera: a dark strip of controls under the live picture (board: PvCamera,
+   the "Camera window"). The window's title bar is white (startApp's look
+   "light"); the picture and this strip under it are --ground, as drawn, so
+   the strip reads as part of the picture. The picture itself is not in this
+   page: the window draws it natively above the strip (desktop/apps/camera),
+   so no video passes through here and nothing here colours it.
+
+   As drawn: the modes are words, the chosen one --on-dark at 600 and the
+   others --quiet-on-dark; the shutter for a photo or a video is a round white
+   button, 58px, with its words kept for screen readers. Scan's "Scan page" is
+   the same white, as a pill with ink words. Keys and fields for Scan and the
+   call check sit on --surface-dark with --on-dark words, field edges are
+   --field-line, and "on this device" is a --working-on-dark dot beside quiet
+   words. Type is in rem so the text scale applies.
+
+   High contrast (hc.css) deepens --quiet-on-dark; keys, fields, the meter and
+   cards then get an --on-dark edge, and the chosen mode an underline. */
 .camera {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  --key: rgba(255, 255, 255, 0.09);
-  --key-hover: rgba(255, 255, 255, 0.16);
-  --line: rgba(255, 255, 255, 0.16);
+  padding: 0.75rem 1rem;
+  background: var(--ground);
+  color: var(--on-dark);
+  --focus-ring: 2px solid var(--brand-on-dark);
+  /* Under the pointer: a touch of light over the dark card colour. */
+  --key-hover: color-mix(in srgb, var(--on-dark) 10%, var(--surface-dark));
 }
 .camera [hidden] {
   display: none !important;
+}
+.camera .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 .camera button,
 .camera select {
@@ -35,7 +60,42 @@
   opacity: 0.55;
   cursor: default;
 }
-.cam-bar,
+
+/* The strip: the modes, the shutter in the middle, then "on this device".
+   Scan and the call check put their controls on the row under it. */
+.cam-strip {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  column-gap: 2.5rem;
+  row-gap: 0.5rem;
+  min-height: 72px;
+}
+.cam-strip .cam-tabs {
+  justify-self: end;
+}
+.cam-strip .cam-device {
+  justify-self: start;
+}
+.cam-strip[data-mode="scan"],
+.cam-strip[data-mode="call"] {
+  grid-template-columns: 1fr auto;
+  column-gap: 1rem;
+}
+.cam-strip[data-mode="scan"] .cam-tabs,
+.cam-strip[data-mode="call"] .cam-tabs {
+  justify-self: start;
+}
+.cam-strip[data-mode="scan"] .cam-device,
+.cam-strip[data-mode="call"] .cam-device {
+  justify-self: end;
+}
+.cam-strip[data-mode="scan"] .cam-body,
+.cam-strip[data-mode="call"] .cam-body,
+.cam-strip .cam-card {
+  grid-row: 2;
+  grid-column: 1 / -1;
+}
 .cam-row,
 .cam-meter-row {
   display: flex;
@@ -44,20 +104,27 @@
   gap: 0.5rem;
 }
 .cam-device {
-  margin-inline-start: auto;
-  color: var(--working-on-dark);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  color: var(--quiet-on-dark);
   font-size: var(--fs-footnote);
   line-height: var(--lh-footnote);
   letter-spacing: var(--ls-footnote);
 }
-.cam-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem;
+/* "Working" (on this device) on dark is a dot beside the words. */
+.cam-device::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--working-on-dark);
 }
+
 .cam-key {
-  background: var(--key);
-  border: 1px solid var(--line);
+  background: var(--surface-dark);
+  border: 1px solid transparent;
   border-radius: 8px;
   padding: 0.375rem 0.75rem;
   min-height: 2rem;
@@ -65,24 +132,64 @@
 .cam-key:hover:not([disabled]) {
   background: var(--key-hover);
 }
-.cam-key[aria-selected="true"] {
-  border-color: var(--brand-on-dark);
-  background: color-mix(in srgb, var(--brand-on-dark) 18%, transparent);
+[data-hc] .cam-key {
+  border-color: var(--on-dark);
 }
+
+/* The modes: words, as drawn (Photo, then Video), the chosen one bright. */
+.cam-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+.cam-tabs .cam-key {
+  background: transparent;
+  border-color: transparent;
+  color: var(--quiet-on-dark);
+}
+.cam-tabs .cam-key:hover:not([disabled]) {
+  background: var(--surface-dark);
+  color: var(--on-dark);
+}
+.cam-tabs .cam-key[aria-selected="true"] {
+  color: var(--on-dark);
+  font-weight: var(--fw-semibold);
+}
+/* High contrast: the chosen mode is underlined as well as bright. */
+[data-hc] .cam-tabs .cam-key {
+  border-color: transparent;
+}
+[data-hc] .cam-tabs .cam-key[aria-selected="true"] {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+/* Scan's "Scan page": a white pill with ink words. */
 .cam-shutter {
-  background: var(--brand-on-dark);
+  background: var(--page);
   border: 0;
   border-radius: 999px;
   min-height: 2.5rem;
   padding: 0.5rem 1.5rem;
   color: var(--ink) !important;
-  font-weight: var(--fw-bold) !important;
+  font-weight: var(--fw-semibold) !important;
 }
 .cam-shutter:hover:not([disabled]) {
-  filter: brightness(1.08);
+  background: color-mix(in srgb, var(--ground) 10%, var(--page));
 }
-.cam-rec {
-  background: var(--on-dark);
+/* The shutter for a photo or a video: a round white button, as drawn. */
+.cam-round {
+  width: 58px;
+  height: 58px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+}
+/* While a video records, the shutter turns --needs-you-on-dark, so it reads
+   apart from "Start recording" (its words say "Stop recording" too). */
+.cam-rec,
+.cam-rec:hover:not([disabled]) {
+  background: var(--needs-you-on-dark);
 }
 .cam-time {
   font-variant-numeric: tabular-nums;
@@ -95,10 +202,14 @@
   color: var(--quiet-on-dark);
 }
 .cam-look select {
-  background: var(--key);
-  border: 1px solid var(--line);
+  color-scheme: dark;
+  background: var(--surface-dark);
+  border: 1px solid var(--field-line);
   border-radius: 8px;
   padding: 0.25rem 0.5rem;
+}
+[data-hc] .cam-look select {
+  border-color: var(--on-dark);
 }
 .cam-hint {
   margin: 0.25rem 0 0;
@@ -110,16 +221,24 @@
 .cam-body {
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 0.25rem;
+}
+.cam-strip[data-mode="scan"] .cam-body,
+.cam-strip[data-mode="call"] .cam-body {
+  align-items: stretch;
 }
 .cam-meter {
   flex: 1;
   min-width: 8rem;
   height: 0.75rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: 999px;
   overflow: hidden;
-  background: var(--key);
+  background: var(--surface-dark);
+}
+[data-hc] .cam-meter {
+  border-color: var(--on-dark);
 }
 .cam-meter-fill {
   /* As wide as the meter and slid in from the left (the meter clips it). */
@@ -134,18 +253,44 @@
   gap: 0.5rem;
   margin: 0;
   padding: 0.5rem 0.75rem;
+  border: 1px solid transparent;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--needs-you-on-dark) 22%, transparent);
+  background: var(--surface-dark);
   color: var(--on-dark);
   font-size: var(--fs-body);
   line-height: var(--lh-body);
   letter-spacing: var(--ls-body);
+}
+[data-hc] .cam-card,
+[data-hc] .cam-notice {
+  border-color: var(--on-dark);
+}
+/* A problem (no camera, or the camera was lost): a --needs-you-on-dark dot
+   beside the words, which say it too. */
+.cam-card::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--needs-you-on-dark);
+}
+/* A key on a card stands on the strip's own colour, so it still reads as a key. */
+.cam-card .cam-key,
+.cam-notice .cam-key {
+  background: var(--ground);
 }
 .cam-card p,
 .cam-notice span {
   flex: 1;
   margin: 0;
 }
-.cam-notice {
-  background: var(--key);
+@media (forced-colors: active) {
+  .cam-device::before,
+  .cam-card::before {
+    background: CanvasText;
+  }
+  .cam-round {
+    border: 2px solid ButtonText;
+  }
 }

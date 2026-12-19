@@ -1,0 +1,40 @@
+[package]
+name = "pikko-ringer"
+description = "Keeps Plutos's alarms and timers and makes them ring, with no window open and on a locked screen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+# Test rig only, never packaged: PIKKO_TEST_AUDIO_BIN names the stand-ins for
+# pw-play, wpctl and pw-dump.
+test-hooks = []
+
+[dependencies]
+pikko-apps-core = { path = "../apps-core" }
+pikko-bridge = { path = "../bridge" }
+async-channel = "2"
+chrono.workspace = true
+futures-util = { version = "0.3", default-features = false }
+rustix = { version = "1", features = ["fs", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+signal-hook = "0.3"
+uuid = { version = "~1.29", features = ["serde", "v4"] }
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+# Packaged inside pikko-apps (desktop/app-host/Cargo.toml [package.metadata.deb]).
+
+[lib]
+name = "pikko_ringer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pikko-ringer"
+path = "src/main.rs"

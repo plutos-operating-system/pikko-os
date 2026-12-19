@@ -1,7 +1,8 @@
 // The Calculator (board: AppCalculator, without the ask box and without
-// currency: ruling 6). Standard, Scientific and Convert tabs, a history list,
-// a 15-digit entry and the whole keyboard (digits, + - * / Enter Backspace
-// Esc, %, brackets; Ctrl+C copies the answer).
+// currency: ruling 6; a white window since step two, board PvCalculator).
+// Standard, Scientific and Convert tabs, a history list, a 15-digit entry
+// and the whole keyboard (digits, + - * / Enter Backspace Esc, %, brackets;
+// Ctrl+C copies the answer).
 //
 // The page never works anything out. It assembles what was typed (entry.ts)
 // and sends it: `calc_eval` and `calc_convert` answer with the text to show,
@@ -43,6 +44,9 @@ interface Key {
   /** What it adds to the entry (or the action's name). */
   token: string;
   name?: string;
+  /** How it is drawn (PvCalculator): none for a digit or an editing key
+   *  (ink), "fn" for AC and %, "op" for the operators (both blue), "eq" for =
+   *  (the blue key), "sci" for the scientific keys. */
   kind?: "fn" | "op" | "eq" | "sci";
 }
 
@@ -58,11 +62,11 @@ export const MAX_EXPR = 200;
 /** A sum as the keypad writes it: ×, ÷ and − for *, / and -. */
 const asTyped = (expr: string): string => expr.replace(/\*/g, "×").replace(/\//g, "÷").replace(/-/g, "−");
 const STANDARD: Key[][] = [
-  [k("AC", "clear", "Clear", "fn"), k("⌫", "back", "Backspace", "fn"), k("%", "%", "percent", "fn"), k("÷", "÷", "divide", "op")],
+  [k("AC", "clear", "Clear", "fn"), k("⌫", "back", "Backspace"), k("%", "%", "percent", "fn"), k("÷", "÷", "divide", "op")],
   [k("7"), k("8"), k("9"), k("×", "×", "times", "op")],
   [k("4"), k("5"), k("6"), k("−", "−", "minus", "op")],
   [k("1"), k("2"), k("3"), k("+", "+", "plus", "op")],
-  [k("(", "(", "open bracket", "fn"), k(")", ")", "close bracket", "fn"), k("0"), k(".", ".", "point")],
+  [k("(", "(", "open bracket"), k(")", ")", "close bracket"), k("0"), k(".", ".", "point")],
   [k("=", "equals", "Equals", "eq")],
 ];
 const SCIENTIFIC: Key[][] = [
@@ -614,4 +618,4 @@ function Start({ app: _app }: { app: AppApi }) {
   return boot ? <Calculator boot={boot} /> : null;
 }
 
-startApp((app) => <Start app={app} />);
+startApp((app) => <Start app={app} />, { look: "light" });

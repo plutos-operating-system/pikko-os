@@ -19,7 +19,9 @@ import type { HomeReview } from "../src/gen/HomeReview";
 import type { NotificationView } from "../src/gen/NotificationView";
 import type { PowerView } from "../src/gen/PowerView";
 import type { ResultGroup } from "../src/gen/ResultGroup";
-import { calls, clearCalls, emit, mount, type MountOptions } from "./harness";
+import { clockWith } from "./clock-view";
+import { filesView, showDocuments, showZipLines } from "./files-view";
+import { calls, clearCalls, emit, emitApp, mount, mountApp, type MountOptions } from "./harness";
 
 // ---------------------------------------------------------------- fixtures
 
@@ -167,6 +169,22 @@ const WALLPAPER: Event = {
   },
 };
 
+const LAUNCHPAD: Event = {
+  event: "apps_grid",
+  data: {
+    builtin: ["Files", "Notes", "Camera", "Calculator", "Settings"].map((n) => ({
+      desktop_id: `org.pikkoos.${n}.desktop`,
+      name: n,
+      pinned: n === "Files",
+      kind: "builtin" as const,
+    })),
+    made: [{ desktop_id: "made-bread-timer", name: "Bread timer", pinned: false, kind: "made" }],
+    web: [{ desktop_id: "web-maps", name: "Maps", pinned: true, kind: "web" }],
+    can_make: false,
+    store: true,
+  },
+};
+
 const HOME_ASSISTANT: Event = {
   event: "home_assistant",
   data: { mode: "cloud", name: "Plutos", provider: "Aster", person: "Asha", cloud_configured: true, online: true },
@@ -290,6 +308,45 @@ const FIXTURES: Fixture[] = [
     opts: { query: "?kind=toast" },
   },
   { name: "wallpaper picker", surface: "wallpaper", events: [WALLPAPER] },
+  { name: "launchpad", surface: "appsgrid", events: [LAUNCHPAD] },
+  {
+    name: "launchpad, finding",
+    surface: "appsgrid",
+    events: [LAUNCHPAD],
+    settle: async (page) => {
+      await page.getByRole("searchbox", { name: "Find an app" }).fill("ca");
+      await expect(page.locator(".count")).toHaveText("2 apps. Press Return to open Calculator.");
+    },
+  },
+  {
+    name: "launchpad, the side panel with a card",
+    surface: "appsgrid",
+    events: [LAUNCHPAD],
+    opts: { query: "?side=1" },
+    settle: async (page) => {
+      await page.locator(".side-row", { hasText: "Calculator" }).hover();
+      await expect(page.locator(".side-card .card-line")).toHaveText("Do sums and convert units");
+    },
+  },
+  {
+    name: "teaching marks",
+    surface: "teach",
+    events: [
+      {
+        event: "teach_marks",
+        data: {
+          marks: [
+            { kind: "arrow", rect: { x: 600, y: 400, w: 80, h: 32 }, text: "", n: 0 },
+            { kind: "highlight", rect: { x: 600, y: 400, w: 80, h: 32 }, text: "", n: 0 },
+            { kind: "note", rect: { x: 600, y: 400, w: 80, h: 32 }, text: "Press Send when the mail is ready", n: 0 },
+            { kind: "steps", rect: { x: 300, y: 300, w: 80, h: 32 }, text: "", n: 1 },
+            { kind: "steps", rect: { x: 300, y: 500, w: 80, h: 32 }, text: "", n: 2 },
+          ],
+          keep_clear: [],
+        },
+      },
+    ],
+  },
   {
     name: "home, with changes to check",
     surface: "home",
@@ -301,6 +358,25 @@ const FIXTURES: Fixture[] = [
       },
     },
     settle: (page) => expect(page.getByRole("region", { name: "Changes from Downloads tidy-up" })).toBeVisible(),
+  },
+  {
+    name: "what rings",
+    surface: "ringing",
+    events: [
+      {
+        event: "ringing",
+        data: {
+          rings: [
+            { id: 1, kind: "alarm", time: "13:45", label: "Alarm", name: "Call the bank" },
+            { id: 2, kind: "timer", time: "13:44", label: "10 minute timer", name: null },
+          ],
+          missed: [{ id: 3, text: "You missed the 8:30 alarm." }],
+        },
+      },
+    ],
+    settle: async (page) => {
+      await expect(page.locator(".btn[aria-disabled]")).toHaveCount(0);
+    },
   },
 ];
 
@@ -675,4 +751,154 @@ test("screen readers hear a combo box, menu buttons and the history's name", asy
   // The history says what it is as it opens: its heading has the focus.
   await mount(page, "history", [{ event: "history", data: HISTORY }]);
   await expect(page.getByRole("heading", { name: "Notifications" })).toBeFocused();
+});
+
+// ---------------------------------------------------------- an app's page
+
+const CLOCK = {
+  alarms: {},
+  "a new alarm": { item: "file.new_alarm" },
+  "a new timer": { item: "file.new_timer" },
+  stopwatch: { item: "view.stopwatch" },
+  "world clock": { item: "view.world" },
+  "no ringer": { view: { ringer: "gone", warn: true, sentence: "Alarms aren't working right now." } },
+  // Marked on the chosen fill, where the quiet colour is too faint.
+  "a new alarm that is off": { off: true },
+} as const;
+
+for (const [name, shown] of Object.entries(CLOCK)) {
+  // An app's page is sent no a11y event: it reads the system's settings itself.
+  test(`Clock, ${name}: axe, high contrast, no motion`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await mountApp(page, "clock", { clock: clockWith("view" in shown ? shown.view : {}) });
+    if ("item" in shown) await emitApp(page, { event: "menu", data: { item: shown.item } });
+    if (name === "alarms") {
+      // With one that was just added.
+      await page.getByPlaceholder("Wake me at 8 tomorrow").fill("Wake me at 8 tomorrow");
+      await page.keyboard.press("Enter");
+      await expect(page.locator(".added")).toBeVisible();
+    }
+    if ("off" in shown) {
+      await page.getByRole("button", { name: "New alarm", exact: true }).click();
+      await page.getByRole("form").getByRole("switch").click();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page.locator(".added.off")).toBeVisible();
+    }
+    if (name === "world clock") {
+      await page.getByRole("combobox").fill("L");
+      await expect(page.getByRole("option")).toHaveCount(4);
+    }
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 4.5)).toEqual([]);
+    expect(await moving(page)).toEqual([]);
+    await page.emulateMedia({ contrast: "more" });
+    await expect(page.locator("html")).toHaveAttribute("data-hc", "");
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 7)).toEqual([]);
+    await page.emulateMedia({ contrast: "no-preference" });
+    await expect(page.locator("html")).not.toHaveAttribute("data-hc");
+  });
+}
+
+// Files, a white window (board PvFiles): the drawing's list with a file
+// chosen, the sort menu, and the lines of zip files.
+const FILES_APP = {
+  "a folder as a list, a file chosen": showDocuments,
+  "the sort menu": async (page: Page) => {
+    await showDocuments(page);
+    await page.getByRole("button", { name: "Sort", exact: true }).click();
+    await expect(page.getByRole("menu", { name: "Sort" })).toBeVisible();
+  },
+  "a zip chosen, a job and a result": showZipLines,
+} as const;
+
+for (const [name, show] of Object.entries(FILES_APP)) {
+  test(`Files, ${name}: axe, high contrast, no motion`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await mountApp(page, "files", { fs: filesView() });
+    await expect(page.getByRole("option", { name: "Goa trip.zip," })).toBeVisible();
+    await show(page);
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 4.5)).toEqual([]);
+    expect(await moving(page)).toEqual([]);
+    await page.emulateMedia({ contrast: "more" });
+    await expect(page.locator("html")).toHaveAttribute("data-hc", "");
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 7)).toEqual([]);
+    await page.emulateMedia({ contrast: "no-preference" });
+    await expect(page.locator("html")).not.toHaveAttribute("data-hc");
+  });
+}
+
+// Notes and the Viewer, white windows (boards PvNotes and PvViewer): a note
+// chosen with its checklist and a summary, a recovery, the delete toast, and
+// the Viewer's page of text with find and Show more open.
+const A11Y_NOTES = [
+  { id: "n-shop", body: "Shopping list\n- [ ] Milk\n- [x] Eggs\n- [ ] Bread", pinned: true, updated: 1_796_380_200 },
+  { id: "n-trip", body: "Trip plan\nBook the train", pinned: false, updated: 1_796_376_600 },
+];
+
+const NOTES_APP = {
+  "a note with its checklist and a summary": async (page: Page) => {
+    await page.getByRole("button", { name: /^Shopping list/ }).click();
+    await expect(page.getByRole("checkbox", { name: "Milk" })).toBeVisible();
+    await page.getByRole("button", { name: "Summarise" }).click();
+    await expect(page.getByRole("region", { name: "Summary" })).toBeVisible();
+  },
+  "a recovery and the earlier version": async (page: Page) => {
+    await expect(page.getByRole("status", { name: "Recovery" })).toBeVisible();
+    await page.getByRole("button", { name: "Trip plan (before recovery)" }).click();
+    await expect(page.getByRole("textbox", { name: "Earlier version, read only" })).toBeVisible();
+  },
+  "a deleted note, with Undo": async (page: Page) => {
+    await page.getByRole("button", { name: /^Trip plan/ }).first().click();
+    await page.getByRole("button", { name: "Delete note" }).click();
+    await expect(page.getByRole("status", { name: "Deleted" })).toBeVisible();
+  },
+} as const;
+
+for (const [name, show] of Object.entries(NOTES_APP)) {
+  test(`Notes, ${name}: axe, high contrast, no motion`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const recovery = name.startsWith("a recovery");
+    await mountApp(page, "notes", {
+      notes: recovery ? [{ ...A11Y_NOTES[1]!, backup: "Trip plan\nBook the bus" }, A11Y_NOTES[0]!] : A11Y_NOTES,
+      recovered: recovery ? [{ id: "n-trip", earlier_title: "Trip plan", has_backup: true }] : [],
+    });
+    await show(page);
+    await page.mouse.move(0, 0);
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 4.5)).toEqual([]);
+    expect(await moving(page)).toEqual([]);
+    await page.emulateMedia({ contrast: "more" });
+    await expect(page.locator("html")).toHaveAttribute("data-hc", "");
+    expect(await serious(page)).toEqual([]);
+    expect(await faintText(page, 7)).toEqual([]);
+    await page.emulateMedia({ contrast: "no-preference" });
+    await expect(page.locator("html")).not.toHaveAttribute("data-hc");
+  });
+}
+
+test("Viewer, a page of text with find and Show more: axe, high contrast, no motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const text = "Oven guide\n\nHeat the oven for 40 minutes before the first tray.\n\nLet the oven cool before you clean it.";
+  await mountApp(page, "viewer", {
+    replies: {
+      viewer_info: { name: "Oven guide.txt", encoding: "UTF-8", binary: false, size: text.length },
+      viewer_text: { text, next: 2 * 1024 * 1024, lossy: true },
+    },
+  });
+  await expect(page.getByRole("region", { name: "File text" })).toContainText("Let the oven cool");
+  await page.keyboard.press("Control+f");
+  await page.getByLabel("Find in this page").fill("oven");
+  await expect(page.getByRole("status").filter({ hasText: /^1 of 3$/ })).toBeVisible();
+  expect(await serious(page)).toEqual([]);
+  expect(await faintText(page, 4.5)).toEqual([]);
+  expect(await moving(page)).toEqual([]);
+  await page.emulateMedia({ contrast: "more" });
+  await expect(page.locator("html")).toHaveAttribute("data-hc", "");
+  expect(await serious(page)).toEqual([]);
+  expect(await faintText(page, 7)).toEqual([]);
+  await page.emulateMedia({ contrast: "no-preference" });
+  await expect(page.locator("html")).not.toHaveAttribute("data-hc");
 });

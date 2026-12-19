@@ -1,0 +1,175 @@
+/* What rings: a white bar under the middle of the menu bar, and a card when it is more than one
+   thing, as the assistant's bar and cards are. One blue button, the first Stop; everything else is
+   quiet. */
+
+:root {
+  --focus-ring: 2px solid var(--brand);
+}
+
+/* As tall as the window: it clips what hangs over it (base.css), which is the card's shadow. */
+body {
+  min-height: 100vh;
+  color: var(--ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.card {
+  /* Clock's own colour, kept on the card as Settings keeps its own on .settings: the edge of a white
+     card that lies over something. In high contrast it is ink, as the hairlines are. */
+  --edge: #D9DEE8;
+  width: 520px;
+  max-width: min(600px, 100vw - 32px);
+  margin: 44px auto 0;
+  padding: 4px 12px 4px 22px;
+  border: 1px solid var(--edge);
+  border-radius: 18px;
+  background: var(--page);
+  box-shadow: 0 24px 60px rgba(9, 20, 55, 0.32);
+}
+.card.one {
+  width: fit-content;
+  padding: 0 8px 0 16px;
+  border-radius: 26px;
+}
+[data-hc] .card {
+  --edge: var(--ink);
+}
+[data-motion="enter"] .card {
+  animation: var(--anim-rise-in);
+}
+[data-motion="exit"] .card {
+  animation: var(--anim-rise-out);
+}
+
+.card ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* What doesn't fit beside its buttons has them below it. */
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 14px;
+  min-height: 60px;
+  padding: 11px 0;
+}
+.one .row {
+  min-height: 50px;
+  padding: 7px 0;
+}
+.rings > li + li,
+.rings + .row {
+  border-top: 1px solid var(--hairline);
+}
+
+/* In a row it is as wide as the buttons leave it, and never so narrow that a name becomes a column
+   of letters. */
+.what {
+  flex: 1 1 200px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: 100%;
+  margin: 0;
+}
+.one .what {
+  flex: 0 1 auto;
+}
+.icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+.name,
+.missed ul {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.name {
+  font-weight: var(--fw-semibold);
+}
+.time,
+.missed {
+  color: var(--quiet);
+}
+.time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.missed ul {
+  display: grid;
+  gap: 8px;
+}
+.one .missed {
+  color: var(--ink);
+}
+
+.answers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--quiet);
+  font-family: inherit;
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+.btn:hover {
+  background: var(--soft-fill);
+  color: var(--ink);
+}
+.btn.go,
+.btn.soft {
+  padding: 0 18px;
+  border-radius: 99px;
+}
+.btn.soft {
+  background: var(--soft-fill);
+  color: var(--ink);
+}
+.btn.soft:hover {
+  background: var(--hairline);
+}
+.btn.go,
+.btn.go:hover {
+  background: var(--brand);
+  color: var(--page);
+}
+[data-hc] .btn {
+  border: 1px solid var(--ink);
+}
+[data-hc] .btn:not(.go):hover {
+  background: var(--soft-fill);
+}
+
+.error {
+  margin: 0;
+  padding: 0 0 11px;
+}
+.error:empty {
+  display: none;
+}

@@ -32,16 +32,28 @@ mod assets {
 }
 
 /// The folder of the page `app` shows. Test builds may name another with
-/// `PIKKO_APP_TEST_PAGE` (the test app, in place of a page that has no UI yet).
+/// `PIKKO_APP_TEST_PAGE` (the test app, in place of a page that has no UI yet,
+/// or one of its pages, such as `testapp/pap-conformance`).
 fn page_of(app: AppId) -> String {
     #[cfg(feature = "test-hooks")]
     if let Some(p) = std::env::var("PIKKO_APP_TEST_PAGE")
         .ok()
-        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .filter(|p| test_page_ok(p))
     {
         return p;
     }
     cli::app_name(app).to_owned()
+}
+
+/// A test page's folder: words of lower-case letters, `_` and `-`, joined by
+/// `/`.
+#[cfg(feature = "test-hooks")]
+fn test_page_ok(p: &str) -> bool {
+    p.split('/').all(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b == b'-')
+    })
 }
 
 /// Files and addresses as the OS gave them, as tokens' targets.
@@ -119,6 +131,11 @@ pub fn build(app_id: AppId, made: Option<&str>) -> gtk4::Application {
 
     let cell = env.clone();
     app.connect_startup(move |app| {
+        // Test builds: laid out as for a right-to-left language.
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("PIKKO_APP_TEST_RTL").is_some() {
+            gtk4::Widget::set_default_direction(gtk4::TextDirection::Rtl);
+        }
         let views = match ShellViews::new() {
             Ok(v) => v,
             // pikko-web-host has logged why (an inspector variable is set).
@@ -215,6 +232,7 @@ pub fn build(app_id: AppId, made: Option<&str>) -> gtk4::Application {
             detail: args.detail,
             made: args.made,
             new_kind: args.new_kind,
+            alarm: args.alarm,
         };
         // A person who asks for the app again wants to see it.
         env.set_hidden(false);
@@ -244,6 +262,13 @@ pub fn build(app_id: AppId, made: Option<&str>) -> gtk4::Application {
                 }
                 win.window.present();
             }
+            // So has Clock: a second launch shows the alarm asked for in it.
+            Some(win) if app_id == AppId::Clock => {
+                if let Some(alarm) = launch.alarm {
+                    win.open_alarm(alarm);
+                }
+                win.window.present();
+            }
             Some(win)
                 if launch.place.is_none()
                     && launch.targets.is_empty()
@@ -259,4 +284,27 @@ pub fn build(app_id: AppId, made: Option<&str>) -> gtk4::Application {
         0.into()
     });
     app
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod test_page_tests {
+    use super::test_page_ok;
+
+    #[test]
+    fn test_pages_are_plain_folders() {
+        assert!(test_page_ok("testapp"));
+        assert!(test_page_ok("testapp/pap-conformance"));
+        for bad in [
+            "",
+            "/testapp",
+            "testapp/",
+            "testapp//x",
+            "../notes",
+            "test.app",
+            "Testapp",
+            "a b",
+        ] {
+            assert!(!test_page_ok(bad), "{bad}");
+        }
+    }
 }

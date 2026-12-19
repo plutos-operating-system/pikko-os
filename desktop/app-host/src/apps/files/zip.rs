@@ -35,6 +35,7 @@ use pikko_app_bridge::roots::Roots;
 use pikko_app_bridge::{ExtractReply, FilesDone, JobEnd, JobState, JobView, JobsView, ZipView};
 use pikko_apps_common::notify::banner;
 use pikko_apps_core::files::{FileId, UNDO_CAPACITY, UndoStack, UndoStep, display_name, follow};
+use pikko_apps_core::private;
 use pikko_apps_core::zips::{self, Disk, LocalTime, PART, Plan, Progress, ZipError};
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, ResolveFlags, StatVfs, fstat, openat,
@@ -46,7 +47,7 @@ use uuid::Uuid;
 use super::drives::Hub;
 use super::ops::{self, entry_at, exists, io_words};
 use super::{Files, NOT_A_FOLDER, Via, check, list, path_of, resolve};
-use crate::apps::calculator::{state_file, write_private};
+use crate::apps::calculator::state_file;
 use crate::apps::viewer::REFUSED;
 use crate::backend::{AppCtx, TokenTarget};
 use crate::pick::pick_folder;
@@ -1157,7 +1158,7 @@ impl Parts {
         if uris.is_empty() {
             let _ = fs::remove_file(&self.file);
         } else if let Ok(text) = serde_json::to_vec(&*uris) {
-            let _ = write_private(&self.file, &text);
+            let _ = private::write(&self.file, text.as_ref());
         }
     }
 

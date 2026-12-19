@@ -2,7 +2,9 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 import type { Event } from "../src/gen/Event";
 import type { LockAuthState } from "../src/gen/LockAuthState";
-import { calls, clearCalls, emit, mount } from "./harness";
+import type { MissedView } from "../src/gen/MissedView";
+import type { RingView } from "../src/gen/RingView";
+import { calls, clearCalls, emit, mount, stopClock } from "./harness";
 
 const UPDATES = "3 updates installed. Nothing needs a restart.";
 const AFTER_UNLOCK = "I can do that after you unlock.";
@@ -150,7 +152,7 @@ test("password slot is asked for above the ask box", async ({ page }) => {
 test("the status line and the microphone say what is true", async ({ page }) => {
   await open(page, view());
   await expect(page.locator('[data-part="status"]')).toHaveText(
-    "Locked: you can ask for music here. Alarms, timers and weather are coming.",
+    "Locked: you can ask for music, alarms and timers here. Weather is coming.",
   );
   await expect(ask(page)).toHaveAttribute("placeholder", "Ask without unlocking: “pause the music”");
   const mic = page.getByRole("button", { name: "Voice is coming soon" });
@@ -197,10 +199,279 @@ test("lock wrong golden", async ({ page }) => {
   await expect(page).toHaveScreenshot("lock-wrong.png");
 });
 
+async function serious(page: Page) {
+  const result = await new AxeBuilder({ page }).analyze();
+  const bad = result.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
+  return bad.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+}
+
 test("axe finds no serious or critical violations", async ({ page }) => {
   await open(page, WITH_CARDS);
   await emit(page, auth({ kind: "wrong", attempts: 1 }), { event: "lock_reply", data: { kind: "refused", message: AFTER_UNLOCK } });
-  const result = await new AxeBuilder({ page }).analyze();
-  const bad = result.violations.filter((v) => v.impact === "serious" || v.impact === "critical");
-  expect(bad.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`)).toEqual([]);
+  expect(await serious(page)).toEqual([]);
+});
+
+// Something rings, or was missed (docs/design/2026-12-17-clock-design.md).
+
+const ringing = (rings: RingView[], missed: MissedView[] = []): Event => ({
+  event: "ringing",
+  data: { rings, missed },
+});
+const ALARM: RingView = { id: 3, kind: "alarm", time: "7:00", label: "Alarm", name: null };
+const TIMER: RingView = { id: 5, kind: "timer", time: "7:01", label: "10 minute timer", name: null };
+const SLEPT: MissedView = { id: 8, text: "Your 7:00 alarm didn't ring. The computer was asleep or off." };
+const MISSED: MissedView = { id: 9, text: "You missed the 8:30 alarm." };
+
+const part = (page: Page, name: string) => page.locator(`[data-part="${name}"]`);
+const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+/** Waits until the buttons about what rings count. */
+async function armed(page: Page) {
+  await expect(page.locator('[data-part="ring"] button[aria-disabled], [data-part="missed"] button[aria-disabled]')).toHaveCount(0);
+}
+const answers = async (page: Page) => (await calls(page)).filter((c) => c.call.startsWith("ringer_"));
+const toPassword = async (page: Page) => (await calls(page)).filter((c) => c.call === "lock_focus_password").length;
+
+test("an alarm turns the screen blue, with Stop and Snooze above the password", async ({ page }) => {
+  await open(page, WITH_CARDS);
+  const ground = () => page.locator("main").evaluate((m) => getComputedStyle(m).backgroundColor);
+  // --ground (#0E1116), and --brand while it rings.
+  expect(await ground()).toBe("rgb(14, 17, 22)");
+  await emit(page, ringing([ALARM]));
+  expect(await ground()).toBe("rgb(31, 79, 196)");
+  await expect(part(page, "time")).toHaveText("10:42");
+  await expect(part(page, "date")).toHaveText("Friday 27 November");
+  const [time, stop, later, password] = await Promise.all(
+    [part(page, "time"), button(page, "Stop"), button(page, "Snooze 10 minutes"), part(page, "password-slot")].map((l) => l.boundingBox()),
+  );
+  expect(stop!.y).toBeGreaterThanOrEqual(time!.y + time!.height);
+  expect(later!.y).toBeGreaterThanOrEqual(stop!.y + stop!.height);
+  expect(password!.y).toBeGreaterThanOrEqual(later!.y + later!.height);
+  expect([stop!.width, stop!.height, later!.width, later!.height, password!.width]).toEqual([320, 50, 320, 50, 320]);
+  await armed(page);
+  await button(page, "Snooze 10 minutes").click();
+  await button(page, "Stop").click();
+  expect(await answers(page)).toEqual([
+    { call: "ringer_answer", args: { id: 3, answer: "snooze" } },
+    { call: "ringer_answer", args: { id: 3, answer: "stop" } },
+  ]);
+  // Answered: all is as it was.
+  await emit(page, ringing([]));
+  expect(await ground()).toBe("rgb(14, 17, 22)");
+  await expect(button(page, "Stop")).toHaveCount(0);
+  await expect(section(page)).toBeVisible();
+});
+
+test("a timer says what it is where the date stood", async ({ page }) => {
+  await open(page, view(), ringing([TIMER]));
+  await expect(part(page, "date")).toHaveText("10 minute timer");
+  await expect(button(page, "Snooze 10 minutes")).toHaveCount(0);
+  await armed(page);
+  await button(page, "Add a minute").click();
+  expect(await answers(page)).toEqual([{ call: "ringer_answer", args: { id: 5, answer: "add_minute" } }]);
+  await emit(page, ringing([]));
+  await expect(part(page, "date")).toHaveText("Friday 27 November");
+});
+
+test("a name never shows, even when one comes by mistake", async ({ page }) => {
+  await open(page, view(), ringing([{ ...ALARM, name: "Clinic" }, { ...TIMER, name: "Clinic" }]));
+  expect(await page.locator("html").evaluate((h) => h.outerHTML)).not.toContain("Clinic");
+  await emit(page, ringing([{ ...TIMER, name: "Clinic" }]));
+  expect(await page.locator("html").evaluate((h) => h.outerHTML)).not.toContain("Clinic");
+});
+
+test("while it rings nothing moves, and what can wait can't be seen or reached", async ({ page }) => {
+  await open(page, WITH_CARDS);
+  // The time is drawn heavier and the password field narrower, each in the middle of where it was.
+  const boxes = () =>
+    Promise.all(
+      ["password-slot", "time", "date", "ask-box"].map(async (p) => {
+        const b = (await part(page, p).boundingBox())!;
+        return [p, b.y, b.height, Math.round(b.x + b.width / 2)];
+      }),
+    );
+  const before = await boxes();
+  await emit(page, ringing([ALARM]), auth({ kind: "wrong", attempts: 1 }));
+  expect(await boxes()).toEqual(before);
+  await expect(page.getByText("That password didn't work. Try again.")).toBeVisible();
+  for (const p of ["slept", "held", "ask-box", "reply", "status", "brand"]) await expect(part(page, p)).toBeHidden();
+  // Tab has two places to go: Stop and Snooze.
+  const places = await page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>("button, input, a, [tabindex]")]
+      .filter((el) => el.tabIndex >= 0 && getComputedStyle(el).visibility === "visible")
+      .map((el) => el.textContent),
+  );
+  expect(places).toEqual(["Stop", "Snooze 10 minutes"]);
+  await emit(page, ringing([]), auth({ kind: "idle" }));
+  expect(await boxes()).toEqual(before);
+  await expect(ask(page)).toBeVisible();
+});
+
+test("with keys only: Tab goes from Snooze to the password, and Shift and Tab from Stop", async ({ page }) => {
+  await open(page, view(), ringing([ALARM]));
+  await armed(page);
+  await button(page, "Stop").focus();
+  await page.keyboard.press("Tab");
+  await expect(button(page, "Snooze 10 minutes")).toBeFocused();
+  await clearCalls(page);
+  await page.keyboard.press("Tab");
+  expect(await toPassword(page)).toBe(1);
+  await button(page, "Stop").focus();
+  await page.keyboard.press("Shift+Tab");
+  expect(await toPassword(page)).toBe(2);
+  // Enter stops it, and the keyboard is back where it was.
+  await clearCalls(page);
+  await page.keyboard.press("Enter");
+  expect(await calls(page)).toEqual([
+    { call: "ringer_answer", args: { id: 3, answer: "stop" } },
+    { call: "lock_focus_password" },
+  ]);
+});
+
+test("the keyboard comes from the password to the first thing to press, every time", async ({ page }) => {
+  await open(page, view());
+  // What the page hears when Tab brings the keyboard here from the host's field, and takes it back.
+  const comes = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const goes = () => page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await comes();
+  await expect(ask(page)).toBeFocused();
+  await goes();
+  await expect(page.locator(":focus")).toHaveCount(0);
+  await emit(page, ringing([], [MISSED]));
+  await comes();
+  await expect(button(page, "OK")).toBeFocused();
+  await goes();
+  await emit(page, ringing([ALARM]));
+  await comes();
+  await expect(button(page, "Stop")).toBeFocused();
+  // Left from Snooze, it doesn't come back there: Tab, then Enter, stops it.
+  await page.keyboard.press("Tab");
+  await expect(button(page, "Snooze 10 minutes")).toBeFocused();
+  await goes();
+  await comes();
+  await expect(button(page, "Stop")).toBeFocused();
+  // What was pressed with the mouse keeps it.
+  await button(page, "Snooze 10 minutes").focus();
+  await comes();
+  await expect(button(page, "Snooze 10 minutes")).toBeFocused();
+});
+
+test("the keyboard is never left with something that went", async ({ page }) => {
+  await open(page, view());
+  // Half way through asking something.
+  await ask(page).fill("play some");
+  await clearCalls(page);
+  await emit(page, ringing([ALARM]));
+  expect(await toPassword(page)).toBe(1);
+  // Stopped by itself, with the keyboard on Stop.
+  await button(page, "Stop").focus();
+  await emit(page, ringing([]));
+  expect(await toPassword(page)).toBe(2);
+  await expect(ask(page)).toHaveValue("play some");
+});
+
+test("two at once: one after the other, and a press meant for the first doesn't stop the second", async ({ page }) => {
+  await mount(page, "lock", [view()]);
+  await stopClock(page);
+  await emit(page, ringing([ALARM, TIMER]));
+  await expect(button(page, "Stop")).toHaveCount(1);
+  // Forced: Playwright itself waits for a button that isn't ready.
+  const press = () => button(page, "Stop").click({ force: true });
+  await press();
+  expect(await answers(page)).toEqual([]);
+  await page.clock.runFor(650);
+  await press();
+  await emit(page, ringing([TIMER]));
+  await expect(part(page, "date")).toHaveText("10 minute timer");
+  await press();
+  expect(await answers(page)).toEqual([{ call: "ringer_answer", args: { id: 3, answer: "stop" } }]);
+  await page.clock.runFor(650);
+  await press();
+  expect((await answers(page)).at(-1)).toEqual({ call: "ringer_answer", args: { id: 5, answer: "stop" } });
+});
+
+test("the planet rises for half a minute, and with Reduce motion it is simply there", async ({ page }) => {
+  const rises = () =>
+    page.locator(".planet g").evaluate((g) => g.getAnimations().map((a) => a.effect!.getTiming().duration));
+  await mount(page, "lock", [view(), ringing([ALARM])], { motion: true });
+  expect(await rises()).toEqual([30_000]);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await rises()).toEqual([]);
+  // It is the wallpaper's planet: low at the right, as large as the screen, whatever its shape.
+  const planet = async () => {
+    const b = (await page.locator(".planet circle").boundingBox())!;
+    return [b.x, b.y, b.width].map(Math.round);
+  };
+  expect(await planet()).toEqual([500, 340, 1120]);
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  expect(await planet()).toEqual([667, 393, 1493]);
+  // In the wallpaper's blues: the lock screen's own --planet and --planet-heart (lock.css).
+  const fills = () =>
+    page.locator(".planet").evaluate((s) => ["circle", "path"].map((t) => getComputedStyle(s.querySelector(t)!).fill));
+  expect(await fills()).toEqual(["rgb(61, 107, 219)", "rgb(95, 136, 234)"]);
+});
+
+test("what was missed is a quiet card on the dark screen, one at a time", async ({ page }) => {
+  await open(page, WITH_CARDS);
+  const boxes = () => Promise.all(["password-slot", "time", "ask-box"].map((p) => part(page, p).boundingBox()));
+  const before = await boxes();
+  await emit(page, ringing([], [SLEPT, MISSED]));
+  expect(await boxes()).toEqual(before);
+  expect(await page.locator("main").evaluate((m) => getComputedStyle(m).backgroundColor)).toBe("rgb(14, 17, 22)");
+  const card = part(page, "missed");
+  await expect(card.locator("p")).toHaveText("You missed the 8:30 alarm. And 1 more.");
+  await expect(section(page)).toBeVisible();
+  await expect(ask(page)).toBeVisible();
+  await armed(page);
+  await button(page, "OK").click();
+  expect(await answers(page)).toEqual([{ call: "ringer_dismiss", args: { ids: [9] } }]);
+  await emit(page, ringing([], [SLEPT]));
+  await expect(card.locator("p")).toHaveText(SLEPT.text);
+  // It clears the time above it.
+  const [box, time] = [(await card.boundingBox())!, (await part(page, "time").boundingBox())!];
+  expect(box.y).toBeGreaterThanOrEqual(time.y + time.height);
+  await emit(page, ringing([]));
+  await expect(card).toHaveCount(0);
+});
+
+test("an answer that doesn't arrive says so", async ({ page }) => {
+  const err = "That didn't work. Try again.";
+  await mount(page, "lock", [view(), ringing([ALARM])], { replies: { ringer_answer: { err }, ringer_dismiss: { err } } });
+  await armed(page);
+  await button(page, "Stop").click();
+  await expect(part(page, "ring").getByRole("alert")).toHaveText(err);
+  await emit(page, ringing([], [MISSED]));
+  await armed(page);
+  await button(page, "OK").click();
+  await expect(part(page, "missed").getByRole("alert")).toHaveText(err);
+});
+
+test("a screen reader says what rings, what was missed, and how to answer", async ({ page }) => {
+  await open(page, view());
+  const alert = page.locator('.sr-only[role="alert"]');
+  const status = page.locator('.sr-only[role="status"]');
+  await expect(alert).toHaveText("");
+  await emit(page, ringing([ALARM], [MISSED]));
+  await expect(alert).toHaveText("Alarm, 7:00. Press Tab, then Enter, to stop it.");
+  await expect(status).toHaveText("");
+  await emit(page, ringing([], [MISSED]));
+  await expect(alert).toHaveText("");
+  await expect(status).toHaveText("You missed the 8:30 alarm. Press Tab, then Enter, to close this.");
+});
+
+test("axe finds nothing while it rings, nor on the quiet card", async ({ page }) => {
+  await open(page, WITH_CARDS, ringing([ALARM]), auth({ kind: "wrong", attempts: 1 }), { event: "lock_caps", data: { on: true } });
+  await armed(page);
+  expect(await serious(page)).toEqual([]);
+  await emit(page, ringing([], [SLEPT, MISSED]));
+  await armed(page);
+  expect(await serious(page)).toEqual([]);
+});
+
+test("lock ringing golden", async ({ page }) => {
+  await open(page, WITH_CARDS, ringing([ALARM]));
+  await armed(page);
+  await expect(page).toHaveScreenshot("lock-ringing.png");
+  await emit(page, ringing([], [SLEPT]));
+  await armed(page);
+  await expect(page).toHaveScreenshot("lock-missed.png");
 });

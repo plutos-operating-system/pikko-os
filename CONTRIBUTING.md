@@ -12,6 +12,12 @@ Thanks for helping. Plutos OS is pre-1.0, so there is plenty to shape. You don't
 
 For anything large, open an issue before you start, so nobody's work is wasted.
 
+## Your first pull request
+
+Issues labelled [good first issue](https://github.com/plutos-operating-system/plutos-os/labels/good%20first%20issue) are small and say which files to look at. Most take an hour or two. Comment on one to say you're taking it, so two people don't do the same work. If you get stuck, ask in the issue: questions are welcome, and nobody minds a draft pull request that isn't finished.
+
+Issues labelled [help wanted](https://github.com/plutos-operating-system/plutos-os/labels/help%20wanted) are bigger, like a whole app. Talk to us in the issue before you start one.
+
 ## Set up
 
 You need [Rust](https://rustup.rs). Tests of the desktop also need Docker.
@@ -28,12 +34,19 @@ desktop/docker/ui-run.sh npx playwright test
 
 `agentd --fake-system` uses pretend tools and a pretend home folder, so it is safe to run anywhere. [`core/README.md`](core/README.md) has an example. `tools/full-test.sh` runs everything CI checks, on a Linux x86_64 machine with Docker and KVM.
 
+## Pull requests and commits
+
+- Make a branch from `main` and open the pull request against `main`. The template asks what changed, why, and how you tested it.
+- Start each commit's first line with the part you changed, then what changed, in under 72 characters: `Clock: snooze for 10 minutes`, `pikko: add --version`. Explain why in the body if it isn't obvious.
+- CI runs on every pull request. If a check fails and you can't see why, say so in the pull request and we'll help.
+- A maintainer reviews every pull request. Expect questions, not a quick merge, for anything that touches safety or permissions.
+
 ## Ground rules
 
 - **Safety first.** Code that changes the system goes through the permission levels and can be undone. Pull requests that let the AI run free-form shell commands won't be merged.
 - **Plain language.** Everything a person sees is written for someone who has never used Linux.
 - **Small pull requests.** Say what changed, why, and how you tested it. Add a test for a bug you fix.
-- **Be kind.** Disagree with ideas, not people.
+- **Be kind.** Disagree with ideas, not people. Everyone here follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Security problems go through [SECURITY.md](SECURITY.md), never a public issue.
 

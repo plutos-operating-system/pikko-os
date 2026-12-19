@@ -10,7 +10,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { Event } from "../src/gen/Event";
 import type { FirstRunView } from "../src/gen/FirstRunView";
-import { mount, mountApp } from "./harness";
+import { clockWith } from "./clock-view";
+import { emitApp, mount, mountApp } from "./harness";
 
 const STEPS_PX = [12, 13, 14, 17, 20, 28, 34];
 const WEIGHTS = [300, 400, 500, 600, 700, 800];
@@ -22,8 +23,9 @@ interface Offender {
   why: string;
 }
 
-/** Every element that draws text, checked against the rules. */
-function audit(page: Page, scale = 1): Promise<Offender[]> {
+/** Every element that draws text, checked against the rules. `also` has the sizes a page has for a
+ * reason of its own. */
+function audit(page: Page, scale = 1, also: number[] = []): Promise<Offender[]> {
   return page.evaluate(
     ({ steps, weights, code, scale }) => {
       const out: { where: string; why: string }[] = [];
@@ -43,7 +45,7 @@ function audit(page: Page, scale = 1): Promise<Offender[]> {
       }
       return out;
     },
-    { steps: STEPS_PX, weights: WEIGHTS, code: CODE, scale },
+    { steps: [...STEPS_PX, ...also], weights: WEIGHTS, code: CODE, scale },
   );
 }
 
@@ -111,10 +113,33 @@ test("settings: sizes, weights, fonts", async ({ page }) => {
   expect(await audit(page)).toEqual([]);
 });
 
+test("clock: sizes, weights, fonts", async ({ page }) => {
+  await mountApp(page, "clock", { clock: clockWith() });
+  // The time itself, and the one that is being set.
+  const own = [72, 40];
+  expect(await audit(page, 1, own)).toEqual([]);
+  for (const item of ["file.new_alarm", "view.stopwatch", "view.world"]) {
+    await emitApp(page, { event: "menu", data: { item } });
+    await expect(page.getByRole(item === "file.new_alarm" ? "form" : "list").first()).toBeVisible();
+    expect(await audit(page, 1, own)).toEqual([]);
+  }
+});
+
 test("Apps grid and command bar: sizes, weights, fonts", async ({ page }) => {
   await mount(page, "appsgrid");
   expect(await audit(page)).toEqual([]);
   await mount(page, "cmdbar", [{ event: "results", data: { items: [], groups: [], selected: 0 } } as unknown as Event]);
+  expect(await audit(page)).toEqual([]);
+});
+
+test("Apps side panel and its card: sizes, weights, fonts", async ({ page }) => {
+  const app = (n: string) => ({ desktop_id: `org.pikkoos.${n}.desktop`, name: n, pinned: false, kind: "builtin" as const });
+  await mount(page, "appsgrid", [{ event: "apps_grid", data: { builtin: ["Files", "Calculator", "Clock"].map(app), made: [], web: [], can_make: false, store: true } }], { query: "?side=1" });
+  await page.locator(".side-row", { hasText: "Calculator" }).hover();
+  await expect(page.locator(".side-card")).toBeVisible();
+  expect(await audit(page)).toEqual([]);
+  await page.getByRole("searchbox", { name: "Find an app" }).fill("ca");
+  await expect(page.locator(".side-count")).toHaveText("1 app. Press Return to open Calculator.");
   expect(await audit(page)).toEqual([]);
 });
 

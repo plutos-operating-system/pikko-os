@@ -2,15 +2,15 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::action::{ComputerAction, Element, Point, Rect};
 use super::pap::{
-    CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, PapConfig, PapFiles, PapFilesQuery, PapInvoke,
-    PapInvokeOutcome, PapRead, PapScope, PapUpdate,
+    CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, Mark, PapConfig, PapFiles,
+    PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope, PapUpdate,
 };
 
 /// A screen image. `scale` is pixels per point; a point `p` lands on pixel
@@ -174,10 +174,39 @@ pub trait InputHelper: Send + Sync {
         let _ = req;
         Err(HelperError::Failed(CANT_READ_TREES.into()))
     }
+    /// As `pap_read` for a read that keeps, its frames going on from
+    /// `strings`, the stream's string table (fd 4, `pap::stream`): a diff
+    /// extends it and a snapshot starts it again. Gives the table back as
+    /// the frames leave it, with `PapUpdate::lasting` set. A helper without
+    /// this answers as `pap_read` does.
+    async fn pap_read_lasting(
+        &self,
+        req: PapRead,
+        strings: pap_schema::StringTable,
+    ) -> Result<(PapUpdate, pap_schema::StringTable), HelperError> {
+        Ok((self.pap_read(req).await?, strings))
+    }
+    /// Nobody needs the apps' trees for now (a session or a dump has
+    /// ended): the helper stops watching them. The next `pap_read` starts
+    /// again by itself. A helper that watches nothing has nothing to do.
+    async fn pap_end(&self) -> Result<(), HelperError> {
+        Ok(())
+    }
     /// agentd's `[pap]` values, sent once at session start (F28).
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
         let _ = c;
         Err(HelperError::Failed(CANT_READ_TREES.into()))
+    }
+    /// The apps' rights the text loop decided (Task 24), by app (its
+    /// unit's id), sent whenever they change: from then until `pap_end`
+    /// no input lands in a window whose app isn't in it with `act`, or is
+    /// unproven. A helper that can't tell does nothing with it.
+    async fn pap_rights(
+        &self,
+        rights: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let _ = rights;
+        Ok(())
     }
     /// One named action (Task 17): sent to the app that owns the node, with
     /// input only as the risk rules allow when it doesn't answer. A helper
@@ -192,6 +221,28 @@ pub trait InputHelper: Send + Sync {
     async fn pap_files(&self, q: PapFilesQuery) -> Result<PapFiles, HelperError> {
         let _ = q;
         Err(HelperError::Failed(CANT_NAME_FILES.into()))
+    }
+    /// Waits for `cond` (`pap_tree::parse`'s grammar, such as `node save
+    /// enabled` or `settled 150`) on the apps' trees, for at most
+    /// `timeout`, and answers once (Task 28). A condition it can't watch is
+    /// refused in words. A helper that can't wait says so.
+    async fn pap_wait(
+        &self,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        let _ = (cond, timeout);
+        Err(HelperError::Failed(super::pap::wire::CANT_WAIT_HERE.into()))
+    }
+    /// Teaching marks pinned to nodes of the desktop tree (Task 32): from
+    /// now until the next call the helper has the shell draw each where its
+    /// node is, frame by frame, and not at all while the node is gone or
+    /// offscreen or its app doesn't allow marks. An empty list takes them
+    /// away. A list it can't show anything of is refused in words. A helper
+    /// without marks says it can't.
+    async fn pap_teach(&self, marks: Vec<Mark>) -> Result<(), HelperError> {
+        let _ = marks;
+        Err(HelperError::Failed(CANT_TEACH.into()))
     }
 }
 
@@ -209,8 +260,12 @@ struct State {
     events_on_activity_check: Option<Vec<HelperEvent>>,
     focused: Option<Element>,
     active: bool,
+    /// The person's input came at this time: active since any earlier one.
+    active_from: Option<Instant>,
     events: VecDeque<Vec<HelperEvent>>,
     fail: Option<HelperError>,
+    /// `pap_read` alone fails with this.
+    read_fail: Option<HelperError>,
     perform_fail: Option<HelperError>,
     performed: Vec<ComputerAction>,
     /// The `pap_seq` each `perform_seen` call carried (None for `perform`).
@@ -230,14 +285,30 @@ struct State {
     no_looks: bool,
     pap_reads: Vec<PapRead>,
     pap_configs: Vec<PapConfig>,
+    /// What `pap_rights` was told, in order.
+    pap_rights: Vec<std::collections::BTreeMap<String, u8>>,
+    pap_ends: usize,
     /// "config" and "read", in the order they came.
     pap_calls: Vec<&'static str>,
     invokes: Vec<PapInvoke>,
     invoke_answers: VecDeque<(Result<PapInvokeOutcome, HelperError>, Option<InvokeEffect>)>,
     /// `pap_files`: each node's window documents, and each token's path.
     documents: std::collections::HashMap<u64, Vec<String>>,
+    /// The nodes whose documents are several tabs'.
+    shared_documents: std::collections::HashSet<u64>,
     file_tokens: std::collections::HashMap<String, String>,
     files_asked: Vec<PapFilesQuery>,
+    /// `pap_wait`: each condition and timeout asked, and what to answer.
+    waits: Vec<(String, Duration)>,
+    wait_answers: VecDeque<(
+        Result<pap_tree::WaitOutcome, HelperError>,
+        Option<InvokeEffect>,
+    )>,
+    /// The bar last shown when each wait was asked.
+    wait_bars: Vec<Option<BarState>>,
+    /// Every `pap_teach`, in order, and what the next ones answer.
+    teaches: Vec<Vec<Mark>>,
+    teach_answers: VecDeque<Result<(), HelperError>>,
 }
 
 /// Scripted helper: nothing real is touched.
@@ -303,6 +374,11 @@ impl FakeHelper {
     pub fn set_user_active(&self, active: bool) {
         self.st().active = active;
     }
+    /// The person used the mouse or keyboard at `t`: `user_active_since`
+    /// says yes for any earlier time.
+    pub fn set_user_active_from(&self, t: Instant) {
+        self.st().active_from = Some(t);
+    }
     /// Queues the events returned by one `events` call.
     pub fn push_events(&self, events: Vec<HelperEvent>) {
         self.st().events.push_back(events);
@@ -318,6 +394,10 @@ impl FakeHelper {
     /// Makes every call fail with `e`.
     pub fn fail_with(&self, e: HelperError) {
         self.st().fail = Some(e);
+    }
+    /// Makes every `pap_read` fail with `e`; other calls still answer.
+    pub fn fail_reads_with(&self, e: HelperError) {
+        self.st().read_fail = Some(e);
     }
     /// Queues the frames one `pap_read` answers. Reads take them in order;
     /// past the last, the last repeats. With none pushed, `pap_read` says
@@ -349,6 +429,14 @@ impl FakeHelper {
     pub fn pap_configs(&self) -> Vec<PapConfig> {
         self.st().pap_configs.clone()
     }
+    /// What `pap_rights` was told, in order.
+    pub fn pap_rights_sent(&self) -> Vec<std::collections::BTreeMap<String, u8>> {
+        self.st().pap_rights.clone()
+    }
+    /// How many times it was told nobody needs the trees (`pap_end`).
+    pub fn pap_ends(&self) -> usize {
+        self.st().pap_ends
+    }
     /// Queues what one `pap_invoke` answers. With none queued it answers
     /// done.
     pub fn push_invoke(&self, answer: Result<PapInvokeOutcome, HelperError>) {
@@ -366,12 +454,51 @@ impl FakeHelper {
             .push_back((answer, Some(Box::new(effect))));
     }
     /// What `pap_invoke` was asked, in order.
+    /// Queues what one `pap_wait` answers. With none queued it answers
+    /// true at once.
+    pub fn push_wait(&self, answer: Result<pap_tree::WaitOutcome, HelperError>) {
+        self.st().wait_answers.push_back((answer, None));
+    }
+    /// Like [`Self::push_wait`], and `effect` runs during the wait: what
+    /// happened on screen (the person's press) before it answered.
+    pub fn push_wait_doing(
+        &self,
+        answer: Result<pap_tree::WaitOutcome, HelperError>,
+        effect: impl FnOnce() + Send + 'static,
+    ) {
+        self.st()
+            .wait_answers
+            .push_back((answer, Some(Box::new(effect))));
+    }
+    /// The bar shown while each `pap_wait` was asked, in order.
+    pub fn bar_during_waits(&self) -> Vec<Option<BarState>> {
+        self.st().wait_bars.clone()
+    }
+    /// Every `pap_wait` asked: its condition and timeout, in order.
+    pub fn pap_waits(&self) -> Vec<(String, Duration)> {
+        self.st().waits.clone()
+    }
     pub fn invokes(&self) -> Vec<PapInvoke> {
         self.st().invokes.clone()
+    }
+    /// Every `pap_teach` asked, in order (Task 32).
+    pub fn teaches(&self) -> Vec<Vec<Mark>> {
+        self.st().teaches.clone()
+    }
+    /// Queues what one `pap_teach` answers. With none queued it answers
+    /// done.
+    pub fn push_teach(&self, answer: Result<(), HelperError>) {
+        self.st().teach_answers.push_back(answer);
     }
     /// Makes `pap_files` name these documents for an action on `node`.
     pub fn set_documents(&self, node: u64, documents: Vec<String>) {
         self.st().documents.insert(node, documents);
+    }
+    /// Like [`Self::set_documents`], for a node in one of several tabs: they
+    /// are all the tabs' (`PapFiles::shared`).
+    pub fn set_shared_documents(&self, node: u64, documents: Vec<String>) {
+        self.set_documents(node, documents);
+        self.st().shared_documents.insert(node);
     }
     /// Makes `pap_files` say file token `token` is the file at `path`.
     pub fn set_file_token(&self, token: &str, path: &str) {
@@ -462,13 +589,13 @@ impl InputHelper for FakeHelper {
         self.st().perform_seqs.push(pap_seq);
         Ok(())
     }
-    async fn user_active_since(&self, _t: Instant) -> Result<bool, HelperError> {
+    async fn user_active_since(&self, t: Instant) -> Result<bool, HelperError> {
         self.check()?;
         let mut s = self.st();
         if let Some(events) = s.events_on_activity_check.take() {
             s.events.push_back(events);
         }
-        Ok(s.active)
+        Ok(s.active || s.active_from.is_some_and(|a| a > t))
     }
     async fn bar(&self, state: BarState) -> Result<(), HelperError> {
         self.check()?;
@@ -494,6 +621,9 @@ impl InputHelper for FakeHelper {
         let settle = req.scope == PapScope::Settle;
         s.pap_reads.push(req);
         s.pap_calls.push("read");
+        if let Some(e) = s.read_fail.clone() {
+            return Err(e);
+        }
         if settle {
             if s.no_looks {
                 return Err(HelperError::Failed(CANT_READ_TREES.into()));
@@ -504,6 +634,7 @@ impl InputHelper for FakeHelper {
             if let Some(frames) = &s.pap_look_last {
                 return Ok(PapUpdate {
                     frames: frames.clone(),
+                    lasting: false,
                 });
             }
             return match &s.pap_tree {
@@ -512,6 +643,7 @@ impl InputHelper for FakeHelper {
                     let parts = m.to_snapshot(&mut strings);
                     Ok(PapUpdate {
                         frames: pap_schema::encode_parts(1, &parts),
+                        lasting: false,
                     })
                 }
                 None => Err(HelperError::Failed(CANT_READ_TREES.into())),
@@ -534,7 +666,23 @@ impl InputHelper for FakeHelper {
         if applied {
             s.pap_tree = Some(m);
         }
-        Ok(PapUpdate { frames })
+        Ok(PapUpdate {
+            frames,
+            lasting: false,
+        })
+    }
+    async fn pap_end(&self) -> Result<(), HelperError> {
+        self.check()?;
+        self.st().pap_ends += 1;
+        Ok(())
+    }
+    async fn pap_rights(
+        &self,
+        rights: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        self.check()?;
+        self.st().pap_rights.push(rights);
+        Ok(())
     }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
         self.check()?;
@@ -566,6 +714,7 @@ impl InputHelper for FakeHelper {
         let mut s = self.st();
         let answer = PapFiles {
             documents: s.documents.get(&q.node).cloned().unwrap_or_default(),
+            shared: s.shared_documents.contains(&q.node),
             tokens: q
                 .tokens
                 .iter()
@@ -574,5 +723,31 @@ impl InputHelper for FakeHelper {
         };
         s.files_asked.push(q);
         Ok(answer)
+    }
+    async fn pap_wait(
+        &self,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        self.check()?;
+        let (answer, effect) = {
+            let mut s = self.st();
+            s.waits.push((cond.to_string(), timeout));
+            let bar = s.bars.last().cloned();
+            s.wait_bars.push(bar);
+            s.wait_answers
+                .pop_front()
+                .unwrap_or((Ok(pap_tree::WaitOutcome::True { after_ms: 0 }), None))
+        };
+        if let Some(effect) = effect {
+            effect();
+        }
+        answer
+    }
+    async fn pap_teach(&self, marks: Vec<Mark>) -> Result<(), HelperError> {
+        self.check()?;
+        let mut s = self.st();
+        s.teaches.push(marks);
+        s.teach_answers.pop_front().unwrap_or(Ok(()))
     }
 }

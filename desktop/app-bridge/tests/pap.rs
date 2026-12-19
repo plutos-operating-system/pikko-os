@@ -32,6 +32,7 @@ const ALL_APPS: [AppId; 17] = [
     AppId::Settings,
     AppId::Office,
     AppId::Browser,
+    AppId::Clock,
 ];
 
 fn envelope(call: &str, args: Value) -> String {

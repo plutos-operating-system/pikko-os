@@ -112,15 +112,22 @@ fn unknown_app_ids_ignored() {
 }
 
 #[test]
-fn only_the_four_apps_are_tracked() {
+fn the_built_in_apps_are_tracked() {
     let t0 = Instant::now();
     let mut t = HiddenTracker::new();
-    for id in ["Calculator", "Notes", "Files", "Viewer"] {
+    for id in [
+        "Calculator",
+        "Clock",
+        "Notes",
+        "Files",
+        "Viewer",
+        "Settings",
+    ] {
         t.on_toplevel(&format!("org.pikkoos.{id}"), true, t0);
     }
     let mut due = t.due(t0 + HIDE_AFTER);
     due.sort();
-    assert_eq!(due.len(), 4);
+    assert_eq!(due.len(), 6);
     assert!(due.iter().all(|(_, hide)| *hide));
 }
 

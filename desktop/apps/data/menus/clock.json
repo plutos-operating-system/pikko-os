@@ -1,0 +1,68 @@
+[
+ {
+  "label": "File",
+  "items": [
+   {
+    "id": "file.new_alarm",
+    "label": "New alarm",
+    "shortcut": "Ctrl+N",
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   },
+   {
+    "id": "file.new_timer",
+    "label": "New timer",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   },
+   {
+    "id": "file.sep1",
+    "label": "",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": true
+   },
+   {
+    "id": "file.close",
+    "label": "Close",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   }
+  ]
+ },
+ {
+  "label": "View",
+  "items": [
+   {
+    "id": "view.alarms",
+    "label": "Alarms",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   },
+   {
+    "id": "view.stopwatch",
+    "label": "Stopwatch",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   },
+   {
+    "id": "view.world",
+    "label": "World clock",
+    "shortcut": null,
+    "enabled": true,
+    "checked": null,
+    "separator": false
+   }
+  ]
+ }
+]

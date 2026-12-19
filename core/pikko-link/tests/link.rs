@@ -7,17 +7,19 @@ use std::time::Duration;
 
 use common::*;
 use pikko_agent::ipc::Request;
+use pikko_agent::secrets::SecretStore;
 use pikko_link::allow::Level;
-use pikko_link::link::PairStatus;
+use pikko_link::link::{PairStatus, PushMode};
 use pikko_link::noise;
 use pikko_link::phone::{FakePhone, Qr};
-use pikko_link::store::{hex, unhex16};
+use pikko_link::store::{PushPlatform, Store, hex, unhex16};
 use serde_json::{Value, json};
 
 const T: Duration = Duration::from_secs(5);
 
 /// Pairs a phone the way the person would: QR, handshake, compare codes, Allow.
 async fn pair(rig: &Rig, name: &str) -> (FakePhone, noise::KeyPair, Value) {
+    let before = rig.link.phones().len();
     let info = rig.link.pair_start().await.unwrap();
     let qr = Qr::parse(&info.fragment).unwrap();
     let keys = noise::generate().unwrap();
@@ -38,7 +40,7 @@ async fn pair(rig: &Rig, name: &str) -> (FakePhone, noise::KeyPair, Value) {
     assert_eq!(n, name);
     assert_eq!(c, code, "both screens show the same code");
     // Nothing is stored until Allow.
-    assert!(rig.link.phones().is_empty());
+    assert_eq!(rig.link.phones().len(), before);
     rig.link.pair_allow(&code).unwrap();
     let paired = phone.recv(T).await.unwrap();
     (phone, keys, paired)
@@ -166,10 +168,11 @@ async fn a_task_a_question_and_one_answer() {
     };
     assert_eq!(q["ev"]["data"]["id"], qid.as_str());
     assert_eq!(q["ev"]["data"]["details"][0], "old.iso");
-    // The request was made on behalf of the phone, by name.
+    // The request was made on behalf of the phone, by name and by its own id.
     let seen_by_agentd = rig.agentd.seen.lock().unwrap().clone();
     assert!(seen_by_agentd.iter().any(|r| matches!(r,
-        Request::OnBehalf { from, request } if from == "Pixel 8" && matches!(**request, Request::Ask { .. }))));
+        Request::OnBehalf { from, request, phone: Some(id) }
+            if from == "Pixel 8" && !id.is_empty() && matches!(**request, Request::Ask { .. }))));
     // Approve once.
     let (done, ev) = p.answer(3, &qid, true).await.unwrap();
     assert_eq!(done["res"]["type"], "done");
@@ -614,4 +617,267 @@ async fn the_same_signed_answer_sent_twice_reaches_agentd_once() {
     let (second, _) = p.request(4, req).await.unwrap();
     assert_eq!(second["refused"], "That question was already answered.");
     assert_eq!(approves(&rig), 1);
+}
+
+// ---------------------------------------------------------------- protocol 3
+
+const APNS: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const FCM: &str = "dQw4w9WgXcQ:APA91bH-x_y_z0123456789abcdefghij";
+
+/// The link's whole saved state, as a restarted link would read it.
+fn saved_state(rig: &Rig) -> String {
+    rig.secrets
+        .get(pikko_link::store::SECRET_NAME)
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn hello_says_protocol_3_and_whether_this_computer_sends_notifications() {
+    for (mode, want) in [
+        (PushMode::Unavailable, "unavailable"),
+        (PushMode::Off, "off"),
+        (PushMode::On("https://push.example.test/push".into()), "on"),
+    ] {
+        let rig = rig_with(|c| c.push = mode.clone()).await;
+        let (_pairing, keys, paired) = pair(&rig, "Pixel 8").await;
+        assert_eq!(paired["paired"]["protocol"], 3);
+        let room = unhex16(paired["paired"]["room"].as_str().unwrap()).unwrap();
+        let mut p = FakePhone::connect(&rig.relay, &room, &rig.link.store().public_key(), &keys)
+            .await
+            .unwrap();
+        let hello = p.recv(T).await.unwrap();
+        assert_eq!(hello["hello"]["protocol"], 3);
+        assert_eq!(hello["hello"]["push"], want, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_push_token_is_kept_with_the_phone_and_survives_a_restart() {
+    let rig = rig().await;
+    let (mut p, _k, _paired) = paired_phone(&rig).await;
+    let (r, _) = p
+        .request(
+            1,
+            json!({"type": "push_token", "platform": "apns", "token": APNS}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let push = rig.link.phones()[0].push.clone().expect("kept");
+    assert_eq!(push.platform, PushPlatform::Apns);
+    assert_eq!(push.token, APNS);
+    // A restarted link reads the same record, token included.
+    let again = Store::open(rig.secrets.clone()).unwrap();
+    assert_eq!(again.phones()[0].push, Some(push));
+    // A new token replaces the old one; null forgets it.
+    let (r, _) = p
+        .request(
+            2,
+            json!({"type": "push_token", "platform": "fcm", "token": FCM}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(
+        Store::open(rig.secrets.clone()).unwrap().phones()[0]
+            .push
+            .as_ref()
+            .map(|t| (t.platform, t.token.clone())),
+        Some((PushPlatform::Fcm, FCM.to_string()))
+    );
+    assert!(!saved_state(&rig).contains(APNS), "the old token is gone");
+    let (r, _) = p
+        .request(3, json!({"type": "push_token", "token": null}))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(rig.link.phones()[0].push, None);
+    assert!(!saved_state(&rig).contains(FCM));
+    // None of it reached agentd.
+    assert!(
+        rig.agentd.inner_seen().is_empty(),
+        "{:?}",
+        rig.agentd.inner_seen()
+    );
+}
+
+#[tokio::test]
+async fn a_push_token_goes_when_the_phone_is_removed() {
+    let rig = rig().await;
+    let (mut p, _k, _paired) = paired_phone(&rig).await;
+    let (r, _) = p
+        .request(
+            1,
+            json!({"type": "push_token", "platform": "apns", "token": APNS}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(saved_state(&rig).contains(APNS));
+    let id = rig.link.phones()[0].id.clone();
+    assert!(rig.link.remove(&id));
+    assert!(!saved_state(&rig).contains(APNS));
+    assert!(
+        Store::open(rig.secrets.clone())
+            .unwrap()
+            .phones()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn remove_all_takes_every_push_token_with_it() {
+    let rig = rig().await;
+    let (_a, ka, pa) = pair(&rig, "Pixel 8").await;
+    let (_b, kb, pb) = pair(&rig, "iPhone").await;
+    let mut a = connect(&rig, &ka, &pa).await;
+    let mut b = connect(&rig, &kb, &pb).await;
+    let (r, _) = a
+        .request(
+            1,
+            json!({"type": "push_token", "platform": "fcm", "token": FCM}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let (r, _) = b
+        .request(
+            1,
+            json!({"type": "push_token", "platform": "apns", "token": APNS}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(rig.link.remove_all(), 2);
+    let state = saved_state(&rig);
+    assert!(!state.contains(FCM) && !state.contains(APNS));
+}
+
+#[tokio::test]
+async fn a_bad_push_token_is_refused_and_nothing_is_kept() {
+    let rig = rig().await;
+    let (mut p, _k, _paired) = paired_phone(&rig).await;
+    for (i, req) in [
+        json!({"type": "push_token", "platform": "apns"}),
+        json!({"type": "push_token", "platform": "apns", "token": ""}),
+        json!({"type": "push_token", "platform": "apns", "token": 5}),
+        json!({"type": "push_token", "platform": "web", "token": APNS}),
+        json!({"type": "push_token", "token": APNS}),
+        json!({"type": "push_token", "platform": "apns", "token": "has space"}),
+        json!({"type": "push_token", "platform": "apns", "token": "<script>"}),
+        json!({"type": "push_token", "platform": "apns", "token": FCM}),
+        json!({"type": "push_token", "platform": "fcm", "token": "too:short"}),
+        json!({"type": "push_token", "platform": "fcm", "token": "x".repeat(513)}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (r, _) = p.request(10 + i as u64, req.clone()).await.unwrap();
+        assert_eq!(
+            r["refused"], "That notification address isn't one I can use.",
+            "{req} -> {r}"
+        );
+    }
+    assert_eq!(rig.link.phones()[0].push, None);
+}
+
+#[tokio::test]
+async fn a_view_only_phone_may_still_give_its_token_and_presence() {
+    let rig = rig().await;
+    let (mut p, _k, _paired) = paired_phone(&rig).await;
+    let id = rig.link.phones()[0].id.clone();
+    assert!(rig.link.set_level(&id, Level::ViewOnly));
+    let (r, _) = p
+        .request(
+            1,
+            json!({"type": "push_token", "platform": "apns", "token": APNS}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let (r, _) = p
+        .request(2, json!({"type": "presence", "visible": true}))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+}
+
+#[tokio::test]
+async fn presence_is_remembered_for_each_phone() {
+    let rig = rig().await;
+    let (mut p, _k, _paired) = paired_phone(&rig).await;
+    let id = rig.link.phones()[0].id.clone();
+    assert_eq!(rig.link.last_visible(&id), None, "never said");
+    let before = std::time::Instant::now();
+    let (r, _) = p
+        .request(1, json!({"type": "presence", "visible": true}))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let seen = rig.link.last_visible(&id).expect("visible");
+    assert!(seen >= before);
+    // Gone to the back: no longer counted as looking.
+    let (r, _) = p
+        .request(2, json!({"type": "presence", "visible": false}))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(rig.link.last_visible(&id), None);
+    // Without an id there is no reply, and it still counts.
+    p.send(json!({"req": {"type": "presence", "visible": true}}))
+        .await
+        .unwrap();
+    until("the presence to count", || {
+        rig.link.last_visible(&id).is_some()
+    })
+    .await;
+    // Missing or not a yes/no: refused.
+    let (r, _) = p
+        .request(3, json!({"type": "presence", "visible": "yes"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        r["refused"],
+        "That message doesn't say whether the app is in front."
+    );
+    // Removing the phone forgets it.
+    assert!(rig.link.remove(&id));
+    assert_eq!(rig.link.last_visible(&id), None);
+    assert!(rig.agentd.inner_seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_protocol_2_phone_still_pairs_connects_and_answers() {
+    let rig = rig().await;
+    let info = rig.link.pair_start().await.unwrap();
+    let qr = Qr::parse(&info.fragment).unwrap();
+    let keys = noise::generate().unwrap();
+    let payload = json!({
+        "v": 2,
+        "name": "Old app",
+        "approval_key": pikko_link::phone::approval_key_b64(&keys),
+    });
+    let (mut pairing, code) = FakePhone::pair_begin_with_payload(&qr, &keys, payload)
+        .await
+        .unwrap();
+    until("the request", || {
+        matches!(rig.link.pair_status(), PairStatus::Request { .. })
+    })
+    .await;
+    rig.link.pair_allow(&code).unwrap();
+    let paired = pairing.recv(T).await.unwrap();
+    assert_eq!(paired["paired"]["level"], "view_and_approve");
+    let room = unhex16(paired["paired"]["room"].as_str().unwrap()).unwrap();
+    let mut p = FakePhone::connect(&rig.relay, &room, &rig.link.store().public_key(), &keys)
+        .await
+        .unwrap();
+    let hello = p.recv(T).await.unwrap();
+    // It sees a newer protocol and a field it ignores; everything it knows still works.
+    assert_eq!(hello["hello"]["name"], "Test PC");
+    let qid = shown_question(&mut p).await;
+    let (done, _) = p.answer(3, &qid, true).await.unwrap();
+    assert_eq!(done["res"]["type"], "done", "{done}");
+    assert_eq!(approves(&rig), 1);
+    // It never sent a token, and its record has none.
+    assert_eq!(rig.link.phones()[0].push, None);
 }

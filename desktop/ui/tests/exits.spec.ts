@@ -110,6 +110,8 @@ const GRID: Event = { event: "apps_grid", data: { builtin: [], made: [MADE], web
 
 test("the remove question fades and shrinks out, takes no clicks, and is then removed", async ({ page }) => {
   await mount(page, "appsgrid", [GRID], { motion: true });
+  // Remove shows on the tile's card while the tile is pointed at.
+  await page.locator(".open", { hasText: "Habits" }).hover();
   await page.locator('[data-remove="made-habits"]').click();
   const ask = page.getByRole("alertdialog");
   await expect(ask).toBeVisible();
@@ -135,6 +137,7 @@ test("the remove question fades and shrinks out, takes no clicks, and is then re
 
 test("under reduced motion the remove question is dropped at once", async ({ page }) => {
   await mount(page, "appsgrid", [A11Y(true), GRID], { motion: true });
+  await page.locator(".open", { hasText: "Habits" }).hover();
   await page.locator('[data-remove="made-habits"]').click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Not now" }).click();
   await expect(page.locator(".veil")).toHaveCount(0);
@@ -149,11 +152,19 @@ const WINDOWS = [
   { name: "the first-plug card", events: [PLUG], query: "", el: ".card", exit: "m-pop-out" },
   { name: "the unplug toast", events: [{ event: "toast", data: { text: "3 windows moved" } } as Event], query: "?kind=toast", el: ".toast", exit: "m-lift-out" },
   { name: "the restart toast", events: [], query: "?kind=restart", el: ".toast.top", exit: "m-rise-out" },
+  {
+    name: "the card about what rings",
+    surface: "ringing",
+    events: [{ event: "ringing", data: { rings: [], missed: [{ id: 1, text: "You missed the 7:00 alarm." }] } } as Event],
+    query: "",
+    el: ".card",
+    exit: "m-rise-out",
+  },
 ];
 
 for (const w of WINDOWS) {
   test(`${w.name} plays an exit when the host asks, on the tokens`, async ({ page }) => {
-    await mount(page, "dialog", w.events, { motion: true, query: w.query });
+    await mount(page, w.surface ?? "dialog", w.events, { motion: true, query: w.query });
     await expect(page.locator(w.el)).toBeVisible();
     await page.evaluate(() => window.__pikkoMotion!("exit"));
     await expect(page.locator("html")).toHaveAttribute("data-motion", "exit");

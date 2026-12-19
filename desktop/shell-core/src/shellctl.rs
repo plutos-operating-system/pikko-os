@@ -50,6 +50,13 @@ pub const XML: &str = r#"<node>
       <arg name="heads" type="s" direction="out"/>
     </method>
     <method name="ReapplyDisplays"/>
+    <method name="SetRights">
+      <arg name="app_id" type="s" direction="in"/>
+      <arg name="rights" type="y" direction="in"/>
+    </method>
+    <method name="SharePickerOpen">
+      <arg name="open" type="b" direction="in"/>
+    </method>
     <property name="SystemPromptOpen" type="b" access="read"/>
   </interface>
 </node>"#;
@@ -64,6 +71,12 @@ pub const SHOW_APPROVAL: &str = "ShowApproval";
 /// while it is on, and drops the hold if the caller's bus name disappears.
 /// Not a [`Shell1`] value (it takes a boolean and needs the caller's name).
 pub const SET_PRESENTING: &str = "SetPresenting";
+
+/// Settings sets one app's rights for the assistant (Task 24): an app id
+/// and a bitmask of `plutos_agent_v1`'s rights. Only the installed
+/// `pikko-app` may call it; the shell saves it in `pap-rights.toml`, the
+/// file's one writer (F39). Not a [`Shell1`] value (it takes text).
+pub const SET_RIGHTS: &str = "SetRights";
 
 /// The most a `ShowApproval` payload may be, in bytes.
 pub const MAX_APPROVAL_JSON: usize = 16 * 1024;
@@ -128,6 +141,13 @@ pub const CANNED_ASK: &str = "CannedAsk";
 /// a layout the screens can have is ignored and logged.
 pub const HEADS: &str = "Heads";
 pub const REAPPLY_DISPLAYS: &str = "ReapplyDisplays";
+/// The screen-share card (`pikko-share-picker`) opened (true) or closed
+/// (false): while it is up it counts as a system prompt
+/// (`SystemPromptOpen`), so no teaching mark is drawn over it. Only that
+/// program may say so, and its card counts as closed when its bus name goes.
+pub const SHARE_PICKER_OPEN: &str = "SharePickerOpen";
+/// The one program `SharePickerOpen` is taken from (its executable's name).
+pub const SHARE_PICKER_EXE: &str = "pikko-share-picker";
 
 /// The step of a volume or brightness key, in percentage points.
 pub const KEY_STEP: i32 = 5;
@@ -427,8 +447,8 @@ pub fn exec_argv(words: &[String]) -> Option<Vec<String>> {
     out.first().is_some_and(|p| !p.is_empty()).then_some(out)
 }
 
-/// The transient service a terminal runs in (`app-pikko-<id>-<rand>.service`,
-/// the dock's scope name with a service's suffix): systemd starts it inside
+/// The transient service a terminal runs in (`app-pikko-<id>@<rand>.service`,
+/// an app's unit, [`crate::appstart::app_unit_name`]): systemd starts it inside
 /// its own cgroup, so the terminal's own children are never left in the
 /// unit of whatever asked for it.
 pub fn terminal_unit_name(desktop_id: &str, rand: u32) -> String {
@@ -686,11 +706,11 @@ mod tests {
     fn a_terminal_runs_as_an_app_service_of_its_own() {
         assert_eq!(
             terminal_unit_name("foot.desktop", 0xab),
-            "app-pikko-foot-000000ab.service"
+            "app-pikko-foot@000000ab.service"
         );
         assert_eq!(
             terminal_unit_name("org.gnome.Terminal.desktop", 1),
-            "app-pikko-org.gnome.Terminal-00000001.service"
+            "app-pikko-org.gnome.Terminal@00000001.service"
         );
     }
 

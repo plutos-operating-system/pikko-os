@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use image::{ImageFormat, Rgba, RgbaImage};
 use pap_schema::{Body, StringTable, encode_frame, encode_parts};
-use pap_tree::{Mirror, Node, NodeValue, RectI, Role, States};
+use pap_tree::{Mirror, Node, NodeValue, RectI, Refs, Role, States};
 use pikko_agent::computer::pap::{
-    PapConfig, PapScope, PapSettings, TextContext, Turn, is_thin, load_pap_settings,
+    PapConfig, PapRights, PapScope, PapSettings, TextContext, Turn, is_thin, load_pap_settings,
     node_to_element,
 };
 use pikko_agent::computer::*;
+use pikko_agent::ipc::pap_rights::Rights;
 use serde_json::{Value, json};
 
 const APP: &str = "org.pikkoos.CcPractice";
@@ -404,7 +405,8 @@ async fn risky_click_on_node_still_asks_first() {
 
 #[tokio::test(start_paused = true)]
 async fn switch_off_keeps_todays_loop() {
-    let r = rig(PapSettings::default());
+    // `text_loop = false` (the loop is on by default).
+    let r = rig(load_pap_settings("[pap]\ntext_loop = false\n"));
     r.helper.push_pap(snap(&desk(), 10));
     let mut s = session();
     step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
@@ -553,54 +555,134 @@ async fn text_loop_going_off_mid_session_drops_the_tree() {
     assert_eq!(r.helper.perform_seqs(), vec![Some(10), None]);
 }
 
+/// After an action the helper is asked once to wait for the screen to
+/// settle (Task 29): `settled <settle_ms>`, for at most `settle_max_ms`.
+/// agentd neither sleeps nor reads again meanwhile; the next step reads.
 #[tokio::test(start_paused = true)]
-async fn settle_uses_settle_ms() {
+async fn session_waits_on_settle_not_sleep() {
     let pap = PapSettings {
-        settle_ms: 300,
+        settle_ms: 150,
+        settle_max_ms: 900,
         ..text_on()
     };
-    let (a, b) = (desk(), subject_filled());
-    // Quiet from the start: two equal reads 300 ms apart end it.
-    let r = rig(pap.clone());
-    r.helper.push_pap(snap(&a, 10));
-    let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(300));
-    // The step's own read, then one every 50 ms from 0 to 300.
-    assert_eq!(r.helper.pap_reads().len(), 1 + 7);
-    // A change 100 ms in starts the wait again.
     let r = rig(pap);
+    let (a, b) = (desk(), subject_filled());
     r.helper.push_pap(snap(&a, 10));
-    for m in [&a, &a, &b] {
-        r.helper.push_pap_look(snap(m, 1));
-    }
+    r.helper.push_pap(diff_frame(&a, &b, 10, 11));
     let mut s = session();
     r.model.push(SCROLL, scroll());
     let t = tokio::time::Instant::now();
     s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(400));
+    assert_eq!(t.elapsed(), Duration::ZERO, "no sleep: the helper's answer");
+    assert_eq!(
+        r.helper.pap_waits(),
+        vec![("settled 150".to_string(), Duration::from_millis(900))]
+    );
+    // The step's own read, and no second one while it settled.
+    assert_eq!(r.helper.pap_reads().len(), 1, "{:?}", r.helper.pap_reads());
+    // A named action settles the same way.
+    step(
+        &r,
+        &mut s,
+        ACT,
+        json!({ "node": "#7", "action": "set_value", "params": { "value": "Practice note" } }),
+    )
+    .await;
+    assert_eq!(r.helper.pap_waits().len(), 2);
+    assert_eq!(r.helper.pap_waits()[1].0, "settled 150");
+    assert_eq!(
+        r.helper.invokes()[0].wait_for,
+        None,
+        "never sent with the invoke"
+    );
+    // The next step reads from where agentd's copy is: once.
+    let reads = r.helper.pap_reads();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(reads.iter().all(|q| q.keep && q.scope == PapScope::All));
+    assert_eq!(reads[1].since, Some(10));
+    // Nothing done on screen: no wait.
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert_eq!(r.helper.pap_waits().len(), 2);
 }
 
+/// The model's own condition is what the helper waits for, in place of
+/// the settle; its words go to the helper as they are.
 #[tokio::test(start_paused = true)]
-async fn settle_stops_at_settle_max_ms() {
+async fn model_wait_for_is_passed_through() {
     let r = rig(PapSettings {
-        settle_ms: 300,
-        settle_max_ms: 400,
+        settle_max_ms: 900,
         ..text_on()
     });
-    let (a, b) = (desk(), subject_filled());
-    r.helper.push_pap(snap(&a, 10));
-    for i in 0..20u64 {
-        let m = if i % 2 == 0 { &b } else { &a };
-        r.helper.push_pap_look(snap(m, 1));
-    }
+    r.helper.push_pap(snap(&desk(), 10));
     let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(400));
+    step(
+        &r,
+        &mut s,
+        ACT,
+        json!({ "node": "#7", "action": "set_value", "params": { "value": "x" },
+                "wait_for": "node apply enabled" }),
+    )
+    .await;
+    assert_eq!(
+        r.helper.pap_waits(),
+        vec![("node apply enabled".to_string(), Duration::from_millis(900))]
+    );
+    assert_eq!(
+        r.helper.invokes()[0].wait_for,
+        None,
+        "never sent with the invoke"
+    );
+    // Both named actions offer it, in the words the brief gives.
+    for name in ["computer__node__act", "computer__app__verb"] {
+        let schema = pikko_agent::computer::vision::pap_tool_schemas()
+            .into_iter()
+            .find(|t| t.to_string().contains(name))
+            .unwrap();
+        let text = schema.to_string();
+        assert!(text.contains("\"wait_for\""), "{name}: {text}");
+        assert!(
+            text.contains("a condition to wait for after acting, such as: node save enabled"),
+            "{name}: {text}"
+        );
+    }
+    // The model's condition did not come true: the history says so.
+    r.helper.push_wait(Ok(pap_tree::WaitOutcome::TimedOut));
+    step(
+        &r,
+        &mut s,
+        ACT,
+        json!({ "node": "#7", "action": "set_value", "params": { "value": "y" },
+                "wait_for": "node apply enabled" }),
+    )
+    .await;
+    let said = logs(&s);
+    assert!(
+        said.last()
+            .unwrap()
+            .contains("I waited for \"node apply enabled\", but it didn't happen"),
+        "{said:?}"
+    );
+    // One it can't wait for is said too, and the screen settles instead.
+    r.helper
+        .push_wait(Err(HelperError::Failed(pap_tree::CANT_WAIT.into())));
+    step(
+        &r,
+        &mut s,
+        ACT,
+        json!({ "node": "#7", "action": "set_value", "params": { "value": "z" },
+                "wait_for": "when it feels right" }),
+    )
+    .await;
+    let waits = r.helper.pap_waits();
+    assert_eq!(waits[2].0, "when it feels right");
+    assert_eq!(waits[3].0, "settled 150");
+    assert_eq!(waits.len(), 4);
+    let said = logs(&s);
+    assert!(
+        said.last().unwrap().contains("I can't wait for that."),
+        "{said:?}"
+    );
+    assert_eq!(s.state(), &SessionState::Running);
 }
 
 #[tokio::test(start_paused = true)]
@@ -624,6 +706,23 @@ async fn limits_unchanged() {
 }
 
 #[test]
+fn text_loop_is_on_by_default_and_false_turns_it_off() {
+    // No [pap], no file, no key: on.
+    assert!(PapSettings::default().text_loop);
+    assert!(load_pap_settings("").text_loop);
+    assert!(load_pap_settings("[models]\nchat = \"m\"\n").text_loop);
+    assert!(load_pap_settings("[pap]\nsettle_ms = 90\n").text_loop);
+    assert!(PapSettings::load(std::path::Path::new("/nonexistent/pikko/config.toml")).text_loop);
+    // A person's explicit false: off.
+    assert!(!load_pap_settings("[pap]\ntext_loop = false\n").text_loop);
+    // A value that isn't true or false: an unclear switch is off.
+    for unclear in ["\"off\"", "\"yes\"", "0", "1"] {
+        let s = load_pap_settings(&format!("[pap]\ntext_loop = {unclear}\n"));
+        assert!(!s.text_loop, "{unclear}");
+    }
+}
+
+#[test]
 fn bad_pap_value_falls_back_per_key() {
     let d = PapSettings::default();
     assert_eq!(
@@ -638,7 +737,7 @@ fn bad_pap_value_falls_back_per_key() {
             d.tile_px,
             d.bench_log.clone(),
         ),
-        (false, 5, 5, 150, 1000, 2000, 5, 64, None)
+        (true, 5, 5, 150, 1000, 2000, 5, 64, None)
     );
     let s = load_pap_settings("[pap]\nfresh_outline_every = \"x\"\nsettle_ms = 90\n");
     assert_eq!(s.fresh_outline_every, 5);
@@ -652,13 +751,21 @@ fn bad_pap_value_falls_back_per_key() {
     assert_eq!(
         PapSettings {
             invoke_timeout_ms: 2500,
+            // An unclear switch is off.
+            text_loop: false,
             ..PapSettings::default()
         },
         s
     );
-    let s = load_pap_settings("[pap]\nbench_log = \"/tmp/bench.jsonl\"\ninterim = true\n");
-    assert_eq!(s.bench_log, Some("/tmp/bench.jsonl".into()));
-    assert!(s.interim);
+    let s = load_pap_settings("[pap]\ninterim = true\nbench_log = \"/tmp/bench.jsonl\"\n");
+    // `interim` was stage 2's; an old file that still has it loads as before.
+    assert_eq!(
+        s,
+        PapSettings {
+            bench_log: Some("/tmp/bench.jsonl".into()),
+            ..PapSettings::default()
+        }
+    );
     // A file that isn't TOML gives the defaults.
     assert_eq!(load_pap_settings("[pap"), PapSettings::default());
 }
@@ -685,8 +792,19 @@ fn text_context_resets_every_n_steps_and_on_a_new_window() {
 fn thin_means_few_named_nodes_or_a_big_hidden_or_canvas_part() {
     let m = desk();
     assert!(!is_thin(&m, 2, 5), "six named nodes");
-    assert!(is_thin(&m, 2, 7));
-    assert!(is_thin(&m, 30, 5), "Notes has two");
+    assert!(
+        !is_thin(&m, 2, 7),
+        "fewer than 7, but every control is named"
+    );
+    // Notes has two named nodes, both named controls: small but usable.
+    assert!(
+        !is_thin(&m, 30, 5),
+        "Notes: a named button and a named field"
+    );
+    // Six named nodes, but one control has no name: under 7, thin.
+    let m = desk_with(5, |n| n[4].name.clear());
+    assert!(is_thin(&m, 2, 7), "an unnamed field among few nodes");
+    assert!(!is_thin(&m, 2, 5), "enough named nodes all the same");
     // A canvas over most of the mail window.
     let m = desk_with(5, |n| {
         n[1].children.push(20);
@@ -706,6 +824,203 @@ fn thin_means_few_named_nodes_or_a_big_hidden_or_canvas_part() {
     });
     assert!(!is_thin(&m, 2, 5));
     assert!(is_thin(&m, 99, 5), "no such window");
+}
+
+/// The desktop (1) with one small window (2) and the nodes `kids` under it.
+fn small_page(kids: Vec<Node>) -> Mirror {
+    let mut n = vec![
+        Node {
+            key: Some("desktop".into()),
+            children: vec![2],
+            bounds: rect(0, 0, 1440, 900),
+            ..Node::new(1, Role::Desktop)
+        },
+        Node {
+            key: Some(format!("window.{APP}")),
+            name: "Practice Settings".into(),
+            bounds: rect(0, 0, 480, 360),
+            // The window holds the nodes no other node holds.
+            children: kids
+                .iter()
+                .map(|k| k.id)
+                .filter(|id| !kids.iter().any(|k| k.children.contains(id)))
+                .collect(),
+            ..Node::new(2, Role::Window)
+        },
+    ];
+    let focus = kids.first().map(|k| k.id);
+    n.extend(kids);
+    Mirror::from_tree(0, 1, n, focus)
+}
+
+#[test]
+fn a_small_page_with_named_controls_is_not_thin() {
+    // The practice settings page: a label, a switch and a button, all named
+    // (Task 8's bench sent a picture with every one of its steps).
+    let settings = small_page(vec![
+        node(10, Role::Label, "Bluetooth"),
+        Node {
+            bounds: rect(100, 10, 40, 20),
+            ..node(11, Role::Switch, "Bluetooth")
+        },
+        Node {
+            bounds: rect(10, 40, 80, 30),
+            ..node(12, Role::Button, "Apply")
+        },
+    ]);
+    assert!(
+        !is_thin(&settings, 2, 5),
+        "3 named nodes, every control named"
+    );
+    // The sign-in page: two fields and a button.
+    let login = small_page(vec![
+        node(10, Role::TextInput, "Username"),
+        node(11, Role::PasswordInput, "Password"),
+        node(12, Role::Button, "Sign in"),
+    ]);
+    assert!(!is_thin(&login, 2, 5));
+    // A button named by its label child counts as named.
+    let mut button = node(12, Role::Button, "");
+    button.children = vec![13];
+    let labelled = small_page(vec![button, node(13, Role::Label, "Apply")]);
+    assert!(!is_thin(&labelled, 2, 5));
+}
+
+#[test]
+fn a_small_page_is_thin_when_something_on_it_has_no_name() {
+    // An unnamed control: the model can't tell what it is.
+    let unnamed = small_page(vec![
+        node(10, Role::Button, "Apply"),
+        node(11, Role::MultilineTextInput, ""),
+    ]);
+    assert!(is_thin(&unnamed, 2, 5));
+    // Text only, no control at all (a web page the bridge can't see into).
+    let text = small_page(vec![node(10, Role::Label, "Welcome")]);
+    assert!(is_thin(&text, 2, 5));
+    // A small canvas with no name: pixels only.
+    let canvas = small_page(vec![
+        node(10, Role::Button, "Apply"),
+        Node {
+            bounds: rect(0, 100, 50, 50),
+            ..node(11, Role::Canvas, "")
+        },
+    ]);
+    assert!(is_thin(&canvas, 2, 5));
+    // A rich page with an unnamed canvas, too.
+    let m = desk_with(5, |n| {
+        n[1].children.push(20);
+        n.push(Node {
+            bounds: rect(0, 100, 10, 10),
+            ..node(20, Role::Canvas, "")
+        });
+    });
+    assert!(is_thin(&m, 2, 5));
+}
+
+/// The practice window hidden whole because it wasn't read in time (Task
+/// 8's 200-row list), focused.
+fn unanswered_desk() -> Mirror {
+    desk_with(40, |n| {
+        n[0].children = vec![40, 2, 30];
+        n.push(Node {
+            key: Some(format!("window.{APP}")),
+            name: "window that didn't answer".into(),
+            states: States::HIDDEN,
+            bounds: rect(0, 0, 480, 360),
+            ..Node::new(40, Role::Window)
+        });
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_too_slow_to_read_gets_a_picture_step_and_the_session_goes_on() {
+    let r = rig(text_on());
+    r.helper.push_pap(snap(&unanswered_desk(), 10));
+    let mut s = session();
+    let st = step(&r, &mut s, SCROLL, scroll()).await;
+    assert_eq!(st, SessionState::Running, "the session goes on");
+    let st = step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert!(matches!(st, SessionState::Done { .. }), "{st:?}");
+    let calls = r.model.calls();
+    assert_eq!(calls.len(), 2);
+    // Today's step: the picture and the helper's element list, as the
+    // screenshot loop reads that window.
+    assert!(calls.iter().all(|c| !c.by_turns), "{:?}", calls[0].turns);
+    assert_eq!(r.helper.captures(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_gets_a_picture_step_not_the_end() {
+    let r = rig(text_on());
+    // Frames that make no tree: the read fails twice (a diff, a snapshot).
+    r.helper.push_pap(vec![vec![1, 2, 3]]);
+    let mut s = session();
+    let st = step(&r, &mut s, SCROLL, scroll()).await;
+    assert_eq!(st, SessionState::Running, "not GaveUp");
+    let calls = r.model.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].by_turns);
+    assert_eq!(r.helper.captures(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_settle_read_that_fails_ends_the_settle_not_the_session() {
+    let r = rig(text_on());
+    r.helper.push_pap(snap(&desk(), 10));
+    // The settle's look answers frames that make no tree.
+    r.helper.push_pap_look(vec![vec![9, 9, 9]]);
+    let mut s = session();
+    let st = step(&r, &mut s, SCROLL, scroll()).await;
+    assert_eq!(st, SessionState::Running, "not GaveUp");
+    let st = step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert!(matches!(st, SessionState::Done { .. }), "{st:?}");
+    // The next step read the desktop as a whole, and as text.
+    let calls = r.model.calls();
+    assert!(calls[1].by_turns);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_outline_keeps_the_row_the_goal_names() {
+    // A 200-row list: "Item 150" is past the 40-row cap, and the goal names it.
+    let rows: Vec<u64> = (1000..1200).collect();
+    let mut n = vec![
+        Node {
+            key: Some("desktop".into()),
+            children: vec![2],
+            bounds: rect(0, 0, 1440, 900),
+            ..Node::new(1, Role::Desktop)
+        },
+        Node {
+            key: Some(format!("window.{APP}")),
+            name: "Practice List".into(),
+            bounds: rect(0, 0, 480, 360),
+            children: vec![3],
+            ..Node::new(2, Role::Window)
+        },
+        Node {
+            children: rows.clone(),
+            ..Node::new(3, Role::List)
+        },
+    ];
+    for (i, &id) in rows.iter().enumerate() {
+        n.push(node(id, Role::ListItem, &format!("Item {i}")));
+    }
+    let r = rig(text_on());
+    r.helper
+        .push_pap(snap(&Mirror::from_tree(0, 1, n, Some(1000)), 10));
+    let mut s = Session::new("Select Item 150 in the list");
+    let SessionState::WaitingApproval { id, .. } = s.state().clone() else {
+        panic!("a new session waits for a yes");
+    };
+    s.approve(id);
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    let calls = r.model.calls();
+    let Turn::Outline(outline) = &calls[0].turns[0] else {
+        panic!("{:?}", calls[0].turns);
+    };
+    assert!(outline.contains(r#"list item "Item 150""#), "{outline}");
+    assert!(outline.contains(r#"list item "Item 0""#), "{outline}");
+    assert!(!outline.contains(r#""Item 151""#), "{outline}");
 }
 
 #[test]
@@ -909,92 +1224,140 @@ fn step_results_stay_inside_the_fence() {
 
 // ---- fix round 1 ------------------------------------------------------------
 
-/// One settle with these events from the helper at its first poll. Before
-/// it, three checks find none: the step's own, the one after the model
-/// answers, and the last one right before acting.
-async fn settle_with(poll_events: Vec<HelperEvent>) -> (Rig, SessionState, Duration) {
-    let r = rig(PapSettings {
-        settle_ms: 300,
-        ..text_on()
-    });
+/// One step whose settle the helper ends with `outcome`; `events` are
+/// what the helper's next `events()` gives after the wait (the Stop or
+/// Pause it heard, kept for agentd). Before it, three checks find none:
+/// the step's own, the one after the model answers, and the last one
+/// right before acting.
+async fn wait_ends(
+    outcome: pap_tree::WaitOutcome,
+    events: Vec<HelperEvent>,
+) -> (Rig, Session, SessionState) {
+    let r = rig(text_on());
     r.helper.push_pap(snap(&desk(), 10));
     for _ in 0..3 {
         r.helper.push_events(vec![]);
     }
-    r.helper.push_events(poll_events);
+    r.helper.push_events(events);
+    r.helper.push_wait(Ok(outcome));
     let mut s = session();
     r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
     let st = s.step(&r.deps).await;
-    let took = t.elapsed();
-    (r, st, took)
+    (r, s, st)
 }
 
+/// A Stop comes back twice: as the wait's outcome, and as the Stop event
+/// the helper kept. It is acted on once.
 #[tokio::test(start_paused = true)]
-async fn stop_or_pause_during_a_settle_ends_the_step_at_once() {
-    let (r, st, took) = settle_with(vec![HelperEvent::Stop]).await;
+async fn a_stop_from_a_wait_is_acted_on_once() {
+    let (r, s, st) = wait_ends(pap_tree::WaitOutcome::Stopped, vec![HelperEvent::Stop]).await;
     assert_eq!(st, SessionState::Stopped);
-    assert_eq!(
-        took,
-        Duration::from_millis(50),
-        "the first poll, not 300 ms"
-    );
     assert_eq!(r.helper.performed().len(), 1);
-    // The step's read and the settle's first: none after the Stop.
-    assert_eq!(r.helper.pap_reads().len(), 2);
-    let (r, st, took) = settle_with(vec![HelperEvent::Pause]).await;
-    assert!(matches!(st, SessionState::Paused { .. }), "{st:?}");
-    assert_eq!(took, Duration::from_millis(50));
-    assert_eq!(r.helper.pap_reads().len(), 2);
+    assert_eq!(r.helper.pap_reads().len(), 1, "nothing read after the Stop");
+    let bars = r.helper.bar_states();
+    assert_eq!(
+        bars.iter().filter(|b| **b == BarState::Hidden).count(),
+        1,
+        "{bars:?}"
+    );
+    // The helper's outcome alone (its event lost) still stops it.
+    let (_, _, st) = wait_ends(pap_tree::WaitOutcome::Stopped, vec![]).await;
+    assert_eq!(st, SessionState::Stopped);
+    drop(s);
 }
 
-/// `desk()` with the Notes window's title field (a background window)
-/// showing `text`, as a ticking clock would.
-fn ticked(text: &str) -> Mirror {
-    desk_with(5, |n| {
-        n[10].value = Some(NodeValue::Text(text.into()));
-    })
-}
-
+/// A Pause, or the student's input, ends a wait as `Interrupted`, and the
+/// Pause the helper kept comes after it: the session pauses once, and
+/// after Resume it carries on.
 #[tokio::test(start_paused = true)]
-async fn a_background_tick_doesnt_hold_a_settle_but_a_new_window_does() {
-    let pap = PapSettings {
-        settle_ms: 300,
-        ..text_on()
-    };
-    // A clock in the Notes window ticks on every read.
-    let r = rig(pap.clone());
+async fn a_pause_from_a_wait_is_acted_on_once() {
+    let (r, mut s, st) =
+        wait_ends(pap_tree::WaitOutcome::Interrupted, vec![HelperEvent::Pause]).await;
+    assert!(matches!(st, SessionState::Paused { .. }), "{st:?}");
+    s.resume();
+    let st = step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert!(matches!(st, SessionState::Done { .. }), "{st:?}");
+    assert_eq!(r.model.calls().len(), 2);
+    // The student's input with no Pause kept: it pauses all the same.
+    let (_, _, st) = wait_ends(pap_tree::WaitOutcome::Interrupted, vec![]).await;
+    assert!(matches!(st, SessionState::Paused { .. }), "{st:?}");
+}
+
+/// A wait for the student's own press waits for a person (`press_wait_ms`,
+/// 60 s by default, not `settle_max_ms`). The helper shows NeedsYou and
+/// excuses only the press's own keys; agentd doesn't start `since` again,
+/// so any other input during the wait still pauses the session, and its
+/// own bar comes back after.
+#[tokio::test(start_paused = true)]
+async fn a_pressed_wait_waits_for_a_person_and_other_input_still_pauses() {
+    let clock = Arc::new(FakeClock::new());
+    let mut r = rig(text_on());
+    r.deps.clock = clock.clone();
     r.helper.push_pap(snap(&desk(), 10));
-    for i in 0..30u64 {
-        r.helper
-            .push_pap_look(snap(&ticked(&format!("10:{i:02}")), 1));
-    }
     let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(300));
-    // A window that opens 100 ms in starts the wait again.
-    let opened = desk_with(5, |n| {
-        n[0].children.push(50);
-        n.push(Node {
-            key: Some(format!("window.{NOTES}")),
-            name: "Saved".into(),
-            bounds: rect(100, 100, 300, 200),
-            ..Node::new(50, Role::Window)
-        });
+    // A step before it: the bar shows Working.
+    r.helper
+        .push_wait(Ok(pap_tree::WaitOutcome::True { after_ms: 0 }));
+    step(&r, &mut s, SCROLL, scroll()).await;
+    let (helper, at) = (r.helper.clone(), clock.clone());
+    r.helper.push_wait_doing(
+        Ok(pap_tree::WaitOutcome::True { after_ms: 5000 }),
+        move || {
+            // Input the helper didn't excuse, during the wait.
+            at.advance(Duration::from_millis(5000));
+            helper.set_user_active_from(at.now());
+        },
+    );
+    let st = step(
+        &r,
+        &mut s,
+        ACT,
+        json!({ "node": "#7", "action": "focus", "wait_for": "pressed apply" }),
+    )
+    .await;
+    assert_eq!(st, SessionState::Running);
+    assert_eq!(
+        r.helper.pap_waits()[1],
+        ("pressed apply".to_string(), Duration::from_secs(60))
+    );
+    // agentd shows no NeedsYou of its own (the helper does, once its wait
+    // has begun), and its bar goes up again after.
+    let during = r.helper.bar_during_waits();
+    assert!(
+        !during
+            .iter()
+            .any(|b| matches!(b, Some(BarState::NeedsYou(_)))),
+        "{during:?}"
+    );
+    let bars = r.helper.bar_states();
+    assert_eq!(
+        bars.iter().filter(|b| **b == BarState::Working).count(),
+        2,
+        "{bars:?}"
+    );
+    // The input during the wait pauses the next step.
+    r.model.push(DONE, json!({ "summary": "ok" }));
+    let st = s.step(&r.deps).await;
+    assert!(matches!(st, SessionState::Paused { .. }), "{st:?}");
+    // A plain wait keeps the screen's cap.
+    let r = rig(PapSettings {
+        settle_max_ms: 900,
+        ..text_on()
     });
-    let r = rig(pap);
-    let a = desk();
-    r.helper.push_pap(snap(&a, 10));
-    for m in [&a, &a, &opened] {
-        r.helper.push_pap_look(snap(m, 1));
-    }
+    r.helper.push_pap(snap(&desk(), 10));
     let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(400));
+    step(&r, &mut s, SCROLL, scroll()).await;
+    assert_eq!(r.helper.pap_waits()[0].1, Duration::from_millis(900));
+}
+
+#[test]
+fn press_wait_ms_has_its_own_range() {
+    assert_eq!(PapSettings::default().press_wait_ms, 60_000);
+    let at = |v: i64| load_pap_settings(&format!("[pap]\npress_wait_ms = {v}\n")).press_wait_ms;
+    assert_eq!(at(300_000), 300_000);
+    assert_eq!(at(1000), 1000);
+    assert_eq!(at(300_001), 60_000);
+    assert_eq!(at(999), 60_000);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1021,99 +1384,294 @@ async fn a_saved_just_does_it_for_sending_still_asks() {
     }
 }
 
-// ---- Task 7 fix round 1: the settle reads -----------------------------------
+// ---- canvas nodes (Task 34) ---------------------------------------------------
 
-/// `desk()` with the shell's own surfaces under the root, as an `All` read
-/// has them: a protected pane and the session-status surface showing
-/// `status`.
-fn with_shell(status: &str, protected: bool) -> Mirror {
+const DRAG: &str = "computer__pointer__drag";
+
+/// `desk()` with a canvas (20, "Drawing") along the foot of the mail window.
+fn with_canvas() -> Mirror {
     desk_with(5, |n| {
-        if protected {
-            n[0].children.insert(0, 60);
-            n.push(Node {
-                bounds: rect(1200, 0, 240, 40),
-                ..node(60, Role::Pane, "Plutos")
-            });
-        }
-        n[0].children.push(61);
+        n[1].children.push(20);
         n.push(Node {
-            key: Some("shell.session-status".into()),
-            children: vec![62],
-            bounds: rect(0, 860, 1440, 40),
-            ..node(61, Role::Pane, status)
+            bounds: rect(0, 450, 800, 150),
+            ..node(20, Role::Canvas, "Drawing")
         });
-        n.push(node(62, Role::Label, status));
     })
 }
 
-#[tokio::test(start_paused = true)]
-async fn settle_reads_are_looks_and_the_next_step_reads_the_desktop() {
-    let r = rig(PapSettings {
-        settle_ms: 300,
-        ..text_on()
-    });
-    r.helper.push_pap(snap(&desk(), 10));
-    let mut s = session();
-    step(&r, &mut s, SCROLL, scroll()).await;
-    r.model.push(SCROLL, scroll());
-    s.step(&r.deps).await;
-    let reads = r.helper.pap_reads();
-    // Step 1: its read, then 7 looks (0 to 300 ms); step 2: its read, then 7.
-    assert_eq!(reads.len(), 16, "{reads:?}");
-    for (i, rd) in reads.iter().enumerate() {
-        if i == 0 || i == 8 {
-            assert!(rd.keep, "{i}: {rd:?}");
-            assert_eq!(rd.scope, PapScope::All, "{i}");
-        } else {
-            assert!(!rd.keep, "{i}: {rd:?}");
-            assert_eq!(rd.scope, PapScope::Settle, "{i}");
-            assert_eq!(rd.since, None, "{i}");
-        }
+/// What the helper's own reading finds under any point: a spot of the mail
+/// window with no name.
+fn spot() -> Element {
+    Element {
+        id: ElementId("46:0.9".into()),
+        role: "panel".into(),
+        name: String::new(),
+        frame: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        },
+        secure: false,
+        enabled: true,
+        app_bundle: APP.into(),
+        window_title: "Practice Mail".into(),
+        default_button: false,
+        default_button_unknown: false,
     }
-    // The second step's read asks from where agentd's copy is.
-    assert_eq!(reads[8].since, Some(10));
+}
+
+fn at(x: i32, y: i32) -> Value {
+    json!({ "x": x, "y": y })
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_change_in_the_shells_own_surfaces_doesnt_hold_a_settle() {
-    let r = rig(PapSettings {
-        settle_ms: 300,
-        ..text_on()
-    });
-    r.helper.push_pap(snap(&with_shell("Step 1", true), 10));
-    for i in 0..30u64 {
-        let m = with_shell(&format!("Step 1 · {i} s"), i % 2 == 0);
-        r.helper.push_pap_look(snap(&m, 1));
-    }
+async fn point_outside_canvas_is_converted_or_asks() {
+    let r = rig(text_on());
+    r.helper.push_pap(snap(&with_canvas(), 10));
+    r.helper.push_pap(snap(&with_canvas(), 20));
+    r.helper.set_element_at(Some(spot()));
     let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    s.step(&r.deps).await;
-    assert_eq!(t.elapsed(), Duration::from_millis(300));
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_older_helper_settles_on_whole_reads() {
-    let (a, b) = (desk(), subject_filled());
-    let r = rig(PapSettings {
-        settle_ms: 300,
-        ..text_on()
-    });
-    r.helper.refuse_looks();
-    for (m, seq) in [(&a, 10), (&a, 11), (&a, 12), (&b, 13)] {
-        r.helper.push_pap(snap(m, seq));
-    }
-    let mut s = session();
-    r.model.push(SCROLL, scroll());
-    let t = tokio::time::Instant::now();
-    let st = s.step(&r.deps).await;
+    // Inside the canvas: clicked at the point, as today, with no question.
+    let st = step(&r, &mut s, CLICK, at(400, 500)).await;
+    assert_eq!(st, SessionState::Running, "{:?}", logs(&s));
+    assert_eq!(r.helper.performed().len(), 1);
+    assert!(matches!(
+        &r.helper.performed()[0],
+        ComputerAction::Click { target: Target::Point(p), .. } if (p.x, p.y) == (400.0, 500.0)
+    ));
+    // On a node with a press ("Apply"): converted, nothing clicked.
+    let st = step(&r, &mut s, CLICK, at(60, 65)).await;
     assert_eq!(st, SessionState::Running);
-    assert_eq!(t.elapsed(), Duration::from_millis(400));
-    let reads = r.helper.pap_reads();
-    // One look is tried once; every read after it is a whole one.
-    assert_eq!(reads.iter().filter(|r| !r.keep).count(), 1, "{reads:?}");
-    // The last whole read is the next step's: it reads nothing more.
-    let n = reads.len();
+    let inv = r.helper.invokes();
+    assert_eq!((inv.len(), inv[0].node), (1, Some(6)));
+    assert_eq!(inv[0].action, "press");
+    assert_eq!(r.helper.performed().len(), 1, "no guessed point");
+    // Elsewhere it asks first: on "Body" (no press), on the window itself,
+    // with the right button on "Apply", and a drag out of the canvas.
+    for (tool, args) in [
+        (CLICK, at(300, 300)),
+        (CLICK, at(700, 440)),
+        (CLICK, json!({ "x": 60, "y": 65, "button": "right" })),
+        (
+            DRAG,
+            json!({ "from": { "x": 400, "y": 500 }, "to": { "x": 300, "y": 300 } }),
+        ),
+    ] {
+        let st = step(&r, &mut s, tool, args.clone()).await;
+        let SessionState::WaitingApproval { id, preview } = st else {
+            panic!("{args}: {st:?}");
+        };
+        assert!(
+            preview.contains("outside a drawing area"),
+            "{args}: {preview}"
+        );
+        assert_eq!(r.helper.performed().len(), 1, "{args}: nothing clicked");
+        assert_eq!(r.helper.invokes().len(), 1, "{args}: nothing invoked");
+        s.decline(id);
+    }
+    // After a yes, the click happens where the model said.
+    let st = step(&r, &mut s, CLICK, at(300, 300)).await;
+    let SessionState::WaitingApproval { id, preview } = st else {
+        panic!("{st:?}");
+    };
+    assert!(preview.contains("(300, 300)"), "{preview}");
+    s.approve(id);
+    assert_eq!(s.step(&r.deps).await, SessionState::Running);
+    assert_eq!(r.helper.performed().len(), 2);
+    // A drag that stays inside the canvas needs no yes.
+    let drag = json!({ "from": { "x": 100, "y": 500 }, "to": { "x": 700, "y": 560 } });
+    assert_eq!(step(&r, &mut s, DRAG, drag).await, SessionState::Running);
+    assert_eq!(r.helper.performed().len(), 3, "{:?}", logs(&s));
+}
+
+#[test]
+fn canvas_area_adds_up_across_nodes() {
+    // Two canvases, each a third of the mail window (800x600): together
+    // more than half of it is pixels.
+    let two = |h2: i32| {
+        desk_with(5, |n| {
+            n[1].children.extend([20, 21]);
+            n.push(Node {
+                bounds: rect(0, 0, 800, 200),
+                ..node(20, Role::Canvas, "Page 1")
+            });
+            n.push(Node {
+                bounds: rect(0, 200, 800, h2),
+                ..node(21, Role::Canvas, "Page 2")
+            });
+        })
+    };
+    assert!(is_thin(&two(200), 2, 5), "two thirds");
+    assert!(!is_thin(&two(50), 2, 5), "five twelfths");
+    // Overlapping canvases count their area once.
+    let m = desk_with(5, |n| {
+        n[1].children.extend([20, 21]);
+        n.push(Node {
+            bounds: rect(0, 0, 800, 250),
+            ..node(20, Role::Canvas, "Page")
+        });
+        n.push(Node {
+            bounds: rect(0, 0, 800, 250),
+            ..node(21, Role::Canvas, "Same page")
+        });
+    });
+    assert!(!is_thin(&m, 2, 5), "the same 5/12 twice");
+}
+
+/// `desk()` with a big canvas (20, "Video") over the mail window's lower
+/// part: the tree is rich, but more than half the window is pixels.
+fn big_canvas() -> Mirror {
+    desk_with(5, |n| {
+        n[1].children.push(20);
+        n.push(Node {
+            bounds: rect(0, 100, 800, 400),
+            ..node(20, Role::Canvas, "Video")
+        });
+    })
+}
+
+fn black_at(picture: &[u8], x: u32, y: u32) -> bool {
+    let img = image::load_from_memory(picture).unwrap().to_rgba8();
+    *img.get_pixel(x, y) == Rgba([0, 0, 0, 255])
+}
+
+/// Until each canvas is captured on its own (Task 35), a canvas's pixels
+/// reach the model only when its app has the pixels right.
+/// A rights gate (Task 24) with each of `apps` decided as given: the
+/// pixels right comes from these decided rights.
+fn granted(apps: &[(&str, Rights)]) -> Arc<std::sync::Mutex<PapRights>> {
+    let mut g = PapRights::from_text(None, NeverShow::default());
+    for (app, r) in apps {
+        g.grant(app, *r);
+    }
+    Arc::new(std::sync::Mutex::new(g))
+}
+
+#[tokio::test(start_paused = true)]
+async fn canvas_pixels_go_only_with_the_pixels_right() {
+    // No right: a step thin only because of the canvas sends no picture,
+    // and a picture the model asks for has the canvas blacked out.
+    let r = rig(text_on());
+    r.helper.push_pap(snap(&big_canvas(), 10));
+    let mut s = session();
+    step(&r, &mut s, LOOK, json!({})).await;
     step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
-    assert_eq!(r.helper.pap_reads().len(), n);
+    let calls = r.model.calls();
+    assert!(calls[0].picture.is_none(), "no pixels without the right");
+    let look = calls[1].picture.clone().expect("the look");
+    assert!(black_at(&look, 50, 120), "the canvas is blacked out");
+    assert!(!black_at(&look, 150, 60), "the rest shows");
+    assert_eq!(r.helper.captures(), 1);
+    // With the right: the thin step sends the picture, canvas and all.
+    let mut r = rig(text_on());
+    r.deps.rights = granted(&[(APP, Rights::ALL)]);
+    r.helper.push_pap(snap(&big_canvas(), 10));
+    let mut s = session();
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    let picture = r.model.calls()[0].picture.clone().expect("a picture");
+    assert!(!black_at(&picture, 50, 120), "the canvas shows");
+    // Another app's right is not this one's.
+    let mut r = rig(text_on());
+    let no_pixels = Rights::SEE | Rights::SEE_TEXT | Rights::ACT | Rights::TEACH;
+    r.deps.rights = granted(&[(APP, no_pixels), (NOTES, Rights::ALL)]);
+    r.helper.push_pap(snap(&big_canvas(), 10));
+    let mut s = session();
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    assert!(r.model.calls()[0].picture.is_none());
+}
+
+#[test]
+fn a_point_is_for_one_canvas_that_nothing_hides() {
+    let click = |x: f64, y: f64| ComputerAction::Click {
+        target: Target::Point(Point { x, y }),
+        button: Button::Left,
+        count: 1,
+    };
+    let drag = |a: (f64, f64), b: (f64, f64)| ComputerAction::Drag {
+        from: Point { x: a.0, y: a.1 },
+        to: Point { x: b.0, y: b.1 },
+    };
+    let asks = |m: &Mirror, a: &ComputerAction| {
+        matches!(
+            judge_pap(a, m, &Refs::new(m), &NeverShow::default()),
+            Verdict::AskFirst { .. }
+        )
+    };
+    // A canvas in each window: 20 in the mail window, 33 in Notes (whose
+    // window may carry `bit`).
+    let canvases = |bit: Option<States>| {
+        desk_with(5, |n| {
+            n[1].children.push(20);
+            n.push(Node {
+                bounds: rect(0, 450, 800, 150),
+                ..node(20, Role::Canvas, "Drawing")
+            });
+            n[8].children.push(33);
+            if let Some(b) = bit {
+                n[8].states.insert(b);
+            }
+            n.push(Node {
+                bounds: rect(830, 450, 500, 100),
+                ..node(33, Role::Canvas, "Board")
+            });
+        })
+    };
+    let m = canvases(None);
+    assert!(
+        !asks(&m, &drag((100.0, 500.0), (700.0, 560.0))),
+        "one canvas"
+    );
+    assert!(
+        asks(&m, &drag((400.0, 500.0), (900.0, 500.0))),
+        "from one canvas to another"
+    );
+    assert!(!asks(&m, &click(900.0, 500.0)));
+    // A canvas under a secure or hidden node is no place for a point.
+    for bit in [States::SECURE, States::HIDDEN] {
+        assert!(asks(&canvases(Some(bit)), &click(900.0, 500.0)), "{bit:?}");
+    }
+}
+
+#[test]
+fn a_page_whose_main_part_is_a_blank_leaf_is_thin() {
+    // Every control named, but most of the window is a node the tree can't
+    // show: no name, no value, no action, no children (a drawing area).
+    let page = small_page(vec![
+        Node {
+            bounds: rect(10, 10, 80, 30),
+            ..node(10, Role::Button, "Apply")
+        },
+        Node {
+            bounds: rect(0, 50, 480, 300),
+            ..node(11, Role::GenericContainer, "")
+        },
+    ]);
+    assert!(is_thin(&page, 2, 5));
+    // A small one is fine.
+    let page = small_page(vec![
+        Node {
+            bounds: rect(10, 10, 80, 30),
+            ..node(10, Role::Button, "Apply")
+        },
+        Node {
+            bounds: rect(0, 50, 40, 40),
+            ..node(11, Role::GenericContainer, "")
+        },
+    ]);
+    assert!(!is_thin(&page, 2, 5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_for_another_reason_ends_the_step_as_before() {
+    let r = rig(text_on());
+    r.helper.push_pap(snap(&desk(), 10));
+    r.helper.fail_reads_with(HelperError::Failed(
+        "I can't list the windows right now.".into(),
+    ));
+    let mut s = session();
+    let st = step(&r, &mut s, SCROLL, scroll()).await;
+    assert!(matches!(st, SessionState::GaveUp { .. }), "{st:?}");
+    assert_eq!(r.helper.captures(), 0, "no picture step");
+    assert!(r.model.calls().is_empty());
 }

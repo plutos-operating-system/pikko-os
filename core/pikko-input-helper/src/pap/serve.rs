@@ -2,12 +2,15 @@
 //!
 //! Each answer is self-contained (F5): its string table starts empty, and
 //! its frames' `new_strings` carry every string it uses, so a second reader
-//! (`pikko pap dump`) never disturbs a session's reads.
+//! (`pikko pap dump`) never disturbs a session's reads. On fd 4 (Task 22)
+//! the answers of one stream share a table instead ([`serve_into`]).
 //!
 //! - `since` names a tree the helper still keeps (`Desktop::kept`): one
 //!   diff from it, if it fits one frame.
 //! - Anything else (`None`, an old or unknown seq, a change too big for one
 //!   frame): a snapshot in parts, the first with base_seq 0.
+//!
+//! `PapWait` is answered here too ([`serve_wait`]), from `wait`.
 //!
 //! A read with `keep` false is a pure look (`pikko pap dump`): always a
 //! snapshot, nothing kept, no seqs taken, no ids aged.
@@ -18,6 +21,7 @@
 use pap_schema::{Body, StringTable, encode_frame, encode_parts};
 use pap_tree::{Mirror, diff, fits_in_one_frame};
 use pikko_agent::computer::HelperError;
+use pikko_agent::computer::pap::wire::{MAX_PRESS_WAIT_MS, MAX_WAIT_MS};
 use pikko_agent::computer::pap::{PapRead, PapUpdate};
 
 use super::desktop::{Desktop, View, strings_fit};
@@ -33,6 +37,18 @@ pub fn serve<R: AtspiRead>(
     tree: Option<&mut AtspiTree<R>>,
     view: &View,
     req: &PapRead,
+) -> Result<PapUpdate, HelperError> {
+    serve_into(desktop, tree, view, req, &mut StringTable::default())
+}
+
+/// As [`serve`], the frames of a read that keeps going on from `strings`,
+/// its stream's table: a diff extends it, a snapshot starts it again.
+pub fn serve_into<R: AtspiRead>(
+    desktop: &mut Desktop,
+    tree: Option<&mut AtspiTree<R>>,
+    view: &View,
+    req: &PapRead,
+    strings: &mut StringTable,
 ) -> Result<PapUpdate, HelperError> {
     crate::pikko::atspi::take_wrapped_passwords();
     let built = if req.keep {
@@ -71,11 +87,14 @@ pub fn serve<R: AtspiRead>(
         return Err(HelperError::Failed(CANT_READ.into()));
     }
     let frames = if req.keep {
-        frames(desktop, req.since, built.mirror)
+        frames(desktop, req.since, built.mirror, strings)
     } else {
         look_frames(built.mirror)
     };
-    Ok(PapUpdate { frames })
+    Ok(PapUpdate {
+        frames,
+        lasting: false,
+    })
 }
 
 /// `m` as a snapshot in parts for a reader that keeps nothing (a pure look,
@@ -87,12 +106,17 @@ pub fn look_frames(m: Mirror) -> Vec<Vec<u8>> {
     encode_parts(1, &parts)
 }
 
-/// `m` as frames for a reader at `since` (see the module docs); `m` is kept.
-pub fn frames(desktop: &mut Desktop, since: Option<u64>, m: Mirror) -> Vec<Vec<u8>> {
-    let mut strings = StringTable::default();
+/// `m` as frames for a reader at `since` (see the module docs) whose strings
+/// are `strings`; `m` is kept.
+pub fn frames(
+    desktop: &mut Desktop,
+    since: Option<u64>,
+    m: Mirror,
+    strings: &mut StringTable,
+) -> Vec<Vec<u8>> {
     if let Some(base) = since {
         let d = desktop.kept(base).and_then(|old| {
-            let d = diff(old, &m, &mut strings);
+            let d = diff(old, &m, strings);
             fits_in_one_frame(old, &m, &d).then_some(d)
         });
         if let Some(d) = d {
@@ -102,10 +126,38 @@ pub fn frames(desktop: &mut Desktop, since: Option<u64>, m: Mirror) -> Vec<Vec<u
             return vec![frame];
         }
     }
-    let parts = m.to_snapshot(&mut strings);
+    let parts = m.to_snapshot(strings);
     let first = desktop.take_seqs(parts.len());
     let frames = encode_parts(first, &parts);
     let last = first.wrapping_add(parts.len().saturating_sub(1) as u64);
     desktop.keep(last, m);
     frames
+}
+
+/// `PapWait` (Task 28): waits for `cond` on the apps' own trees for at most
+/// `timeout` (never past [`MAX_WAIT_MS`], or [`MAX_PRESS_WAIT_MS`] for the
+/// student's press), watched by `watch`, and answers
+/// once. A condition it can't watch is refused before it waits
+/// (`wait::prepare`).
+pub async fn serve_wait(
+    desktop: &std::sync::Mutex<Desktop>,
+    native: &super::sources::SharedSources,
+    cond: &str,
+    timeout: std::time::Duration,
+    watch: &dyn super::wait::WaitWatch,
+    limits: &super::wait::WaitLimits,
+) -> Result<pap_tree::WaitOutcome, HelperError> {
+    let cond = {
+        let d = desktop.lock().unwrap_or_else(|e| e.into_inner());
+        super::wait::prepare(&d, cond)?
+    };
+    // A wait for the student's own press waits for a person (Task 29 fix
+    // round 1): its own, longer cap.
+    let cap = if cond.waits_for_the_student() {
+        MAX_PRESS_WAIT_MS
+    } else {
+        MAX_WAIT_MS
+    };
+    let most = std::time::Duration::from_millis(u64::from(cap));
+    super::wait::wait(desktop, native, cond, timeout.min(most), watch, limits).await
 }

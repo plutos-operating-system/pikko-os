@@ -1,4 +1,6 @@
 // The shutter for photo and video. A real button: Space and Enter both press it.
+// As drawn (PvCamera), it is a round white button on the dark strip; its words
+// are kept for screen readers and the tests, and shown only as the label.
 import { useState } from "preact/hooks";
 import { appCall } from "../../lib/appbridge";
 import { type CamState, words } from "./types";
@@ -37,13 +39,13 @@ export function Controls({ mode, state, ready, onSaved, onError }: Props) {
     <div class="cam-row">
       <button
         type="button"
-        class={`cam-shutter${recording ? " cam-rec" : ""}`}
+        class={`cam-shutter cam-round${recording ? " cam-rec" : ""}`}
         onClick={press}
         disabled={!ready || busy}
         aria-label={label}
         aria-pressed={mode === "video" ? recording : undefined}
       >
-        {label}
+        <span class="sr-only">{label}</span>
       </button>
       {recording ? (
         <span class="cam-time" role="timer" aria-label="Recording time">

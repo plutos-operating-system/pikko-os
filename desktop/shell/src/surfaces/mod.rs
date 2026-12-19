@@ -13,4 +13,6 @@ pub mod menubar;
 pub mod osd;
 pub mod overview;
 pub mod panel;
+pub mod ringing;
 pub mod shotbar;
+pub mod teach;

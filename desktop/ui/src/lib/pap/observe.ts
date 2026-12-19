@@ -1,6 +1,7 @@
 // The provider: while observed, it sends one snapshot, then per animation
 // frame a diff of what changed (a MutationObserver plus input, focus, scroll
-// and selection events mark the tree dirty), split into consecutive diff
+// and selection events mark the tree dirty; so does the page's frame, if it has
+// one, being shown, hidden or resized), split into consecutive diff
 // frames when it is big; a snapshot is sent only when observation starts or
 // the host asks for one. Text values change through text_delta frames, never
 // by resending the value. While not observed it listens to nothing and
@@ -10,6 +11,7 @@
 // a time, in order, each at most once.
 import { Invoker } from "./actions";
 import { TreeBuilder, type FullNode, type Tree } from "./nodes";
+import { Settle } from "./settle";
 import { deltaFrames, fitTree, longLimit, splitDiff, splitSnapshot, wire, type OutFrame } from "./parts";
 import { jsonStringBytes, textDelta } from "./text";
 import {
@@ -22,7 +24,7 @@ import {
   type PapPageResult,
   type PapValueJson,
 } from "./types";
-import { onVerbRegistered, verbDescriptors } from "./verbs";
+import { onVerbsChanged, verbDescriptors } from "./verbs";
 
 export interface ProviderOptions {
   /** Takes each frame, in order (the host's carrier). */
@@ -44,11 +46,16 @@ export interface Provider {
   /** Stops for good (the page is going away). */
   stop(): void;
   /** The host says whether anyone observes the surface. On: a snapshot, then
-   * diffs. Off: nothing is built, and ids start afresh next time. */
+   * diffs. Off: nothing is built. Each element keeps its id for the life of
+   * the page, observed or not (spec, Node), so an invoke resolved just
+   * before a re-observe still reaches the element it was meant for. */
   observed(on: boolean): void;
   /** Sends a fresh snapshot (a resync), if observed. */
   snapshot(): void;
-  /** The app is busy (a load, a save) or idle again. */
+  /** The page is busy (a save, an export) or done with it: each true
+   * needs its false. Calls to the host in flight, a page still loading and
+   * an `aria-busy` root count as busy too (settle.ts); idle is sent after
+   * the last of them ends. */
   settle(busy: boolean): void;
   /** Runs an action the host sends: a standard verb on a node, or an app
    * verb (verbs.ts). A late invoke never runs (`refused`, "late"); the reply
@@ -78,12 +85,12 @@ class WebProvider implements Provider {
   private seq = 0;
   private on = false;
   private stopped = false;
-  private busy = false;
   private last: Tree | null = null;
   private due = false;
   private raf = 0;
   private timer = 0;
   private mo: MutationObserver | null = null;
+  private ro: ResizeObserver | null = null;
   private unverbs: (() => void) | null = null;
   /** Verbs registered since the host last got the descriptors. */
   private newVerbs: ActionDescriptorJson[] = [];
@@ -93,12 +100,16 @@ class WebProvider implements Provider {
   private readonly maxBytes: number;
   private readonly maxNodes: number;
   private readonly viewportRows: number;
+  private readonly busy: Settle;
 
   constructor(private readonly opts: ProviderOptions) {
     this.root = opts.root ?? document.body;
     this.maxBytes = clamp(opts.maxPartBytes ?? MAX_PART_BYTES, 8 * 1024, MAX_PART_BYTES);
     this.maxNodes = clamp(opts.maxPartNodes ?? MAX_PART_NODES, 1, MAX_PART_NODES);
     this.viewportRows = Math.max(0, opts.viewportRows ?? VIEWPORT_ROWS);
+    this.busy = new Settle(this.root, (busy) => {
+      if (this.on) this.emit({ kind: "settle", busy });
+    });
     this.invoker = new Invoker({
       element: (id) => this.element(id),
       seq: () => this.seq,
@@ -124,12 +135,13 @@ class WebProvider implements Provider {
     if (on) {
       this.listen();
       this.snapshot();
-      if (this.busy) this.emit({ kind: "settle", busy: true });
+      // Busy, if it is, after the snapshot.
+      this.busy.watch(true);
     } else {
+      this.busy.watch(false);
       this.unlisten();
       this.cancel();
       this.last = null;
-      this.builder.forgetAll();
     }
   }
 
@@ -157,8 +169,7 @@ class WebProvider implements Provider {
 
   settle(busy: boolean) {
     if (this.stopped) return;
-    this.busy = busy;
-    if (this.on) this.emit({ kind: "settle", busy });
+    this.busy.say(busy);
   }
 
   stop() {
@@ -200,16 +211,35 @@ class WebProvider implements Provider {
     const doc = this.root.ownerDocument;
     for (const e of EVENTS) doc.addEventListener(e, this.schedule, { capture: true, passive: true });
     window.addEventListener("resize", this.schedule, { passive: true });
+    this.observeFrame();
     this.newVerbs = [];
-    this.unverbs = onVerbRegistered((d) => {
-      this.newVerbs.push(d);
+    this.unverbs = onVerbsChanged((d) => {
+      if (d) this.newVerbs.push(d);
       this.schedule();
     });
+  }
+
+  /** A page in a frame (an Office tab) is told nothing when the frame is
+   * hidden or shown: no event, no resize. The frame's own page sees it, so its
+   * observer is used. The diff goes at once, not on the next animation frame
+   * (a hidden page may get none): until it does, the host has this page's
+   * nodes where another page now shows. */
+  private observeFrame() {
+    const frame = window.frameElement;
+    const Observer = frame?.ownerDocument.defaultView?.ResizeObserver;
+    if (!frame || !Observer) return;
+    this.ro = new Observer(() => {
+      // Taken out of its page (the tab closed): there is no page to read.
+      if (frame.isConnected) this.flush();
+    });
+    this.ro.observe(frame);
   }
 
   private unlisten() {
     this.mo?.disconnect();
     this.mo = null;
+    this.ro?.disconnect();
+    this.ro = null;
     const doc = this.root.ownerDocument;
     for (const e of EVENTS) doc.removeEventListener(e, this.schedule, { capture: true });
     window.removeEventListener("resize", this.schedule);

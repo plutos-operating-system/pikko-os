@@ -18,8 +18,9 @@ use crate::toplevel::Toplevel;
 pub const HIDE_AFTER: Duration = Duration::from_secs(120);
 
 /// The apps tracked, by Wayland app id, which is also their D-Bus name.
-pub const APPS: [&str; 5] = [
+pub const APPS: [&str; 6] = [
     "org.pikkoos.Calculator",
+    "org.pikkoos.Clock",
     "org.pikkoos.Notes",
     "org.pikkoos.Files",
     "org.pikkoos.Viewer",

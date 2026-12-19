@@ -1,7 +1,8 @@
 //! Ask without unlocking: the words typed on the lock page go to agentd, which
-//! decides what a locked screen may do (a few music controls, nothing in the
-//! cloud, no approval cards). The lock only passes the words and shows one of
-//! three cards back ([`crate::cards::lock_card`]).
+//! decides what a locked screen may do (a few music controls, setting and
+//! stopping alarms and timers, nothing in the cloud, no approval cards). The
+//! lock only passes the words and shows one of three cards back
+//! ([`crate::cards::lock_card`]).
 
 use std::path::PathBuf;
 

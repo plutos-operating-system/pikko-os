@@ -10,6 +10,10 @@
 //! the policy says never or the session is locked already). Any input
 //! while the screens are off brings them back and cancels the lock.
 //!
+//! When an alarm or a timer rings ([`ring`]) the screens come on too, but never to an open
+//! computer that would have been locked: the lock covers it first. From there they go off at
+//! their usual time.
+//!
 //! Policy: GSettings `idle-screen-off-battery` (300 s), `idle-screen-off-power`
 //! (600 s), `idle-lock-after-off` (60 s); 0 means never.
 //!
@@ -193,6 +197,11 @@ pub fn resumed() {
     });
 }
 
+/// Something began to ring: dark screens come on.
+pub fn ring() {
+    with(|i| i.light(IdleInput::Ring));
+}
+
 /// Presenting (`HoldReason::Presenting`) came on or went.
 pub fn set_presenting(on: bool) {
     with(|i| {
@@ -303,7 +312,46 @@ impl Idle {
                     self.tick_gen += 1;
                     lockmgr::request_lock();
                 }
+                IdleAction::CoverFirst => {
+                    self.tick_gen += 1;
+                    lockmgr::request_lock();
+                    self.wait_for_cover();
+                }
             }
+        }
+    }
+
+    /// Says `Covered` as soon as the lock covers the screens, however long it takes to start, or
+    /// at once in a session that can't be locked. Until then a key turns them on, as ever.
+    fn wait_for_cover(&self) {
+        let generation = self.tick_gen;
+        let (mut covered, changes) = lockmgr::subscribe_covered();
+        glib::MainContext::default().spawn_local(async move {
+            if !covered && lockmgr::may_lock().await {
+                while !covered {
+                    let Ok(now) = changes.recv().await else {
+                        return;
+                    };
+                    covered = now;
+                }
+            }
+            with(|i| {
+                if i.tick_gen == generation {
+                    i.light(IdleInput::Covered);
+                }
+            });
+        });
+    }
+
+    /// Tells the machine something that may turn the screens on without any input. The time until
+    /// they go off counts from then: the compositor counts from the last input, and reported that
+    /// one already.
+    fn light(&mut self, input: IdleInput) {
+        let dark = self.off;
+        self.feed(input);
+        if dark && !self.off {
+            self.registered = None;
+            self.register();
         }
     }
 

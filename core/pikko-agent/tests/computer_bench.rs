@@ -407,6 +407,44 @@ async fn pap_path_logs_diff_bytes() {
 // ---- more ------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
+async fn a_step_that_ends_the_session_on_an_error_keeps_its_line() {
+    // Task 8's list-150 runs ended on a failed read and lost their step
+    // lines; any helper error after the model call ends the session the
+    // same way.
+    let r = rig(true);
+    r.helper.push_pap(snap(&desk(), 10));
+    r.helper.fail_next_perform(HelperError::Unreachable);
+    let mut s = session();
+    // A click on the label, which has no press: the helper clicks it.
+    let st = step(&r, &mut s, CLICK, json!({ "element": "#7" })).await;
+    assert!(matches!(st, SessionState::GaveUp { .. }), "{st:?}");
+    let got = steps(&r.log);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["step"], 1);
+    assert_eq!(got[0]["path"], "pap");
+    assert!(got[0]["read_ms"].as_f64().unwrap() >= 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_picture_step_for_a_window_too_slow_to_read_is_the_pap_paths() {
+    let r = rig(true);
+    // The practice window, hidden whole: it wasn't read in time.
+    let slow = desk_with(|n| {
+        n[1].children.clear();
+        n[1].name = "window that didn't answer".into();
+        n[1].states = States::HIDDEN;
+    });
+    r.helper.push_pap(snap(&slow, 10));
+    let mut s = session();
+    step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
+    let got = steps(&r.log);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["path"], "pap", "a PAP run's step, with a picture");
+    assert_eq!(got[0]["picture"], true);
+    assert!(!r.model.calls()[0].by_turns, "today's step");
+}
+
+#[tokio::test(start_paused = true)]
 async fn prompt_tokens_come_from_the_models_usage() {
     let r = rig(true);
     r.helper.push_pap(snap(&desk(), 10));
@@ -439,10 +477,17 @@ async fn fallbacks_are_logged_on_the_pap_path() {
     step(&r, &mut s, ACT, json!({ "node": "#6", "action": "press" })).await;
     // A press it did.
     step(&r, &mut s, ACT, json!({ "node": "#6", "action": "press" })).await;
-    // A click at a point on a node: the model guessed a point.
+    // A click at a point on a node: the model guessed a point. A point
+    // outside a canvas asks first (Task 34); the step that asked has no
+    // fallback, and its tail after the yes has the guess.
     r.helper
         .set_element_at(Some(element("e7", "AXStaticText", "Plain label")));
-    step(&r, &mut s, CLICK, json!({ "x": 50, "y": 100 })).await;
+    let st = step(&r, &mut s, CLICK, json!({ "x": 50, "y": 100 })).await;
+    let SessionState::WaitingApproval { id, .. } = st else {
+        panic!("{st:?}");
+    };
+    s.approve(id);
+    s.step(&r.deps).await;
     // A click on a node with no press: the helper clicks its centre.
     step(&r, &mut s, CLICK, json!({ "element": "#7" })).await;
     let got: Vec<Value> = steps(&r.log)
@@ -453,6 +498,7 @@ async fn fallbacks_are_logged_on_the_pap_path() {
         got,
         vec![
             json!("shortcut"),
+            Value::Null,
             Value::Null,
             json!("guessed_point"),
             json!("point")
@@ -568,31 +614,28 @@ fn jsonl_sink_appends_one_line_per_step_and_is_private() {
     JsonlSink(dir.path().join("no/such/dir/b.jsonl")).step(&t);
 }
 
-/// The settle's reads are timed on their own (they were the next step's
-/// read before): how many, how long, and how often the screen changed.
+/// The settle is one wait in the helper (Task 29): one call, timed on its
+/// own; agentd sees no changes, so it counts none.
 #[tokio::test(start_paused = true)]
-async fn the_settles_reads_and_changes_are_logged() {
+async fn the_settles_wait_is_logged() {
     let mut r = rig(true);
     r.deps.pap = PapSettings {
         settle_ms: 300,
         ..r.deps.pap.clone()
     };
-    let (a, b) = (desk(), desk_with(|n| n[1].name = "Changed".into()));
-    r.helper.push_pap(snap(&a, 10));
-    for m in [&a, &a, &b] {
-        r.helper.push_pap_look(snap(m, 1));
-    }
+    r.helper.push_pap(snap(&desk(), 10));
     let mut s = session();
     step(&r, &mut s, SCROLL, scroll()).await;
     step(&r, &mut s, DONE, json!({ "summary": "ok" })).await;
     let got = steps(&r.log);
-    // 0 to 400 ms, every 50 ms; the change at 100 ms starts the wait again.
-    assert_eq!(got[0]["settle_reads"], 9, "{:?}", got[0]);
-    assert_eq!(got[0]["settle_changes"], 1, "{:?}", got[0]);
+    assert_eq!(got[0]["settle_reads"], 1, "{:?}", got[0]);
+    assert_eq!(got[0]["settle_changes"], 0, "{:?}", got[0]);
     assert!(got[0]["settle_read_ms"].as_f64().unwrap() >= 0.0);
+    assert_eq!(r.helper.pap_waits().len(), 1);
     // The next step reads the whole desktop again: its own read.
     let reads = r.helper.pap_reads();
-    assert!(reads[10].keep, "{reads:?}");
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(reads[1].keep, "{reads:?}");
     // A step that did nothing on screen has no settle.
     assert_eq!(got[1]["settle_reads"], 0, "{:?}", got[1]);
     assert_eq!(got[1]["settle_changes"], 0);

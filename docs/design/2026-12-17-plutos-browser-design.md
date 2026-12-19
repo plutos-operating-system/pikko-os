@@ -2,7 +2,7 @@
 
 Status: **approved by the founder, 17 December 2026, with every recommendation in the decisions table (D1-D7 and the change to Task 44).** · 17 December 2026
 Builds on: the PAP spec (`2026-12-15-plutos-agent-protocol.md`), its plan
-(`docs/superpowers/plans/2026-12-15-plutos-agent-protocol.md`), and the
+(`docs/plans/2026-12-15-plutos-agent-protocol.md`), and the
 approved design for other people's web apps (`2026-12-17-pap-for-web-apps.md`,
 branch `pap-web-outside`). This design keeps that one's trust rules
 (sections 6.1-6.7). It replaces that design's route: the Firefox add-on, its

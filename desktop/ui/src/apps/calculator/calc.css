@@ -1,7 +1,13 @@
-/* The Calculator, in a 380 x 600 window (board: AppCalculator). Dark ground behind,
-   light text, blue for "=" and the operators, green for the scientific keys.
-   Inter Display for the numbers, Inter for the interface, IBM Plex Mono for labels.
-   All type is in rem so the text scale applies. */
+/* The Calculator, in a 380 x 600 window, white (board: PvCalculator; the
+   frame draws the page --page and the text --ink, startApp's look "light").
+   Keys sit on --soft-fill with 12px corners: digits and the editing keys
+   (backspace, brackets) in ink, the operators, AC and % in --brand at 600,
+   and "=" the one --brand key with white text. The sum above the answer is
+   --quiet; the answer is Inter Display at 600. A chosen tab is
+   --chosen-fill. Inter Display for the numbers, Inter for the interface.
+   All type is in rem so the text scale applies.
+   In high contrast (hc.css) --hairline turns ink, so every key, field and
+   the tab track gets an ink edge, and --quiet deepens. */
 
 .calc {
   flex: 1;
@@ -9,11 +15,9 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
-  --soft: var(--quiet-on-dark);
-  --key: rgba(255, 255, 255, 0.09);
-  --key-hover: rgba(255, 255, 255, 0.16);
-  --line: rgba(255, 255, 255, 0.16);
+  padding: 12px 16px 16px;
+  /* A key under the pointer: the soft fill a shade deeper. */
+  --key-hover: color-mix(in srgb, var(--ink) 6%, var(--soft-fill));
 }
 
 /* ---------------------------------------------------------- tabs */
@@ -22,9 +26,14 @@
   display: flex;
   gap: 4px;
   padding: 3px;
+  border: 1px solid transparent;
   border-radius: 12px;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--soft-fill);
   flex: none;
+}
+[data-hc] .segmented {
+  background: var(--page);
+  border-color: var(--hairline);
 }
 .seg {
   flex: 1;
@@ -33,7 +42,7 @@
   border-radius: 10px;
   padding: 6px 8px;
   background: transparent;
-  color: var(--soft);
+  color: var(--quiet);
   font-family: var(--font-ui);
   font-size: var(--fs-body);
   font-weight: var(--fw-medium);
@@ -43,11 +52,13 @@
   white-space: nowrap;
 }
 .seg:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--key-hover);
+  color: var(--ink);
 }
 .seg[aria-checked="true"] {
-  background: rgba(255, 255, 255, 0.16);
-  color: var(--on-dark);
+  background: var(--chosen-fill);
+  color: var(--ink);
+  font-weight: var(--fw-semibold);
 }
 
 /* -------------------------------------------------------- display */
@@ -56,9 +67,8 @@
   position: relative;
   flex: none;
   height: 112px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.06);
-  padding: 10px 14px 10px;
+  /* The drawing has no box: the sum and the answer stand on the page. */
+  padding: 10px 6px 10px;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -73,7 +83,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--brand-on-dark);
+  color: var(--brand);
   font-family: var(--font-ui);
   font-size: var(--fs-caption);
   font-weight: var(--fw-medium);
@@ -81,9 +91,19 @@
   letter-spacing: var(--ls-caption);
   cursor: pointer;
 }
-.hist-btn:hover,
+.hist-btn:hover {
+  background: var(--soft-fill);
+}
 .hist-btn[aria-expanded="true"] {
-  background: color-mix(in srgb, var(--brand-on-dark) 14%, transparent);
+  background: var(--chosen-fill);
+}
+/* High contrast: blue on the chosen fill is 6.1:1, so it opens with an ink
+   edge on the page instead. */
+[data-hc] .hist-btn:hover,
+[data-hc] .hist-btn[aria-expanded="true"],
+[data-hc] .link:hover {
+  background: var(--page);
+  box-shadow: inset 0 0 0 1px var(--hairline);
 }
 .worked {
   min-height: 1.125rem;
@@ -94,7 +114,7 @@
   line-height: var(--lh-footnote);
   letter-spacing: var(--ls-footnote);
   font-variant-numeric: tabular-nums;
-  color: var(--soft);
+  color: var(--quiet);
   white-space: nowrap;
   overflow: hidden;
 }
@@ -107,7 +127,7 @@
   font-family: var(--font-ui-display);
   font-weight: var(--fw-semibold);
   font-variant-numeric: tabular-nums;
-  color: var(--on-dark);
+  color: var(--ink);
   -webkit-user-select: none;
   user-select: none;
 }
@@ -151,14 +171,14 @@
 }
 .key {
   min-height: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid transparent;
   border-radius: 12px;
-  background: var(--key);
-  color: var(--on-dark);
+  background: var(--soft-fill);
+  color: var(--ink);
   font-family: var(--font-ui-display);
   font-variant-numeric: tabular-nums;
   font-size: var(--fs-title);
-  font-weight: var(--fw-medium);
+  font-weight: var(--fw-regular);
   line-height: var(--lh-title);
   letter-spacing: 0; /* Inter Display is already drawn tight */
   cursor: pointer;
@@ -170,41 +190,53 @@
 .key:active {
   transform: scale(0.97);
 }
+/* High contrast: blue on the soft fill is 6.5:1, under hc's 7:1, so keys
+   stand on the page with an ink edge (blue on white is 7.1:1); under the
+   pointer the edge doubles. */
+[data-hc] .key:not(.eq) {
+  background: var(--page);
+  border-color: var(--hairline);
+}
+[data-hc] .key:not(.eq):hover {
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
 .key.fn {
-  background: rgba(255, 255, 255, 0.15);
+  color: var(--brand);
+  font-weight: var(--fw-semibold);
   font-family: var(--font-ui);
   font-size: var(--fs-headline);
   line-height: var(--lh-headline);
   letter-spacing: var(--ls-headline);
 }
 .key.op {
-  background: color-mix(in srgb, var(--brand-on-dark) 22%, transparent);
-  color: var(--brand-on-dark);
+  color: var(--brand);
+  font-weight: var(--fw-semibold);
   font-size: var(--fs-title);
   line-height: var(--lh-title);
   letter-spacing: 0; /* Inter Display is already drawn tight */
 }
+/* The scientific keys are words and signs the drawing does not show: ink on
+   the same soft keys, so blue stays for the four operators, AC and %. */
 .key.sci {
-  background: color-mix(in srgb, var(--brand-on-dark) 13%, transparent);
-  color: #BFE3F3;
+  color: var(--ink);
   font-family: var(--font-ui);
   font-size: var(--fs-body);
   font-weight: var(--fw-medium);
   line-height: var(--lh-body);
   letter-spacing: var(--ls-body);
-  border-radius: 10px;
 }
 .key.eq {
   grid-column: 1 / -1;
-  background: var(--brand-on-dark);
-  border-color: var(--brand-on-dark);
-  color: var(--ink);
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--page);
+  font-weight: var(--fw-semibold);
   font-size: var(--fs-large-title);
   line-height: var(--lh-large-title);
   letter-spacing: 0; /* Inter Display is already drawn tight */
 }
 .key.eq:hover {
-  background: color-mix(in srgb, var(--brand-on-dark) 88%, white);
+  background: color-mix(in srgb, var(--brand) 88%, var(--ink));
 }
 
 /* -------------------------------------------------------- history */
@@ -229,7 +261,7 @@
   letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
   text-transform: uppercase;
-  color: var(--soft);
+  color: var(--quiet);
 }
 .link {
   min-height: 36px;
@@ -237,7 +269,7 @@
   border: 0;
   border-radius: 8px;
   background: transparent;
-  color: var(--brand-on-dark);
+  color: var(--brand);
   font-family: var(--font-ui);
   font-size: var(--fs-footnote);
   font-weight: var(--fw-medium);
@@ -246,7 +278,7 @@
   cursor: pointer;
 }
 .link:hover {
-  background: color-mix(in srgb, var(--brand-on-dark) 14%, transparent);
+  background: var(--soft-fill);
 }
 .hist-list {
   flex: 1;
@@ -265,11 +297,11 @@
   border-radius: 10px;
   background: transparent;
   text-align: right;
-  color: var(--on-dark);
+  color: var(--ink);
   cursor: pointer;
 }
 .hrow:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: var(--soft-fill);
 }
 .h-expr {
   display: block;
@@ -279,7 +311,7 @@
   line-height: var(--lh-footnote);
   letter-spacing: var(--ls-footnote);
   font-variant-numeric: tabular-nums;
-  color: var(--soft);
+  color: var(--quiet);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -296,7 +328,7 @@
 .empty {
   margin: 0;
   padding: 18px 10px;
-  color: var(--soft);
+  color: var(--quiet);
   font-family: var(--font-ui);
   font-size: var(--fs-body);
   font-weight: var(--fw-regular);
@@ -310,9 +342,7 @@
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 14px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.06);
+  padding: 6px 0 0;
 }
 .field {
   display: flex;
@@ -328,9 +358,9 @@
 .convert select {
   height: 44px;
   border-radius: 10px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--on-dark);
+  border: 1px solid var(--hairline);
+  background: var(--soft-fill);
+  color: var(--ink);
   padding: 0 12px;
   width: 100%;
 }
@@ -342,13 +372,19 @@
   line-height: var(--lh-title);
   letter-spacing: 0; /* Inter Display is already drawn tight */
 }
+/* The answer the converter worked out: blue, as the operators. */
 .num-in.out {
-  background: color-mix(in srgb, var(--brand-on-dark) 16%, transparent);
-  color: var(--brand-on-dark);
+  color: var(--brand);
+}
+/* High contrast: fields on the page, so the blue answer is 7.1:1. */
+[data-hc] .num-in,
+[data-hc] .convert select,
+[data-hc] .swap {
+  background: var(--page);
 }
 .convert select {
-  /* Without this the engine draws a white box under the light text. */
-  color-scheme: dark;
+  /* The engine's own arrow and list in its light colours, on the light page. */
+  color-scheme: light;
   font-family: var(--font-ui);
   font-size: var(--fs-body);
   font-weight: var(--fw-regular);
@@ -356,17 +392,17 @@
   letter-spacing: var(--ls-body);
 }
 .convert select option {
-  background: var(--ground);
-  color: var(--on-dark);
+  background: var(--page);
+  color: var(--ink);
 }
 .swap {
   align-self: center;
   width: 44px;
   height: 36px;
   border-radius: 10px;
-  border: 1px solid var(--line);
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--on-dark);
+  border: 1px solid var(--hairline);
+  background: var(--soft-fill);
+  color: var(--ink);
   font-size: var(--fs-headline);
   line-height: var(--lh-headline);
   letter-spacing: var(--ls-headline);
@@ -375,19 +411,39 @@
 .swap:hover {
   background: var(--key-hover);
 }
+/* On light, "needs you" is a dot beside the words, never the words' colour. */
 .conv-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin: 0;
-  color: var(--needs-you-on-dark);
+  color: var(--ink);
   font-family: var(--font-ui);
   font-size: var(--fs-footnote);
   font-weight: var(--fw-regular);
   line-height: var(--lh-footnote);
   letter-spacing: var(--ls-footnote);
 }
+.conv-error::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--needs-you);
+}
 .convert input:focus-visible,
 .convert select:focus-visible {
   outline: var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* Forced colours: the chosen tab keeps an edge in the system colours. */
+@media (forced-colors: active) {
+  .seg[aria-checked="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /* The field the Ctrl+C copy goes through: never seen. */

@@ -8,6 +8,10 @@
 import type { AppCall } from "../gen/apps/AppCall";
 import type { AppEnvelope } from "../gen/apps/AppEnvelope";
 import type { CalcState } from "../gen/apps/CalcState";
+import type { ClockAlarm } from "../gen/apps/ClockAlarm";
+import type { ClockFound } from "../gen/apps/ClockFound";
+import type { ClockTimer } from "../gen/apps/ClockTimer";
+import type { ClockView } from "../gen/apps/ClockView";
 import type { ConvCategory } from "../gen/apps/ConvCategory";
 import type { HistoryRow } from "../gen/apps/HistoryRow";
 import type { JobEnd } from "../gen/apps/JobEnd";
@@ -16,6 +20,7 @@ import type { NotesSummary } from "../gen/apps/NotesSummary";
 import type { Recovered } from "../gen/apps/Recovered";
 import type { UnitGroup } from "../gen/apps/UnitGroup";
 import type { ZipView } from "../gen/apps/ZipView";
+import { DAYS, readTime, timeText } from "../apps/clock/entry";
 import { cellRef } from "../apps/sheets/types";
 
 export interface MockNote {
@@ -92,6 +97,16 @@ export interface MockFs {
   made?: Record<number, string>;
 }
 
+/** Clock: what the host has. Every `clock_*` call works on it, when set. A change is told with a
+ * `clock` event after the call's answer, or before it when `delays` holds the answer back. */
+export interface MockClock {
+  view: ClockView;
+  /** What `clock_find_city` finds, by the beginning of a name. */
+  places: ClockFound[];
+  /** Whether the ringer is there again after `clock_try_again`, as it is unless this is false. */
+  back?: boolean;
+}
+
 export interface MockApp {
   /** Notes: the files the host has (see answer(), the notes_* calls). */
   notes: MockNote[];
@@ -122,6 +137,8 @@ export interface MockApp {
   made: string[];
   /** Files: the folders and files the host has, when set. */
   fs: MockFs | null;
+  /** Clock: the alarms, timers, stopwatch and cities the host has, when set. */
+  clock: MockClock | null;
   clear(): void;
 }
 
@@ -271,6 +288,7 @@ const mock: MockApp = {
   book: null,
   made: [],
   fs: null,
+  clock: null,
   clear() {
     mock.calls.length = 0;
     mock.tabs.length = 0;
@@ -405,6 +423,8 @@ function entryOf(it: MockItem) {
   return { token: it.token, name: it.name, kind, size: it.is_dir ? 0 : 1200, modified: 1_700_000_000, is_dir: it.is_dir, hidden: it.name.startsWith("."), link_outside: false };
 }
 
+const PLACE_KINDS = ["home", "desktop", "documents", "downloads", "pictures", "music", "videos", "recent", "bin"];
+
 /** The Files calls, answered from `mock.fs` (null: not a Files call). */
 function answerFs(fs: MockFs, body: AppCall): { ok: unknown } | null {
   const crumbs = (token: string) => {
@@ -429,7 +449,8 @@ function answerFs(fs: MockFs, body: AppCall): { ok: unknown } | null {
   };
   switch (body.call) {
     case "files_places":
-      return { ok: fs.places.map((p) => ({ ...p, kind: p.id === "home" ? "home" : "documents" })) };
+      // As the host does, a place's kind is its id (the side bar draws its picture by it).
+      return { ok: fs.places.map((p) => ({ ...p, kind: PLACE_KINDS.includes(p.id) ? p.id : "documents" })) };
     case "files_drives":
       return { ok: fs.drives ?? [] };
     case "files_bin_list":
@@ -519,6 +540,171 @@ function answerFs(fs: MockFs, body: AppCall): { ok: unknown } | null {
   return null;
 }
 
+/** The calls that need the ringer. */
+const RINGER = /^clock_(say|hear|put_back|set_alarm|switch_alarm|delete_alarm|(start|pause|resume|stop)_timer)$/;
+const NO_RINGER = "Alarms aren't working right now.";
+const NOT_THERE = "That one isn't there any more.";
+const NOT_CLEAR = "I didn't get that. Try “Wake me at 8 tomorrow” or “10 minutes for rice”.";
+const NEXT = "Next alarm in 9 hours 12 minutes. Keep the lid open.";
+/** As the host says them (desktop/apps-core/src/clock/stopwatch.rs, kept.rs). */
+const TOO_MANY_LAPS = "That's 99 laps, the most Clock can keep.";
+const TOO_MANY_CITIES = "That's 30 cities, the most Clock can keep. Remove one first.";
+
+/** When `view` was last brought up to now. */
+let clockAt: number | null = null;
+/** The last alarm or timer that was taken away: the only one that can be put back. */
+let taken: ClockAlarm | ClockTimer | null = null;
+// A message comes after the promise the call is answered with, also while a test has the timers stand.
+const clockChanged = new MessageChannel();
+clockChanged.port1.onmessage = () => window.__pikko?.onEvent(JSON.stringify({ event: "clock", data: mock.clock?.view }));
+
+function clockTime({ h12 }: ClockView, minutes: number): string {
+  const at = minutes % (24 * 60);
+  return timeText(at, h12) + (h12 ? (at >= 12 * 60 ? " PM" : " AM") : "");
+}
+
+function daysText(days: number): string {
+  if (days === 0b111_1111) return "Every day";
+  if (days === 0b001_1111) return "Weekdays";
+  return DAYS.filter((_, i) => days & (1 << i)).join(" and ");
+}
+
+function answerClock({ view, places, back }: MockClock, body: AppCall): { ok: unknown } | null {
+  if (!body.call.startsWith("clock_")) return null;
+  if (view.ringer !== "here" && RINGER.test(body.call)) throw new HostErr(NO_RINGER);
+  const now = Date.now();
+  const passed = Math.max(0, now - (clockAt ?? now));
+  clockAt = now;
+  for (const t of view.timers) if (!t.paused) t.left_ms = Math.max(0, t.left_ms - passed);
+  if (view.stopwatch.runs) view.stopwatch.elapsed_ms += passed;
+
+  const tell = (ok: unknown = null) => {
+    clockChanged.port2.postMessage(null);
+    return { ok };
+  };
+  const inList = <T extends { id: number }>(list: T[], id: number): T => {
+    const it = list.find((x) => x.id === id);
+    if (!it) throw new HostErr(NOT_THERE);
+    return it;
+  };
+  const freeId = () => Math.max(0, ...view.alarms.map((a) => a.id), ...view.timers.map((t) => t.id), taken?.id ?? 0) + 1;
+  const keep = (alarm: ClockAlarm) => {
+    const rest = view.alarms.filter((a) => a.id !== alarm.id);
+    view.alarms = [...rest, alarm].sort((a, b) => a.hour * 60 + a.minute - b.hour * 60 - b.minute);
+    return tell({ id: alarm.id });
+  };
+  /** Whether that time of the day is still to come today. */
+  const later = (minutes: number) => minutes > (readTime(view.time, false, false) ?? 0);
+  const alarm = (id: number, hour: number, minute: number, days: number, name: string, on: boolean, date: string | null): ClockAlarm => {
+    const day = days === 0 ? (date ?? (later(hour * 60 + minute) ? "Today" : "Tomorrow")) : null;
+    return { id, hour, minute, time: clockTime(view, hour * 60 + minute), when: day ?? daysText(days), days, date: day, name, on };
+  };
+  const ready = (seconds: number) => {
+    const [hour = 0, minute = 0] = view.time.split(":").map((n) => Number.parseInt(n, 10));
+    return `Ready at ${clockTime(view, hour * 60 + minute + Math.round(seconds / 60))}`;
+  };
+  const timer = (seconds: number, name: string) => {
+    const id = freeId();
+    const label = `${Math.round(seconds / 60)} minute timer`;
+    view.timers.push({ id, name, label, when: ready(seconds), paused: false, length_s: seconds, left_ms: seconds * 1000 });
+    return tell({ id });
+  };
+
+  switch (body.call) {
+    case "clock_state":
+      return { ok: view };
+    case "clock_try_again":
+      // As the host does: it asks, and tells what it heard.
+      view.ringer = "asked";
+      view.sentence = "";
+      setTimeout(() => {
+        view.ringer = back === false ? "gone" : "here";
+        view.sentence = back === false ? NO_RINGER : NEXT;
+        clockChanged.port2.postMessage(null);
+      }, 50);
+      return tell();
+    case "clock_say": {
+      const { text, half } = body.args;
+      const said = (made: { ok: unknown }) => ({ ok: { ...(made.ok as { id: number }), which: null } });
+      const minutes = /^(\d+) minutes?(?: for (.+))?$/i.exec(text);
+      const time = /\bat (\d{1,2})(?::(\d\d))?(?: ?([ap])m)?\b/i.exec(text);
+      if (minutes) return said(timer(Number(minutes[1]) * 60, minutes[2] ?? ""));
+      if (!time) throw new HostErr(NOT_CLEAR);
+      const [hour, minute] = [Number(time[1]) % 24, Number(time[2] ?? 0)];
+      // As the ringer does on a 12-hour clock: an hour without AM or PM is asked about.
+      const pm = time[3] ? time[3].toLowerCase() === "p" : half ? half === "pm" : null;
+      if (view.h12 && hour <= 12 && pm === null) {
+        const question = hour % 12 === 0 ? "Noon or midnight?" : "Morning or evening?";
+        return { ok: { id: null, which: { question, am: clockTime(view, (hour % 12) * 60 + minute), pm: clockTime(view, (hour % 12 + 12) * 60 + minute) } } };
+      }
+      const at = view.h12 && hour <= 12 ? (hour % 12) + (pm ? 12 : 0) : hour;
+      return said(keep(alarm(freeId(), at, minute, 0, "", true, null)));
+    }
+    case "clock_set_alarm": {
+      const { id, hour, minute, days, name, on } = body.args;
+      const was = id === null ? null : inList(view.alarms, id);
+      // As the host does: a one-time alarm keeps its day while that is still to come at the new time.
+      const ahead = was?.date === "Today" ? later(hour * 60 + minute) : true;
+      const date = was?.days === 0 && days === 0 && ahead ? was.date : null;
+      return keep(alarm(id ?? freeId(), hour, minute, days, name, on, date));
+    }
+    case "clock_switch_alarm":
+      inList(view.alarms, body.args.id).on = body.args.on;
+      return tell();
+    case "clock_delete_alarm":
+      taken = inList(view.alarms, body.args.id);
+      view.alarms = view.alarms.filter((a) => a !== taken);
+      return tell();
+    case "clock_start_timer":
+      return timer(body.args.seconds, body.args.name);
+    case "clock_pause_timer":
+    case "clock_resume_timer": {
+      const t = inList(view.timers, body.args.id);
+      t.paused = body.call === "clock_pause_timer";
+      t.when = t.paused ? "Paused" : ready(t.left_ms / 1000);
+      return tell();
+    }
+    case "clock_stop_timer":
+      taken = inList(view.timers, body.args.id);
+      view.timers = view.timers.filter((t) => t !== taken);
+      return tell();
+    case "clock_put_back": {
+      if (taken?.id !== body.args.id) throw new HostErr(NOT_THERE);
+      const back = taken;
+      taken = null;
+      if ("hour" in back) keep(back);
+      else view.timers.push(back);
+      return tell();
+    }
+    case "clock_stopwatch": {
+      const w = view.stopwatch;
+      const { press } = body.args;
+      if (press === "lap") {
+        if (w.laps.length >= 99) throw new HostErr(TOO_MANY_LAPS);
+        w.laps.push(w.elapsed_ms - w.laps.reduce((sum, ms) => sum + ms, 0));
+      } else if (press === "reset") view.stopwatch = { runs: false, elapsed_ms: 0, laps: [] };
+      else w.runs = press === "start";
+      return tell();
+    }
+    case "clock_find_city": {
+      const text = body.args.text.toLowerCase();
+      return { ok: { cities: places.filter((p) => p.name.toLowerCase().startsWith(text)).slice(0, 6) } };
+    }
+    case "clock_add_city": {
+      const { id, at } = body.args;
+      if (!view.cities.some((c) => c.id === id)) {
+        if (view.cities.length >= 30) throw new HostErr(TOO_MANY_CITIES);
+        view.cities.splice(at ?? view.cities.length, 0, { id, name: inList(places, id).name, time: view.time, apart: "The same time as you" });
+      }
+      return tell();
+    }
+    case "clock_remove_city":
+      view.cities = view.cities.filter((c) => c.id !== body.args.id);
+      return tell();
+  }
+  return { ok: null };
+}
+
 /** The document or deck each tab holds, by the tab's number; another number
  * each time one is opened or made, as the host names them. */
 const docIds = new Map<number | undefined, number>();
@@ -556,6 +742,10 @@ function answer(body: AppCall): unknown {
   }
   if (mock.fs) {
     const r = answerFs(mock.fs, body);
+    if (r) return r.ok;
+  }
+  if (mock.clock) {
+    const r = answerClock(mock.clock, body);
     if (r) return r.ok;
   }
   switch (body.call) {

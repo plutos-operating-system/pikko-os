@@ -1,0 +1,633 @@
+/* Clock's window, in the clean look whatever the theme: white and quiet, with one blue button at a
+   time. The sizes are those of its drawings (docs/design/2026-12-17-clock/). */
+
+:root {
+  color-scheme: light;
+  --focus-ring: 2px solid var(--brand);
+}
+
+.app-frame {
+  background: var(--page);
+  color: var(--ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.clock {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  --side: 28px;
+  /* Clock's own colours, kept on its root as Settings keeps its own on .settings. */
+  --edge: #D9DEE8; /* around a card that lies over something */
+  --chosen: #E7EEFC; /* behind what is chosen: a day, a row that was just added */
+  --switch-off: #8A91A0;
+}
+[data-hc] .clock {
+  --edge: var(--ink);
+  --chosen: var(--page);
+  --switch-off: var(--ink);
+}
+.shown {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px var(--side) 24px;
+}
+/* It reaches the window's edges, which would cut a ring around it. */
+.shown:focus-visible {
+  outline-offset: -4px;
+}
+.foot {
+  position: relative;
+  flex: none;
+  padding: 12px var(--side) 24px;
+}
+
+.clock p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.clock ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* ------------------------------------------------------- the time, and the sentence under it */
+
+.clock .figures {
+  margin-left: -3px;
+  font-family: var(--font-ui-display);
+  /* type-exception: the time itself; as large as drawn, or as the window has room for */
+  font-size: min(4.5rem, calc((100vw - 2 * var(--side)) / var(--ems)));
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+  white-space: nowrap;
+}
+.half {
+  color: var(--quiet);
+  font-size: var(--fs-footnote);
+  letter-spacing: 0;
+  white-space: pre;
+}
+.figures .half {
+  /* type-exception: in step with the time it belongs to */
+  font-size: 0.3em;
+}
+
+.sentence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 6px;
+  color: var(--quiet);
+  line-height: 1.6;
+}
+.sentence > p:first-child {
+  min-height: 1.6em;
+}
+.sentence .btn {
+  margin-block: -7px;
+}
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 8px;
+  border-radius: 50%;
+  background: var(--needs-you);
+  vertical-align: 1px;
+}
+
+/* ------------------------------------------------------------------------------------ rows */
+
+.lists {
+  margin-top: 18px;
+}
+.clock .apart {
+  margin-top: 20px;
+}
+
+.row,
+.timer {
+  border-top: 1px solid var(--hairline);
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 61px;
+}
+/* A name that has no room beside the time goes below it, before it becomes a column of letters. */
+.row-text {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 52px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 4px 8px 4px 0;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: inherit;
+  text-align: start;
+}
+button.row-text {
+  margin-inline-start: -10px;
+  padding-inline: 10px;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+button.row-text:not([aria-disabled]):hover {
+  background: var(--soft-fill);
+}
+.row-time {
+  flex: none;
+  min-width: 5.25rem;
+  padding-inline-end: 12px;
+  font-family: var(--font-ui-display);
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-title);
+  letter-spacing: -0.01em;
+}
+.h12 .row-time {
+  min-width: 6.5rem;
+}
+.row-words {
+  flex: 1 1 8rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.row-name {
+  display: block;
+  line-height: 1.5;
+}
+.row-more {
+  display: block;
+  color: var(--quiet);
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+}
+.off .row-time,
+.off .row-name {
+  color: var(--quiet);
+}
+
+/* Just added. */
+.added {
+  margin-inline: -10px;
+  padding-inline: 10px;
+  border-radius: 10px;
+  background: var(--chosen);
+}
+/* The chosen fill leaves the quiet colour 4.46:1, so what is on it is ink, also for one that is off. */
+.added .row-time,
+.added .row-name,
+.added .row-more,
+.added .half,
+.added .btn:not(.next) {
+  color: var(--ink);
+}
+
+.words {
+  color: var(--ink);
+}
+.words:empty {
+  display: none;
+}
+.row > .words,
+.timer > .words,
+.sentence > .words {
+  flex: 1 0 100%;
+}
+.row > .words {
+  padding-bottom: 10px;
+}
+.timer > .words {
+  padding-top: 8px;
+}
+
+.timer {
+  padding-block: 10px 14px;
+}
+.timer-line,
+.timer-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.timer .row-words {
+  flex-basis: 7rem;
+}
+.timer-end {
+  margin-inline-start: auto;
+}
+.left {
+  margin-inline-start: 6px;
+  font-family: var(--font-ui-display);
+  font-size: var(--fs-large-title);
+  font-weight: var(--fw-semibold);
+  line-height: 1.4286;
+  letter-spacing: -0.02em;
+}
+.bar {
+  height: 6px;
+  margin-top: 8px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--hairline);
+}
+.bar > div {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--brand);
+}
+
+.new {
+  margin-inline-start: -12px;
+}
+.rows + .new {
+  margin-inline-start: 4.5rem;
+}
+
+/* A city's Remove shows when the pointer or the keyboard is there. */
+.remove {
+  opacity: 0;
+}
+.row:hover .remove,
+.remove:focus-visible {
+  opacity: 1;
+}
+@media (hover: none) {
+  .remove {
+    opacity: 1;
+  }
+}
+
+/* -------------------------------------------------------------------------------- controls */
+
+/* A field without a border has its caret, as the drawings have no ring around the line when Clock
+   opens. Who moves with the keyboard sees one. */
+:root:not([data-hc]) .clock:not(.tabbing) input:focus-visible {
+  outline: none;
+}
+
+.btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--quiet);
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard),
+    opacity var(--dur-fast) var(--ease-standard);
+}
+.btn:hover {
+  background: var(--soft-fill);
+  color: var(--ink);
+}
+.btn.next,
+.btn.next:hover {
+  color: var(--brand);
+}
+.btn.go {
+  padding: 0 18px;
+}
+.btn.go,
+.btn.go:hover {
+  background: var(--brand);
+  color: var(--page);
+}
+.btn.go:hover {
+  background: color-mix(in srgb, var(--brand) 88%, var(--ink));
+}
+.btn[aria-disabled="true"],
+.switch[aria-disabled="true"] {
+  opacity: 0.55;
+}
+.btn[aria-disabled="true"]:not(.go) {
+  background: none;
+  color: var(--quiet);
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.actions .btn {
+  min-height: 44px;
+}
+
+.switch {
+  flex: none;
+  width: 40px;
+  height: 24px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--switch-off);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+.switch::before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--page);
+  transition: translate var(--dur-fast) var(--ease-standard);
+}
+.switch[aria-checked="true"] {
+  background: var(--brand);
+}
+.switch[aria-checked="true"]::before {
+  translate: 16px 0;
+}
+
+/* ------------------------------------------------------------------------ a box in the list */
+
+.box {
+  margin: 14px 0;
+  padding: 14px 20px 16px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+}
+.lists > .box:first-child,
+.lists > .rows:first-child > li:first-child > .box {
+  margin-top: 0;
+}
+.box-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+/* What is beside the time stays at the right, together, also when there is room for it only below. */
+.box-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-inline-start: auto;
+}
+.box-time {
+  max-width: 100%;
+  height: 1.2em;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font-family: var(--font-ui-display);
+  font-size: 2.5rem; /* type-exception: the time that is being set, as drawn */
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+.box-time:hover {
+  background: var(--soft-fill);
+}
+.length {
+  color: var(--quiet);
+}
+.length .box-time {
+  color: var(--ink);
+}
+
+.field {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 10px;
+  padding: 0 14px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--page);
+  color: inherit;
+}
+/* 2 px of blue, which is its ring too; the text stays where it is. */
+.field:focus {
+  border-color: var(--brand);
+  box-shadow: inset 0 0 0 1px var(--brand);
+  outline: none;
+}
+.clock ::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+
+.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(2rem, 1fr));
+  gap: 4px;
+  margin-top: 12px;
+}
+.lengths {
+  grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr));
+}
+.segmented {
+  display: flex;
+  gap: 4px;
+}
+.choices button,
+.seg {
+  min-height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--quiet);
+  transition:
+    background-color var(--dur-fast) var(--ease-standard),
+    color var(--dur-fast) var(--ease-standard);
+}
+.seg {
+  padding: 0 12px;
+}
+.choices button:hover,
+.seg:hover {
+  background: var(--soft-fill);
+  color: var(--ink);
+}
+.choices [aria-pressed="true"],
+.choices [aria-pressed="true"]:hover,
+.seg[aria-checked="true"],
+.seg[aria-checked="true"]:hover {
+  background: var(--chosen);
+  color: var(--ink);
+  font-weight: var(--fw-semibold);
+}
+
+.clock .note {
+  margin-top: 12px;
+  color: var(--quiet);
+  font-size: var(--fs-footnote);
+  line-height: 1.5;
+}
+.clock .note + .note {
+  margin-top: 2px;
+}
+.box > .words {
+  margin-top: 12px;
+}
+.box > .actions {
+  margin-top: 14px;
+}
+
+/* -------------------------------------------------------------------- the line at the bottom */
+
+.ask {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 0 5px 0 20px;
+  border-radius: 24px;
+  background: var(--soft-fill);
+}
+.ask.find {
+  padding: 0 16px;
+}
+.tabbing .ask:has(input:focus),
+[data-hc] .ask:has(input:focus) {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+.ask input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: var(--fs-headline);
+  letter-spacing: var(--ls-headline);
+}
+.ask input:focus-visible {
+  outline: none;
+}
+.ask svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--quiet);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--brand);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+.send:hover {
+  background: color-mix(in srgb, var(--brand) 88%, var(--ink));
+}
+.send svg {
+  color: var(--page);
+  stroke-width: 2;
+}
+.foot > .words {
+  margin-top: 8px;
+}
+.foot > .which {
+  margin-top: 8px;
+}
+.which > p {
+  margin-bottom: 6px;
+  color: var(--ink);
+}
+.ask + .words {
+  padding-inline: 20px;
+}
+
+.clock .found {
+  position: absolute;
+  inset-inline: var(--side);
+  bottom: calc(100% - 4px);
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--page);
+  box-shadow: 0 12px 32px rgba(9, 20, 55, 0.16);
+}
+.found li {
+  padding: 8px 14px;
+  border-radius: 8px;
+}
+.found span,
+.found [aria-disabled="true"] {
+  color: var(--quiet);
+}
+.found [aria-selected="true"],
+.found [aria-selected="true"] span {
+  background: var(--chosen);
+  color: var(--ink);
+}
+
+/* In a narrow window, or with very large text, the margins give their room to the words. */
+@media (max-width: 320px) {
+  .clock {
+    --side: 16px;
+  }
+  .box {
+    padding-inline: 12px;
+  }
+  .ask {
+    gap: 8px;
+    padding-inline-start: 14px;
+  }
+  .ask input {
+    font-size: var(--fs-body);
+    letter-spacing: var(--ls-body);
+  }
+}
+
+/* ---------------------------------------------------------------------------- high contrast */
+
+[data-hc] .btn,
+[data-hc] .choices button,
+[data-hc] .seg,
+[data-hc] .ask,
+[data-hc] .added,
+[data-hc] .bar {
+  border: 1px solid var(--ink);
+}
+[data-hc] .bar {
+  background: var(--page);
+}
+[data-hc] .choices [aria-pressed="true"],
+[data-hc] .seg[aria-checked="true"],
+[data-hc] .found [aria-selected="true"] {
+  border: 3px solid var(--ink);
+}

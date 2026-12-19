@@ -6,8 +6,9 @@
 //!   helper waits `timeout_ms` for the answer. `wait_for` is the helper's
 //!   own to check; it is never sent to the app. A request id is used once
 //!   and never sent again, with a fresh deadline or otherwise.
-//! - A node the AT-SPI bridge read: no invoke and no wait; straight to the
-//!   fallback.
+//! - A node the AT-SPI bridge read: the app's own accessibility action,
+//!   through the helper's own gates (`bridge_act`, Task 41); when it has
+//!   none, or turned it down, straight to the fallback.
 //! - The fallback:
 //!   - send, delete and spend never fall back: the student finishes them;
 //!   - after an invoke that wasn't answered, a change answers that it may
@@ -30,6 +31,12 @@
 //!   pressed ([`CHANGED`]); a tree the helper no longer keeps is `Gone`.
 //! - No input starts later than [`INVOKE_INPUT_BY`] after the request came,
 //!   well inside agentd's wait, so nothing is pressed after agentd gave up.
+//! - `wait_for` (Task 28) is read first: one the helper can't watch is
+//!   refused before anything is sent or pressed. Once the action is done
+//!   (by the app, or by input in its place) the answer waits until the
+//!   condition holds, for at most `timeout_ms` and never past
+//!   [`INVOKE_INPUT_BY`] after the request came; agentd's next read shows
+//!   what came of it.
 //!
 //! The risk is the higher of the app's and Plutos's own reading of the
 //! verb's words (`plutos_risk`, the same function agentd judged with, on
@@ -43,10 +50,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pap_schema::pb;
-use pap_tree::{Action, Mirror, Node, ParamSpec, Risk, States};
+use pap_tree::{Action, Mirror, Node, ParamSpec, Risk, Role, States};
 use pikko_agent::computer::bench::Fallback;
 use pikko_agent::computer::helper::INPUT_CUT_SHORT;
-pub use pikko_agent::computer::pap::CHANGED;
+pub use pikko_agent::computer::pap::{APP_REFUSED, CHANGED};
 use pikko_agent::computer::pap::{
     INVOKE_INPUT_BY, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome,
 };
@@ -54,14 +61,18 @@ use pikko_agent::computer::rules::{
     CANT_DO_THAT, SETTINGS_APP, only_scrolls, path_to, plutos_risk, risk_name, standard_verb,
     window_app,
 };
-pub use pikko_agent::computer::rules::{SEE_ONLY_WORDS, SETTINGS_WORDS};
+pub use pikko_agent::computer::rules::{
+    NO_ACT_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS, UNPROVEN_WORDS,
+};
 use pikko_agent::computer::{HelperError, Point};
 use serde_json::Value;
 
 use super::bridge::label;
+use super::bridge_act::{self, BridgeBus, BridgeJob};
 use super::desktop::{Desktop, NodeOrigin, SourceRef};
 use super::ids::{FIRST_ID_HIGH, FIRST_ID_LOW, MAX_ID, boot_random};
-use super::interim::{InvokeError, SharedSources, Sources, window_sources};
+use super::sources::{ACT, InvokeError, Refusal, SharedSources, Sources, window_sources};
+use super::wait::{NoWatch, WaitLimits, WaitWatch, prepare, wait};
 use crate::pikko::windows::CompWindow;
 
 /// What a change that wasn't answered in time says.
@@ -72,12 +83,14 @@ pub const LATE_HAND_OVER: &str = "It didn't answer in time, so it may or may not
 /// What a send, delete or spend on a node the bridge read says.
 pub const BRIDGE_HAND_OVER: &str =
     "This needs you: this app can't do it for me, and I never send, delete or pay by clicking.";
-const PASSWORD: &str = "This needs you: This is a password box.";
+pub(super) const PASSWORD: &str = "This needs you: This is a password box.";
 const NOT_FOUND: &str = "I can't find that on screen.";
 const MORE_THAN_ONE: &str = "More than one window can do that, so I didn't guess which.";
-const BAD_PARAMS: &str = "The action's details aren't written correctly.";
-const BUSY: &str = "The app is busy, so I didn't do it.";
-const APP_REFUSED: &str = "The app didn't do it.";
+pub(super) const BAD_PARAMS: &str = "The action's details aren't written correctly.";
+pub(super) const BUSY: &str = "The app is busy, so I didn't do it.";
+pub(super) const NOT_ALLOWED: &str = "I'm not allowed to do things in that app.";
+const LOCKED: &str = "The screen is locked, so I didn't do it.";
+const TOO_LONG: &str = "That's too much to send to the app at once.";
 const APP_FAILED: &str = "The app couldn't do it.";
 
 /// What `invoke` needs from the live helper (a recording stand-in in the
@@ -97,6 +110,19 @@ pub trait InvokeEnv: Send + Sync {
     /// Presses `combo` for `src`'s window, through `perform`. False, with
     /// nothing pressed, when that window doesn't have the keyboard.
     async fn shortcut(&self, src: &SourceRef, combo: &str) -> Result<bool, HelperError>;
+    /// The accessibility bus, for actions on bridge nodes (Task 41). None
+    /// (a stand-in without one): a bridge node falls back as before.
+    fn bridge(&self) -> Option<&dyn BridgeBus> {
+        None
+    }
+    /// What ends a `wait_for` early (Task 28); nothing by default.
+    fn watch(&self) -> &dyn WaitWatch {
+        &NoWatch
+    }
+    /// How a `wait_for` watches.
+    fn wait_limits(&self) -> WaitLimits {
+        WaitLimits::default()
+    }
 }
 
 /// Invoke request ids: one counter for the helper's life, from a random
@@ -149,8 +175,14 @@ enum Plan {
         /// its name in the tree that was judged.
         press: Option<Press>,
     },
-    /// A press on a node the bridge read: input only.
-    Bridge { risk: Risk, press: Press },
+    /// A node the bridge read: its app's accessibility action when the
+    /// helper knows its object (`job`), else, or when the app can't, input
+    /// for a press.
+    Bridge {
+        risk: Risk,
+        press: Option<Press>,
+        job: Option<Box<BridgeJob>>,
+    },
     /// Nothing to do: the answer.
     Answer(PapInvokeOutcome),
 }
@@ -258,11 +290,9 @@ fn route(
     if let Some(r) = desktop.live_verb(desc.index, sources) {
         return Ok(r);
     }
-    let connected = desktop.action_source(desc.index).is_some_and(|r| {
-        sources
-            .get(r.source.pid, r.source.tag)
-            .is_some_and(|s| s.serial == r.source.serial)
-    });
+    let connected = desktop
+        .action_source(desc.index)
+        .is_some_and(|r| sources.by_ref(&r.source).is_some());
     Err(if connected { refused(CHANGED) } else { gone() })
 }
 
@@ -293,7 +323,7 @@ fn plan_now(desktop: &Desktop, sources: &Sources, inv: &PapInvoke) -> Plan {
             Ok(r) => r,
             Err(p) => return p,
         };
-        let Some(s) = sources.get(r.source.pid, r.source.tag) else {
+        let Some(s) = sources.by_ref(&r.source) else {
             return gone();
         };
         if s.app_id == SETTINGS_APP && !only_scrolls(verb) {
@@ -316,34 +346,16 @@ fn plan_now(desktop: &Desktop, sources: &Sources, inv: &PapInvoke) -> Plan {
     match desktop.node_origin(id) {
         NodeOrigin::Gone => gone(),
         NodeOrigin::Helper => refused(CANT_DO_THAT),
-        NodeOrigin::Bridge => {
-            // The bridge's nodes have no app verbs, and only a press can be
-            // done with input.
-            if verb != "press" || !was.actions.contains(&1) {
-                return refused(CANT_DO_THAT);
-            }
-            if in_settings {
-                return refused(SETTINGS_WORDS);
-            }
-            if seen_path
-                .iter()
-                .any(|n| n.states.contains(States::SEE_ONLY))
-            {
-                return refused(SEE_ONLY_WORDS);
-            }
-            Plan::Bridge {
-                risk: plutos_risk(verb, "", risk_words),
-                press: Press {
-                    id,
-                    name: was.name.clone(),
-                },
-            }
-        }
+        NodeOrigin::Bridge => match bridge_act::plan(desktop, seen, id, was, inv) {
+            Ok(b) => Plan::Bridge {
+                risk: b.risk,
+                press: b.press.then_some(Press { id, name: b.name }),
+                job: b.job.map(Box::new),
+            },
+            Err(o) => Plan::Answer(*o),
+        },
         NodeOrigin::Native(src, own) => {
-            let Some(s) = sources
-                .get(src.pid, src.tag)
-                .filter(|s| s.serial == src.serial)
-            else {
+            let Some(s) = sources.by_ref(&src) else {
                 return gone();
             };
             let m = &s.mirror;
@@ -468,33 +480,80 @@ fn native(
 /// The files a named action may change (Task 17a), for agentd to copy
 /// before it runs: the documents open in the node's window, as its own
 /// tree names them (`Snapshot.documents`, paths the app host made from the
-/// tokens it issued). A node the bridge read has none.
+/// tokens it issued). A node the bridge read has none. They are the whole
+/// window's: for a node in one of several tabs the answer says so (`shared`).
 ///
-/// A file token is the app host's to resolve, and the interim carrier
-/// has no way to ask it, so every token is unknown here: agentd then asks
+/// A file token is the app host's to resolve, and the protocol has no way
+/// to ask it, so every token is unknown here: agentd then asks
 /// first and says undo is limited.
 pub fn files(desktop: &Desktop, sources: &Sources, q: &PapFilesQuery) -> PapFiles {
-    let documents = desktop
+    let source = desktop
         .node_source(q.node)
-        .and_then(|(src, _)| {
-            sources
-                .get(src.pid, src.tag)
-                .filter(|s| s.serial == src.serial)
-        })
-        .map(|s| s.mirror.documents().to_vec())
-        .unwrap_or_default();
+        .and_then(|(src, own)| sources.by_ref(&src).map(|s| (&s.mirror, own)));
     PapFiles {
-        documents,
+        documents: source.map_or_else(Vec::new, |(m, _)| m.documents().to_vec()),
+        shared: source.is_some_and(|(m, own)| one_of_tabs(m, own)),
         tokens: vec![None; q.tokens.len()],
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+/// True when node `own` of `m` is in one of several tabs: `Tab` nodes keyed
+/// `tab.<n>` right under the root, as the app host merges an Office window.
+fn one_of_tabs(m: &Mirror, own: u64) -> bool {
+    let is_tab =
+        |n: &Node| n.role == Role::Tab && n.key.as_deref().is_some_and(|k| k.starts_with("tab."));
+    let tabs = m.root().map_or(0, |r| {
+        let nodes = r.children.iter().filter_map(|c| m.node(*c));
+        nodes.filter(|n| is_tab(n)).count()
+    });
+    tabs > 1 && path_to(m, own).get(1).is_some_and(|n| is_tab(n))
+}
+
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Does `inv` (see the module docs).
+/// Does `inv` (see the module docs), then waits for its `wait_for`.
 pub async fn invoke(
+    desktop: &Mutex<Desktop>,
+    native: &SharedSources,
+    ids: &RequestIds,
+    env: &dyn InvokeEnv,
+    inv: PapInvoke,
+) -> Result<PapInvokeOutcome, HelperError> {
+    let wait_by = tokio::time::Instant::now() + INVOKE_INPUT_BY;
+    let cond = match inv.wait_for.as_deref().map(|c| prepare(&lock(desktop), c)) {
+        None => None,
+        Some(Ok(c)) => Some(c),
+        Some(Err(HelperError::Failed(w))) => return Ok(PapInvokeOutcome::Refused(w)),
+        Some(Err(e)) => return Err(e),
+    };
+    let wait_ms = Duration::from_millis(u64::from(inv.timeout_ms));
+    let out = invoke_once(desktop, native, ids, env, inv).await?;
+    if let Some(cond) = cond
+        && matches!(
+            out,
+            PapInvokeOutcome::Done { .. } | PapInvokeOutcome::FellBack(_)
+        )
+    {
+        let left = wait_by.saturating_duration_since(tokio::time::Instant::now());
+        // The action is done whatever ends the wait (a lock, a Stop): the
+        // answer is the action's, and agentd's next read shows the rest.
+        let _ = wait(
+            desktop,
+            native,
+            cond,
+            wait_ms.min(left),
+            env.watch(),
+            &env.wait_limits(),
+        )
+        .await;
+    }
+    Ok(out)
+}
+
+/// Does `inv`, its `wait_for` aside.
+async fn invoke_once(
     desktop: &Mutex<Desktop>,
     native: &SharedSources,
     ids: &RequestIds,
@@ -513,11 +572,28 @@ pub async fn invoke(
     };
     let (src, node, action, params, risk, shortcut, press) = match planned {
         Plan::Answer(o) => return Ok(o),
-        Plan::Bridge { risk, press } => {
+        Plan::Bridge { risk, press, job } => {
+            let risk = risk.max(inv.risk);
+            let mut tried = false;
+            if let (Some(job), Some(bus)) = (job, env.bridge()) {
+                // Nothing lands over what the person is typing.
+                if env.user_active_since(began).await? {
+                    return Ok(PapInvokeOutcome::Paused);
+                }
+                if let Some(done) = bridge_act::run(bus, *job, risk, began).await? {
+                    return Ok(done);
+                }
+                tried = true;
+            }
+            // Nothing happened: only a press has input to stand in.
+            let Some(press) = press else {
+                let why = if tried { APP_FAILED } else { CANT_DO_THAT };
+                return Ok(PapInvokeOutcome::Refused(why.into()));
+            };
             let to = InputPlan {
                 input_by,
                 seq,
-                risk: risk.max(inv.risk),
+                risk,
                 late: false,
                 press: Some(press),
                 shortcut: None,
@@ -535,8 +611,9 @@ pub async fn invoke(
         } => (src, node, action, params, risk, shortcut, press),
     };
     // `wait_for` stays here: the app never sees it.
+    let request_id = ids.take();
     let msg = pb::Invoke {
-        request_id: ids.take(),
+        request_id,
         node,
         action,
         params,
@@ -554,6 +631,9 @@ pub async fn invoke(
         Err(InvokeError::Busy | InvokeError::Again) => {
             return Ok(PapInvokeOutcome::Refused(BUSY.into()));
         }
+        Err(InvokeError::TooLong) => {
+            return Ok(PapInvokeOutcome::Refused(TOO_LONG.into()));
+        }
     };
     let wait = Duration::from_millis(u64::from(inv.timeout_ms));
     let answer_by = tokio::time::Instant::now() + wait;
@@ -563,7 +643,15 @@ pub async fn invoke(
                 result_seq: desktop_seq(desktop, native, &src, r.result_seq, answer_by).await,
                 undo_token: r.undo_token,
             },
-            Ok(pb::InvokeStatus::Refused) => PapInvokeOutcome::Refused(APP_REFUSED.into()),
+            Ok(pb::InvokeStatus::Refused) => {
+                // By its place, not its serial: a refusal for a tree the
+                // source no longer has ("gone") is kept there too. Request
+                // ids are never reused, so it is this invoke's.
+                let why = lock(native)
+                    .get_mut(src.tag)
+                    .and_then(|s| s.take_refusal(request_id));
+                refusal(why)
+            }
             _ => PapInvokeOutcome::Failed(APP_FAILED.into()),
         }),
         // No answer in time, or the app went while it was asked: it may or
@@ -580,6 +668,19 @@ pub async fn invoke(
             fallback(env, began, to).await
         }
     }
+}
+
+/// What a refused invoke answers: the compositor's reason, or the app's no.
+/// Input never takes its place: who refused it meant it.
+fn refusal(why: Option<Refusal>) -> PapInvokeOutcome {
+    let words = match why {
+        Some(Refusal::Gone) => return PapInvokeOutcome::Gone,
+        Some(Refusal::NoAct) => NOT_ALLOWED,
+        Some(Refusal::Locked) => LOCKED,
+        Some(Refusal::RateLimited) => BUSY,
+        None => APP_REFUSED,
+    };
+    PapInvokeOutcome::Refused(words.into())
 }
 
 /// How often the helper looks whether an app's tree shows a result yet.
@@ -603,10 +704,7 @@ async fn desktop_seq(
         {
             let d = lock(desktop);
             let s = lock(native);
-            let shown = s
-                .get(src.pid, src.tag)
-                .filter(|s| s.serial == src.serial)
-                .map(|s| s.mirror.seq() >= app_seq);
+            let shown = s.by_ref(src).map(|s| s.mirror.seq() >= app_seq);
             match shown {
                 Some(true) => return d.next_seq(),
                 None => return 0,
@@ -703,19 +801,132 @@ fn window_at(windows: &[CompWindow], at: Option<Point>) -> Option<&CompWindow> {
 
 /// Why no click or keystroke may land at `at` (screen points; None for
 /// keys, which go to the focused window): a Settings window, whatever reads
-/// it, or a see-only part of a window's own tree (its node, or anything
-/// under it, holds the point, or has focus). None when it may.
+/// it, a window whose app the compositor gives no `act` right (Task 24), or
+/// a see-only part of a window's own tree (its node, or anything under it,
+/// holds the point, or has focus). None when it may. These are the rules
+/// that need no window identity; the live helper always uses
+/// [`input_refusal_with`], which adds them.
 pub fn input_refusal(
     windows: &[CompWindow],
     sources: &Sources,
     at: Option<Point>,
 ) -> Option<&'static str> {
+    refusal_at(windows, sources, at, None)
+}
+
+/// Whether a text-loop session may see what is at `at` (Task 24): the front
+/// window there is proven and its app decided with `see` and `see text`,
+/// and the focused window is too (its popups may lie anywhere). Nothing
+/// outside a window is (the desktop, a popup or menu outside its window).
+pub fn seen_at(
+    windows: &[CompWindow],
+    at: Point,
+    decided: &Decided,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> bool {
+    let seen = |w: &CompWindow| {
+        let (app, unproven) = super::desktop::identity(w, scope_of);
+        !unproven && decided.get(&app).is_some_and(|r| r & 3 == 3)
+    };
+    if front_to_back(windows)
+        .into_iter()
+        .any(|w| w.focused() && !seen(w))
+    {
+        return false;
+    }
+    window_at(windows, Some(at)).is_some_and(seen)
+}
+
+/// The apps a text-loop session's pictures may show (KB #71), for the
+/// compositor's capture mask (plutos_agent_capture_v1), which blacks out
+/// every surface of any other app, popups and tooltips included: the apps
+/// decided with `see` and `see text`, less any app one of whose `windows`
+/// is unproven (it names itself otherwise than its unit). In name order.
+pub fn picture_apps(
+    windows: &[CompWindow],
+    decided: &Decided,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> Vec<String> {
+    let unproven: std::collections::HashSet<String> = windows
+        .iter()
+        .map(|w| super::desktop::identity(w, scope_of))
+        .filter(|(_, unproven)| *unproven)
+        .map(|(app, _)| app)
+        .collect();
+    let mut apps: Vec<String> = decided
+        .iter()
+        .filter(|(app, r)| *r & 3 == 3 && !unproven.contains(*app))
+        .map(|(app, _)| app.clone())
+        .collect();
+    apps.sort();
+    apps
+}
+
+/// The apps' rights agentd decided for a text-loop session (Task 24), by
+/// app (its unit's id): an app not in it has no answer yet.
+pub type Decided = std::collections::HashMap<String, u8>;
+
+/// As [`input_refusal`], and never in a window whose process is in no unit
+/// (the founder's ruling on Task 41, for any input). In a text-loop session
+/// that sent its decided rights (`decided`), also not in one whose app is
+/// unproven (it gives itself another app id than its unit's), has no
+/// answer yet or may not be used (no `act`). Fail closed: a window the
+/// session never read has no answer.
+pub fn input_refusal_with(
+    windows: &[CompWindow],
+    sources: &Sources,
+    at: Option<Point>,
+    decided: Option<&Decided>,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> Option<&'static str> {
+    refusal_at(windows, sources, at, Some((decided, scope_of)))
+}
+
+/// The app rules for window `w`: in no unit; then, with `decided`,
+/// unproven or no `act`.
+pub fn app_refusal(
+    w: &CompWindow,
+    decided: Option<&Decided>,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> Option<&'static str> {
+    let who = super::desktop::identify(w, scope_of);
+    if !who.in_unit {
+        return Some(UNPROVEN_WORDS);
+    }
+    let d = decided?;
+    if who.unproven {
+        return Some(UNPROVEN_WORDS);
+    }
+    d.get(&who.app)
+        .is_none_or(|r| u32::from(*r) & ACT == 0)
+        .then_some(NO_ACT_WORDS)
+}
+
+type AppRules<'a> = (Option<&'a Decided>, &'a dyn Fn(i32) -> Option<String>);
+
+fn refusal_at(
+    windows: &[CompWindow],
+    sources: &Sources,
+    at: Option<Point>,
+    app: Option<AppRules<'_>>,
+) -> Option<&'static str> {
     let w = window_at(windows, at)?;
     if w.app_id == SETTINGS_APP {
         return Some(SETTINGS_WORDS);
     }
-    let (pid, tag) = *window_sources(sources, windows).get(&w.id)?;
-    let m = &sources.get(pid, tag)?.mirror;
+    if let Some((decided, scope_of)) = app
+        && let Some(words) = app_refusal(w, decided, scope_of)
+    {
+        return Some(words);
+    }
+    let tag = *window_sources(sources, windows).get(&w.id)?;
+    let source = sources.get(tag)?;
+    // Its app may be read but not used (`act` off): nothing lands there,
+    // a bridge press or a fallback click no more than an invoke.
+    if source.rights & ACT == 0 {
+        return Some(NO_ACT_WORDS);
+    }
+    let m = &source.mirror;
     let covered = see_only_nodes(m);
     if covered.is_empty() {
         return None;
@@ -769,10 +980,5 @@ pub fn source_window_focused(windows: &[CompWindow], sources: &Sources, src: &So
     };
     window_sources(sources, windows)
         .get(&focused.id)
-        .is_some_and(|&(pid, tag)| {
-            (pid, tag) == (src.pid, src.tag)
-                && sources
-                    .get(pid, tag)
-                    .is_some_and(|s| s.serial == src.serial)
-        })
+        .is_some_and(|&tag| tag == src.tag && sources.by_ref(src).is_some())
 }

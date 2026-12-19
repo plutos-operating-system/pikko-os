@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use pikko_bridge::{HomeFile, HomeJob, HomeJobState, HomeReview};
-use pikko_ipc::{FileHit, JobView, ReviewView};
+use pikko_bridge::{HomeClockRow, HomeFile, HomeJob, HomeJobState, HomeReview, RingKind};
+use pikko_ipc::{ClockKind, ClockRow, FileHit, JobView, ReviewView};
 use serde_json::{Map, Value};
 
 /// The newest this many items are kept.
@@ -252,6 +252,26 @@ pub fn clean_text(s: &str) -> String {
     pikko_syscore::text::clean_label(s, 600)
 }
 
+// ------------------------------------------------------------ alarms and timers
+
+/// The alarms and timers of an answer, for the page.
+pub fn home_clock(rows: &[ClockRow]) -> Vec<HomeClockRow> {
+    let plain = |s: &str| pikko_syscore::text::clean_label(s, 120);
+    rows.iter()
+        .map(|r| HomeClockRow {
+            id: r.id,
+            kind: match r.kind {
+                ClockKind::Alarm => RingKind::Alarm,
+                ClockKind::Timer => RingKind::Timer,
+            },
+            title: plain(&r.title),
+            when: plain(&r.when),
+            on: r.on,
+            name: r.name.as_deref().map(plain).filter(|n| !n.is_empty()),
+        })
+        .collect()
+}
+
 // ------------------------------------------------------------ files
 
 /// A found file as a card's data: a token, its name, the last two folders
@@ -432,6 +452,31 @@ mod tests {
 
     fn thread(items: Vec<Value>) -> String {
         json!({"v": 1, "items": items}).to_string()
+    }
+
+    #[test]
+    fn the_alarms_of_an_answer_are_made_plain() {
+        let row = |kind, title: &str, name: Option<&str>| ClockRow {
+            id: 3,
+            kind,
+            title: title.into(),
+            when: "Weekdays".into(),
+            on: true,
+            name: name.map(str::to_owned),
+        };
+        let rows = home_clock(&[
+            row(ClockKind::Alarm, "7:00", Some("Yo\u{202e}ga\u{7}")),
+            row(ClockKind::Timer, "10 minute timer", Some("\u{202e}")),
+            row(ClockKind::Timer, "5 minute timer", None),
+        ]);
+        assert_eq!(rows[0].kind, RingKind::Alarm);
+        assert_eq!(
+            (rows[0].title.as_str(), rows[0].when.as_str()),
+            ("7:00", "Weekdays")
+        );
+        assert_eq!(rows[0].name.as_deref(), Some("Yoga"));
+        assert_eq!((rows[1].kind, &rows[1].name), (RingKind::Timer, &None));
+        assert_eq!(rows[2].name, None);
     }
 
     #[test]

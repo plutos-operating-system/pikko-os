@@ -12,8 +12,8 @@ import * as esbuild from "esbuild";
 import type { Page } from "@playwright/test";
 import type { Event } from "../src/gen/Event";
 import type { MockReply } from "../src/lib/mock-bridge";
-import type { MockBook, MockFs, MockNote } from "../src/lib/mock-appbridge";
-export type { MockApp, MockBook, MockFs, MockItem, MockNote, MockZip } from "../src/lib/mock-appbridge";
+import type { MockBook, MockClock, MockFs, MockNote } from "../src/lib/mock-appbridge";
+export type { MockApp, MockBook, MockClock, MockFs, MockItem, MockNote, MockZip } from "../src/lib/mock-appbridge";
 
 const UI = resolve(import.meta.dirname, "..");
 const DIST = join(UI, "dist");
@@ -153,6 +153,14 @@ export async function emit(page: Page, ...events: Event[]) {
   }, events);
 }
 
+/** From now on the page's timers move only with `page.clock.runFor`, however slow the computer is.
+ * An effect waits for a frame first, which is up to 20 ms of that time. */
+export async function stopClock(page: Page) {
+  await page.clock.install({ time: 0 });
+  // An hour on: the clock runs until then, and can't be put back.
+  await page.clock.pauseAt(3_600_000);
+}
+
 /** Every call the page made so far (bodies, in order). */
 export function rawCalls(page: Page) {
   return page.evaluate(() => [...window.__mockBridge!.calls]);
@@ -169,9 +177,9 @@ export function clearCalls(page: Page) {
   return page.evaluate(() => window.__mockBridge!.clear());
 }
 
-/** A token's value from src/lib/tokens.css, as `rgb(r, g, b)`. */
-export function tokenRgb(name: string): string {
-  const css = readFileSync(join(UI, "src/lib/tokens.css"), "utf8");
+/** A token's value from src/lib/tokens.css, as `rgb(r, g, b)`; from hc.css for the high-contrast one. */
+export function tokenRgb(name: string, file: "tokens.css" | "hc.css" = "tokens.css"): string {
+  const css = readFileSync(join(UI, "src/lib", file), "utf8");
   const m = new RegExp(`--${name}:\\s*#([0-9a-fA-F]{6})`).exec(css);
   if (!m) throw new Error(`no colour token --${name}`);
   const n = Number.parseInt(m[1]!, 16);
@@ -195,17 +203,19 @@ export interface MountAppOptions {
   page?: string;
   /** Settings: a fragment already in the URL ("sound" for `#sound`). */
   hash?: string;
-  /** Settings: the window's size; the default is 900x900. */
+  /** Settings and Clock: the page's size; the default is 900x900, and 560x664 for Clock. */
   size?: { width: number; height: number };
   /** Sheets: the workbook the host holds (every `sheets_*` call uses it). */
   book?: MockBook;
   /** Files: the folders and files the host has (every `files_*` call uses it). */
   fs?: MockFs;
+  /** Clock: what the host has (every `clock_*` call uses it). */
+  clock?: MockClock;
 }
 
 /**
  * Opens a built app page (dist/apps/<app>/) at its window size (380x600 for
- * the Calculator) with src/lib/mock-appbridge.ts in place of the app host,
+ * the Calculator, 960x640 for Notes and the Viewer) with src/lib/mock-appbridge.ts in place of the app host,
  * under the same CSP as the surfaces, and waits until the page has drawn its
  * first frame and the host has answered `app_ready`.
  */
@@ -219,13 +229,19 @@ export async function mountApp(page: Page, app: string, opts: MountAppOptions = 
     target: "es2023",
   }).outputFiles[0]!.text;
   await page.setViewportSize(
-    app === "notes"
+    app === "notes" || app === "viewer"
       ? { width: 960, height: 640 }
       : app === "office" || app === "files" || app === "browser"
         ? { width: 1200, height: 720 }
         : app === "settings"
           ? (opts.size ?? { width: 900, height: 900 })
-          : { width: 380, height: 600 },
+          : app === "clock"
+            ? (opts.size ?? { width: 560, height: 664 })
+            : app === "store"
+              ? (opts.size ?? { width: 1000, height: 680 })
+              : app === "camera"
+                ? (opts.size ?? { width: 960, height: 220 })
+                : { width: 380, height: 600 },
   );
   await page.addInitScript({ content: appMockScript });
   await page.addInitScript(
@@ -237,6 +253,7 @@ export async function mountApp(page: Page, app: string, opts: MountAppOptions = 
       window.__mockApp!.replies = o.replies;
       window.__mockApp!.book = o.book as never;
       window.__mockApp!.fs = o.fs as never;
+      window.__mockApp!.clock = o.clock as never;
     },
     {
       grouping: opts.grouping ?? "indian",
@@ -246,10 +263,12 @@ export async function mountApp(page: Page, app: string, opts: MountAppOptions = 
       replies: opts.page ? { app_ready: { state: null, launch: { page: opts.page } }, ...opts.replies } : (opts.replies ?? {}),
       book: opts.book ?? null,
       fs: opts.fs ?? null,
+      clock: opts.clock ?? null,
     },
   );
   await page.goto(`${base}/apps/${app}/index.html${opts.hash ? `#${opts.hash}` : ""}`);
   await page.waitForFunction(() => window.__mockApp!.calls.some((c) => c.call === "app_ready"));
+  if (app === "clock") await page.getByRole("main").waitFor();
   if (app === "notes") {
     await page.getByRole("button", { name: "New note" }).waitFor();
     await page.evaluate(

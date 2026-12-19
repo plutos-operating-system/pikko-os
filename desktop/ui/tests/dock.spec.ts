@@ -574,14 +574,15 @@ test("apps open, raise and minimise", async ({ page }) => {
   ]);
 });
 
-test("All apps opens the command bar", async ({ page }) => {
+test("All apps slides the apps in from the side", async ({ page }) => {
   await open(page);
   await clearCalls(page);
   // The last thing in the dock, after the apps.
   const all = page.getByRole("button", { name: "All apps" });
   await expect(all).toBeVisible();
   await all.click();
-  expect(await calls(page)).toEqual([{ call: "shell_open", args: { target: "apps_grid" } }]);
+  // The side panel (board LaunchSide); its own All apps opens the whole grid.
+  expect(await calls(page)).toEqual([{ call: "shell_open", args: { target: "apps_side" } }]);
   // With no apps at all it is still there.
   await emit(page, { event: "dock", data: { pinned: [], running: [] } });
   await expect(all).toBeVisible();
@@ -1047,4 +1048,56 @@ test("autohide: it does not break the high-contrast dock or a right-to-left page
   expect(Math.abs(dock.x + dock.width / 2 - 720)).toBeLessThan(2);
   expect(dock.y + dock.height).toBe(900);
   await expect(page.getByRole("button", { name: "Firefox, open" })).toBeVisible();
+});
+
+// Task 24: an app's first-use question takes three answers: "This time",
+// "Always" (kept) and "No". Other questions keep their two.
+const RIGHTS_ID = "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+const FIRST_USE: Event = {
+  event: "agent_card",
+  data: {
+    kind: "needs_approval",
+    id: RIGHTS_ID,
+    summary: "Let Plutos see and use Mail?",
+    details: ["It will read what Mail shows and can press its buttons, asking first for anything risky."],
+    not_run: [],
+    approve_label: "This time",
+    place: null,
+    always_label: "Always",
+    decline_label: "No",
+  },
+};
+const KEPT: Event = {
+  event: "agent_card",
+  data: { kind: "done", message: "Okay, I'll read and use Mail from now on.", place: null, change_id: null },
+};
+
+test("first_use_question_offers_this_time_always_and_no", async ({ page }) => {
+  await open(page, [pushed(FIRST_USE)], { agent_approve_always: { delayMs: 100, ok: KEPT.data } });
+  await ready(page);
+  for (const name of ["This time", "Always", "No"]) {
+    await expect(card(page).getByRole("button", { name, exact: true })).toBeVisible();
+  }
+  await expect(card(page).getByRole("button", { name: "Not now" })).toHaveCount(0);
+  await card(page).getByRole("button", { name: "Always", exact: true }).dblclick();
+  await expect(card(page)).toContainText("from now on");
+  expect(await named(page, "agent_approve_always")).toEqual([
+    { call: "agent_approve_always", args: { id: RIGHTS_ID } },
+  ]);
+  expect(await named(page, "agent_approve")).toEqual([]);
+});
+
+test("first_use_question_no_declines_it", async ({ page }) => {
+  await open(page, [pushed(FIRST_USE)]);
+  await ready(page);
+  await card(page).getByRole("button", { name: "No", exact: true }).click();
+  await expect.poll(() => named(page, "agent_decline")).toEqual([{ call: "agent_decline", args: { id: RIGHTS_ID } }]);
+  expect(await named(page, "agent_approve_always")).toEqual([]);
+});
+
+test("a_question_without_always_keeps_two_answers", async ({ page }) => {
+  await open(page, [pushed(APPROVAL)]);
+  await ready(page);
+  await expect(card(page).getByRole("button", { name: "Always" })).toHaveCount(0);
+  await expect(card(page).getByRole("button", { name: "Not now" })).toBeVisible();
 });

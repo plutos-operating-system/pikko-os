@@ -1,5 +1,5 @@
 //! The menus the built-in apps publish to the menu bar (Task 24): the model,
-//! its limits, and the five fixed models (`desktop/apps/data/menus/*.json`,
+//! its limits, and the fixed models (`desktop/apps/data/menus/*.json`,
 //! built into the binary so no file has to be found at run time).
 //!
 //! Everything here is text the shell will show; none of it is trusted until
@@ -156,9 +156,10 @@ pub fn parse(json: &str) -> Result<Vec<MenuGroup>, MenuError> {
     Ok(groups)
 }
 
-/// The app ids that may publish a menu: the five built-in apps.
-pub const APP_IDS: [&str; 5] = [
+/// The app ids that may publish a menu: the built-in apps that have one.
+pub const APP_IDS: [&str; 6] = [
     "org.pikkoos.Calculator",
+    "org.pikkoos.Clock",
     "org.pikkoos.Notes",
     "org.pikkoos.Files",
     "org.pikkoos.Viewer",
@@ -169,6 +170,7 @@ pub const APP_IDS: [&str; 5] = [
 pub fn builtin(app_id: &str) -> Option<Vec<MenuGroup>> {
     let json = match app_id {
         "org.pikkoos.Calculator" => include_str!("../../apps/data/menus/calculator.json"),
+        "org.pikkoos.Clock" => include_str!("../../apps/data/menus/clock.json"),
         "org.pikkoos.Notes" => include_str!("../../apps/data/menus/notes.json"),
         "org.pikkoos.Files" => include_str!("../../apps/data/menus/files.json"),
         "org.pikkoos.Viewer" => include_str!("../../apps/data/menus/viewer.json"),
@@ -178,4 +180,39 @@ pub fn builtin(app_id: &str) -> Option<Vec<MenuGroup>> {
     // The files are ours and checked when the app starts; a bad one is a
     // build mistake, and the app then has no menu.
     parse(json).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fixed_menu_passes_the_check() {
+        for id in APP_IDS {
+            assert!(builtin(id).is_some_and(|menu| !menu.is_empty()), "{id}");
+        }
+        assert_eq!(builtin("org.pikkoos.Settings"), None);
+    }
+
+    #[test]
+    fn the_menu_of_clock() {
+        let menu = builtin("org.pikkoos.Clock").expect("a menu");
+        let groups: Vec<_> = menu.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(groups, ["File", "View"]);
+        let items = menu.iter().flat_map(|g| &g.items).filter(|i| !i.separator);
+        let ids: Vec<_> = items.map(|i| i.id.as_str()).collect();
+        // The page and the host go by these.
+        let wanted = [
+            "file.new_alarm",
+            "file.new_timer",
+            "file.close",
+            "view.alarms",
+            "view.stopwatch",
+            "view.world",
+        ];
+        assert_eq!(ids, wanted);
+        // The page takes Ctrl+N as well.
+        let new_alarm = &menu[0].items[0];
+        assert_eq!(new_alarm.shortcut.as_deref(), Some("Ctrl+N"));
+    }
 }

@@ -430,6 +430,7 @@ dependencies = [
  "iana-time-zone",
  "js-sys",
  "num-traits",
+ "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
 ]
@@ -691,6 +692,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "dlib"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
+dependencies = [
+ "libloading",
 ]
 
 [[package]]
@@ -1004,6 +1014,9 @@ dependencies = [
  "gio",
  "glib",
  "libc",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -1184,6 +1197,28 @@ version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b01e8b94529c2698b98f765b887f1e001b76195c1e25d1139aa9336019e745d"
 dependencies = [
+ "libc",
+ "system-deps 9.0.1",
+]
+
+[[package]]
+name = "glib-unix"
+version = "0.22.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc698e05c8483a899312f76b30b8d6d59e44f9e6ddf93a7487a6de34019b543d"
+dependencies = [
+ "futures-core",
+ "glib",
+ "glib-unix-sys",
+]
+
+[[package]]
+name = "glib-unix-sys"
+version = "0.22.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8644d8d71c4f25b27f775dc9bb4dcd69ff81de8614b23f16c2d7944c915e96ab"
+dependencies = [
+ "glib-sys",
  "libc",
  "system-deps 9.0.1",
 ]
@@ -1885,6 +1920,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2267,6 +2312,7 @@ dependencies = [
 name = "pap-schema"
 version = "0.4.1"
 dependencies = [
+ "libc",
  "prost",
  "serde",
  "serde_json",
@@ -2347,6 +2393,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "async-trait",
+ "chrono",
  "crc32fast",
  "flate2",
  "futures-util",
@@ -2370,6 +2417,7 @@ dependencies = [
  "pikko-os-core",
  "pikko-photos",
  "pikko-photos-core",
+ "pikko-ringer",
  "pikko-settings",
  "pikko-shell-core",
  "pikko-store",
@@ -2418,6 +2466,8 @@ name = "pikko-apps-core"
 version = "0.1.0"
 dependencies = [
  "chardetng",
+ "chrono",
+ "chrono-tz",
  "crc32fast",
  "deflate64",
  "encoding_rs",
@@ -2639,6 +2689,7 @@ dependencies = [
  "pikko-bridge",
  "pikko-ipc",
  "pikko-login",
+ "pikko-ringer",
  "pikko-shell-core",
  "pikko-signin-core",
  "pikko-web-host",
@@ -2781,6 +2832,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pikko-ringer"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "chrono",
+ "futures-util",
+ "pikko-apps-core",
+ "pikko-bridge",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "uuid",
+ "zbus",
+]
+
+[[package]]
 name = "pikko-session"
 version = "0.1.0"
 dependencies = [
@@ -2830,7 +2899,6 @@ dependencies = [
  "gtk4",
  "gtk4-layer-shell",
  "libc",
- "pap-schema",
  "pikko-app-bridge",
  "pikko-appmenu",
  "pikko-bridge",
@@ -2838,6 +2906,7 @@ dependencies = [
  "pikko-keyring-prompter",
  "pikko-login",
  "pikko-polkit",
+ "pikko-ringer",
  "pikko-session",
  "pikko-shell-core",
  "pikko-signin-core",
@@ -2943,16 +3012,20 @@ name = "pikko-web-host"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "gdk4-wayland",
+ "glib-unix",
  "gtk4",
  "gtk4-layer-shell",
- "libc",
  "pap-schema",
  "pap-tree",
  "pikko-app-bridge",
  "pikko-bridge",
+ "pikko-wl-protocols",
  "prost",
  "secrecy",
  "serde_json",
+ "wayland-backend",
+ "wayland-client",
  "webkit6",
 ]
 
@@ -2967,6 +3040,7 @@ dependencies = [
 name = "pikko-wl-protocols"
 version = "0.4.1"
 dependencies = [
+ "bitflags 2.13.2",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -3325,6 +3399,12 @@ checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
 ]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -4137,6 +4217,7 @@ dependencies = [
  "cc",
  "downcast-rs",
  "rustix",
+ "scoped-tls",
  "smallvec",
  "wayland-sys",
 ]
@@ -4208,6 +4289,9 @@ version = "0.31.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
+ "dlib",
+ "log",
+ "once_cell",
  "pkg-config",
 ]
 

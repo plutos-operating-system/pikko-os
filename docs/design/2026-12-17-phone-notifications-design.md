@@ -1,7 +1,7 @@
 # Phone control: notifications
 
 Status: **approved by the founder, 17 December 2026.** Building has started; nothing is deployed and no keys exist yet.
-Builds on: plutos-os `docs/design/2026-12-13-phone-control*.md` (three docs); plutos-mobile `docs/2026-12-15-plutos-mobile-app-design.md` §7 and, on `store-ready`, `docs/2026-12-17-phone-store-release-plan.md` (C9, D2, F5; the plan moved from `docs/superpowers/plans/`).
+Builds on: plutos-os `docs/design/2026-12-13-phone-control*.md` (three docs); plutos-mobile `docs/2026-12-15-plutos-mobile-app-design.md` §7 and, on `store-ready`, `docs/2026-12-17-phone-store-release-plan.md` (C9, D2, F5; the plan moved from `docs/plans/`).
 
 ## Decisions at a glance
 

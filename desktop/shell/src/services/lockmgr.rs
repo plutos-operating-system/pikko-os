@@ -138,7 +138,8 @@ pub fn lock_allowed(cmdline: &str, passwd_status: Option<&str>) -> bool {
     )
 }
 
-async fn may_lock() -> bool {
+/// [`lock_allowed`] for this session.
+pub async fn may_lock() -> bool {
     gio::spawn_blocking(|| {
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         // `passwd -S` with no name reports the caller's own account (passwd is setuid).

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.pikkoos.Ringer1
+Exec=/usr/libexec/pikko/pikko-ringer
+SystemdService=pikko-ringer.service

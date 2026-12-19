@@ -7,7 +7,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import ts from "typescript";
-import { clearCalls, mount } from "./harness";
+import { appCalls, clearCalls, emitApp, mount, mountApp } from "./harness";
 import * as pap from "../src/lib/pap/types";
 import type {
   PapPageFrame,
@@ -107,7 +107,7 @@ const TWINS: Record<string, string> = {
 };
 /** Proto messages with no JSON twin of their own: list wrappers (sent as
  * plain arrays), ParamValue (PapPageInvoke.params is a record) and Hello
- * (the interim carrier's, between host and helper). */
+ * (the compositor's hello request says it instead). */
 const NO_TWIN = new Set(["IdList", "U32List", "RelationList", "ParamValue", "Hello"]);
 /** Proto fields with no JSON twin: the page sends strings inline, so the
  * string table (new_strings) is the host's alone. */
@@ -415,6 +415,27 @@ test("see-only areas carry the SEE_ONLY bit, descendants and all", async ({ page
         .some((u) => u.id === mover.id && ((u.states ?? 0) & pap.STATE.SEE_ONLY) !== 0),
     )
     .toBe(true);
+});
+
+test("canvases, videos and marked elements are canvas nodes", async ({ page }) => {
+  await open(page, "canvas");
+  const nodes = nodesOf(await firstSnapshot(page));
+  const by = (k: string) => nodes.find((n) => n.key === k)!;
+  expect(by("bold")).toMatchObject({ role: "Button", name: "Bold" });
+  expect(by("drawing")).toMatchObject({ role: "Canvas", name: "Drawing" });
+  expect(by("clip")).toMatchObject({ role: "Canvas", name: "Clip" });
+  expect(by("slide")).toMatchObject({ role: "Canvas", name: "Slide 1" });
+  // A canvas is pixels: nothing inside it is read, but a secure part in it
+  // is still a node, so its bounds can be blacked out (and never a value).
+  const pin = by("pin");
+  expect(pin).toMatchObject({ role: "PasswordInput" });
+  expect(pin.value).toBeUndefined();
+  expect(pin.bounds!.w).toBeGreaterThan(0);
+  expect(by("slide").children ?? []).toEqual([pin.id]);
+  expect(nodes.some((n) => n.name === "Inner" || (n.name ?? "").includes("Quarterly"))).toBe(false);
+  // Its siblings stay a tree.
+  const bar = nodes.find((n) => n.role === "Toolbar" && n.name === "Format")!;
+  expect(bar.children).toContain(by("bold").id);
 });
 
 test("changing one attribute sends one field", async ({ page }) => {
@@ -788,37 +809,48 @@ test("secure text is never read", async ({ page }) => {
   }
 });
 
-test("a send that fails part way is followed by a snapshot", async ({ page }) => {
-  await open(page, "basic");
-  const seq = await firstSnapshot(page);
-  const m = new Mirror();
-  for (const f of seq) m.apply(f);
-  await page.locator("[data-pap-key=notes]").evaluate((t) => (t as HTMLTextAreaElement).focus());
-  await page.keyboard.type("a");
-  await settled(page);
-  let from = (await frames(page)).length;
-  for (const f of (await frames(page)).slice(seq.length, from)) m.apply(f);
-  // The batch for "b" is a text delta, then a diff (the caret); the diff fails.
-  const errors: string[] = [];
-  page.on("pageerror", (e) => errors.push(e.message));
-  await page.evaluate(() => (window.__papFailKind = "diff"));
-  await page.keyboard.type("b");
-  await settled(page);
-  expect(errors).toContain("the host refused the frame");
-  const partial = (await frames(page)).slice(from);
-  expect(partial.map((f) => f.kind)).toEqual(["text_delta"]);
-  for (const f of partial) m.apply(f);
-  from = (await frames(page)).length;
-  await page.keyboard.type("c");
-  await settled(page);
-  const after = (await frames(page)).slice(from);
-  // A fresh snapshot, not a delta on top of a copy that missed a frame; the
-  // refused frame kept no seq.
-  expect(after[0]).toMatchObject({ kind: "snapshot", seq: from + 1 });
-  const notes = nodesOf(after).find((n) => n.key === "notes")!;
-  expect(notes.value).toEqual({ text: "abc" });
-  await expectMirrorMatches(page, m, after);
-});
+// WebKit sends `selectionchange` after the input event, sometimes late enough
+// to be a pass of its own, and any pass makes good a failed one. So what is
+// pinned is which frame comes next, not which event brings it; the second run
+// makes the late event certain.
+for (const late of [false, true]) {
+  test(`a send that fails part way is followed by a snapshot${late ? ", whatever event comes next" : ""}`, async ({
+    page,
+  }) => {
+    await open(page, "basic");
+    const seq = await firstSnapshot(page);
+    const m = new Mirror();
+    for (const f of seq) m.apply(f);
+    await page.locator("[data-pap-key=notes]").evaluate((t) => (t as HTMLTextAreaElement).focus());
+    await page.keyboard.type("a");
+    await settled(page);
+    const from = (await frames(page)).length;
+    for (const f of (await frames(page)).slice(seq.length, from)) m.apply(f);
+    // The batch for "b" is a text delta, then a diff (the caret); the diff fails.
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.evaluate(() => (window.__papFailKind = "diff"));
+    await page.keyboard.type("b");
+    await settled(page);
+    if (late) {
+      await page.evaluate(() => document.dispatchEvent(new Event("selectionchange")));
+      await settled(page);
+      expect((await frames(page)).length, "one event is enough").toBeGreaterThan(from + 1);
+    }
+    await page.keyboard.type("c");
+    await settled(page);
+    expect(errors).toEqual(["the host refused the frame"]);
+    const [delta, ...after] = (await frames(page)).slice(from);
+    expect(delta!.kind).toBe("text_delta");
+    m.apply(delta!);
+    // A fresh snapshot, not a delta on top of a copy that missed a frame; the
+    // refused frame kept no seq.
+    expect(after[0]).toMatchObject({ kind: "snapshot", seq: from + 2 });
+    await expectMirrorMatches(page, m, after);
+    const notes = [...m.nodes.values()].find((n) => n.key === "notes")!;
+    expect(notes.value).toEqual({ text: "abc" });
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Invokes: standard verbs and app verbs
@@ -881,6 +913,31 @@ test("press_clicks_without_focusing_window", async ({ page }) => {
   // Disabled after the last frame: the page checks the element as it is now.
   await page.locator("[data-pap-key=count]").evaluate((b) => ((b as HTMLButtonElement).disabled = true));
   expect((await invoke(page, { node: count.id, action: V.press })).status).toBe("refused");
+  expect(await log(page)).toEqual(["count clicked"]);
+});
+
+// A provider keeps each node's id for the life of its surface (Task 26): an
+// invoke resolved against the tree from before a re-observe reaches the same
+// element after it, even when what is around it changed meanwhile.
+test("a node keeps its id when observed again, and an invoke from before still reaches it", async ({ page }) => {
+  await open(page, "actions");
+  const seq = await firstSnapshot(page);
+  const count = keyed(seq, "count");
+  await settled(page);
+  await page.evaluate(() => window.__papProvider!.observed(false));
+  // While nobody looks, a button appears before it.
+  await page.evaluate(() => {
+    const b = document.createElement("button");
+    b.textContent = "Early";
+    document.querySelector("[data-pap-key=count]")!.before(b);
+  });
+  const from = (await frames(page)).length;
+  await page.evaluate(() => window.__papProvider!.observed(true));
+  const again = await firstSnapshot(page, from);
+  expect(keyed(again, "count").id).toBe(count.id);
+  const early = nodesOf(again).find((n) => n.name === "Early")!;
+  expect(nodesOf(seq).some((n) => n.id === early.id)).toBe(false);
+  expect(await invoke(page, { node: count.id, action: V.press })).toMatchObject({ status: "done" });
   expect(await log(page)).toEqual(["count clicked"]);
 });
 
@@ -997,11 +1054,28 @@ test("app_verb_runs_and_returns_undo_token", async ({ page }) => {
       },
       { index: 101, id: "doc.undo", label: "Undo", params: [{ name: "token", kind: "string" }], risk: "change", undo: "none" },
     ]);
+  // The page's root offers them: that is the node they are chosen from.
+  const rootOffers = (all: PapPageFrame[]) => {
+    const root = all.find((f) => f.kind === "snapshot")!.root;
+    const said = all.flatMap((f) => (f.kind === "snapshot" ? f.nodes : f.kind === "diff" ? f.upserts : []));
+    const last = said.filter((n) => n.id === root && n.actions !== undefined).at(-1);
+    return (last?.actions ?? []).filter((a) => a >= pap.FIRST_APP_VERB);
+  };
+  expect(rootOffers(await frames(page))).toEqual([100, 101]);
   // A fresh snapshot carries them too.
   const at = (await frames(page)).length;
   await page.evaluate(() => window.__papProvider!.snapshot());
   const again = await firstSnapshot(page, at);
   expect(again.flatMap((f) => (f.kind === "snapshot" ? (f.actions ?? []) : [])).map((a) => a.index)).toEqual([100, 101]);
+  expect(rootOffers(again)).toEqual([100, 101]);
+  // One taken away leaves the root at once, with nothing else changing.
+  await page.evaluate(() => {
+    const off = window.__papVerbs!.registerVerb({ id: "doc.gone", label: "Gone", params: [], risk: "read", undo: "none" }, async () => ({ status: "done" }));
+    (window as unknown as { __off: () => void }).__off = off;
+  });
+  await expect.poll(async () => rootOffers(await frames(page))).toEqual([100, 101, 102]);
+  await page.evaluate(() => (window as unknown as { __off: () => void }).__off());
+  await expect.poll(async () => rootOffers(await frames(page))).toEqual([100, 101]);
 
   // Called without a node; the same request sent twice runs once.
   const inv = { requestId: 777, action: 100, params: { text: "Hello" } };
@@ -1028,7 +1102,7 @@ test("app_verb_runs_and_returns_undo_token", async ({ page }) => {
   });
   await expect
     .poll(async () => (await frames(page)).slice(at2).flatMap((f) => (f.kind === "diff" ? (f.actions ?? []) : [])))
-    .toEqual([{ index: 102, id: "sheet.undo", label: "Undo", params: [{ name: "token", kind: "string" }], risk: "change", undo: "none" }]);
+    .toEqual([{ index: 103, id: "sheet.undo", label: "Undo", params: [{ name: "token", kind: "string" }], risk: "change", undo: "none" }]);
   // Its token is a string param: anything else is refused, never run.
   expect((await invoke(page, { action: 101, params: { token: 1 } })).status).toBe("refused");
   expect(await runs(page)).toEqual(["add Hello", "undo line-1"]);
@@ -1444,3 +1518,126 @@ test("app provider talks to its host through the bridge", async ({ page }) => {
   await settled(page);
   expect(await bridgeCalls(page)).toEqual([]);
 });
+
+// ---------------------------------------------------------------------------
+// Busy and idle (Task 29, settle.ts)
+// ---------------------------------------------------------------------------
+
+/** The settle frames among `fs`: their busy, in order. */
+const settles = (fs: PapPageFrame[]) => fs.flatMap((f) => (f.kind === "settle" ? [f.busy] : []));
+
+test("app_call_in_flight_is_busy", async ({ page }) => {
+  await mount(page, "testpage", [], {
+    query: "?probe=pap&fixture=actions&carrier=app",
+    replies: {
+      pap_open: { ok: { on: true } },
+      // The page's own frames going out slowly are not the app being busy.
+      pap_frame: { delayMs: 300 },
+      docs_export: { ok: { name: "Notes.pdf" }, delayMs: 600 },
+    } as never,
+  });
+  await expect.poll(async () => sentFrames(await bridgeCalls(page)).some((f) => f.kind === "snapshot" && !f.more)).toBe(true);
+  await page.waitForFunction(() => window.__papAppCall !== undefined);
+  // The page may have been busy loading when observed; that is over.
+  await expect.poll(async () => settles(sentFrames(await bridgeCalls(page))).at(-1) ?? false).toBe(false);
+  await settled(page);
+  const from = settles(sentFrames(await bridgeCalls(page))).length;
+
+  // A call to the host: busy until its answer, then idle. Two at once:
+  // idle only once the last has its answer.
+  const mid = await page.evaluate(async () => {
+    const said = () =>
+      (window.__mockBridge!.calls as unknown as { call: string; args?: { frame?: { kind: string; busy?: boolean } } }[])
+        .flatMap((c) => (c.call === "pap_frame" && c.args?.frame?.kind === "settle" ? [c.args.frame.busy] : []));
+    const call = () => window.__papAppCall!({ call: "docs_export", args: { doc: 1, format: "pdf" } });
+    const a = call();
+    await new Promise((r) => setTimeout(r, 200));
+    const b = call();
+    await a;
+    await new Promise((r) => setTimeout(r, 50));
+    const first = said();
+    await b;
+    return first;
+  });
+  expect(mid.slice(from)).toEqual([true]);
+  await expect.poll(async () => settles(sentFrames(await bridgeCalls(page))).slice(from)).toEqual([true, false]);
+});
+
+test("busy_sources_combine_and_idle_comes_after_the_last", async ({ page }) => {
+  await open(page, "basic");
+  await firstSnapshot(page);
+  await settled(page);
+  const from = (await frames(page)).length;
+  const root = "section[aria-label='PAP fixture']";
+  // A save says busy; the root says aria-busy meanwhile; the save ends.
+  await page.evaluate(() => window.__papProvider!.settle(true));
+  await page.locator(root).evaluate((r) => r.setAttribute("aria-busy", "true"));
+  await settled(page);
+  await page.evaluate(() => window.__papProvider!.settle(false));
+  await settled(page);
+  expect(settles((await frames(page)).slice(from))).toEqual([true]);
+  // The root is idle too: now idle, once.
+  await page.locator(root).evaluate((r) => r.removeAttribute("aria-busy"));
+  await expect.poll(async () => settles((await frames(page)).slice(from))).toEqual([true, false]);
+  // An idle with nothing busy says nothing.
+  await page.evaluate(() => window.__papProvider!.settle(false));
+  await settled(page);
+  expect(settles((await frames(page)).slice(from))).toEqual([true, false]);
+});
+
+test("save_reports_busy_then_idle", async ({ page }) => {
+  await mountApp(page, "office", {
+    replies: { pap_open: { on: true }, office_recent: { files: [] } },
+    book: { name: "Marks.pikkosheet", token: "tok-marks", cells: { A1: "Name", B1: "Mark", A2: "Asha", B2: "40" } },
+  });
+  await expect.poll(async () => (await appCalls(page)).some((c) => c.call === "office_dirty")).toBe(true);
+  await emitApp(page, { event: "office_open", data: { open: [{ kind: "sheet", token: "tok-marks", name: "Marks.pikkosheet" }] } });
+  await expect(page.getByRole("tab", { name: /Marks/ })).toBeVisible();
+  // The workbook's tab (0): its frames as the host gets them.
+  const tabFrames = () =>
+    page.evaluate(() => {
+      const m = window.__mockApp!;
+      return structuredClone(m.calls.flatMap((c, i) => (c.call === "pap_frame" && (m.tabs[i] ?? -1) === 0 ? [c.args.frame] : []))) as PapPageFrame[];
+    });
+  await expect.poll(async () => (await tabFrames()).some((f) => f.kind === "snapshot" && !f.more)).toBe(true);
+  // Opening may have been busy; it is over.
+  await expect.poll(async () => settles(await tabFrames()).at(-1) ?? false).toBe(false);
+  const sheet = page.frameLocator('iframe[title^="Spreadsheet"]');
+  // A change, so there is something to save; then idle again.
+  await sheet.getByRole("grid").focus();
+  await page.keyboard.type("5");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await appCalls(page)).some((c) => c.call === "sheets_set_cell" || c.call === "sheets_apply")).toBe(true);
+  await expect.poll(async () => settles(await tabFrames()).at(-1) ?? false).toBe(false);
+  const from = (await tabFrames()).length;
+  // The host's answer to the save waits until the test lets it go.
+  await page.evaluate(() => {
+    type Pikko = { postMessage(m: string): Promise<unknown> };
+    const w = window as unknown as { webkit: { messageHandlers: { pikko: Pikko } }; __letGo?: () => void };
+    const pikko = w.webkit.messageHandlers.pikko;
+    const send = pikko.postMessage.bind(pikko);
+    pikko.postMessage = async (m) => {
+      const answer = await send(m);
+      if ((JSON.parse(m) as { body: { call: string } }).body.call === "sheets_save") {
+        pikko.postMessage = send;
+        await new Promise<void>((ok) => (w.__letGo = ok));
+      }
+      return answer;
+    };
+  });
+  await sheet.getByRole("button", { name: "Save", exact: true }).click();
+  await page.waitForFunction(() => (window as unknown as { __letGo?: () => void }).__letGo !== undefined);
+  // Saving: busy (other calls, an autosave say, may come and go around it,
+  // but never an idle while the save is under way).
+  await expect.poll(async () => settles((await tabFrames()).slice(from)).at(-1)).toBe(true);
+  const saving = (await tabFrames()).length;
+  await settled(page);
+  await page.waitForTimeout(300);
+  expect(settles((await tabFrames()).slice(saving))).not.toContain(false);
+  expect(settles((await tabFrames()).slice(from)).at(-1)).toBe(true);
+  await page.evaluate(() => (window as unknown as { __letGo: () => void }).__letGo());
+  // Saved: idle.
+  await expect.poll(async () => settles((await tabFrames()).slice(from)).at(-1)).toBe(false);
+  expect((await appCalls(page)).some((c) => c.call === "sheets_save")).toBe(true);
+});
+

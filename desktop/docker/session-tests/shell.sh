@@ -28,6 +28,8 @@
 # shell_json EXPR              a Python expression over the state `s`, e.g.
 #                              shell_json 'len(s["surfaces"])'
 # shell_call_as SURFACE JSON   CallAs(); prints the Reply JSON
+# atspi_press NAME             press the pikko-shell button named exactly NAME through AT-SPI
+#                              (as a screen reader would; a keyboard-style press, no pointer)
 # json_get JSON EXPR           a Python expression over parsed JSON `j`
 # proc_tcp_sockets PID…        TCP sockets (local remote state) those processes
 #                              own, from /proc (what `ss -tnp` shows; the rig
@@ -128,6 +130,39 @@ json_get() {
 
 shell_call_as() {
   shell_test CallAs "$1" "$2"
+}
+
+atspi_press() {
+  python3 - "$1" <<'PY'
+import sys
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+want = sys.argv[1]
+
+
+def find(acc, inside):
+    name = acc.get_name() or ""
+    inside = inside or (acc.get_role_name() == "application" and "pikko" in name.lower())
+    if inside and acc.get_role_name() in ("button", "push button") and name == want:
+        return acc
+    for i in range(acc.get_child_count()):
+        c = acc.get_child_at_index(i)
+        if c is not None:
+            hit = find(c, inside)
+            if hit is not None:
+                return hit
+    return None
+
+
+hit = find(Atspi.get_desktop(0), False)
+if hit is None:
+    sys.exit(f"no button {want!r}")
+hit.get_action_iface().do_action(0)
+PY
 }
 
 proc_tcp_sockets() {

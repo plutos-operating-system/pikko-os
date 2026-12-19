@@ -2,10 +2,11 @@
 // session's desktop. The page is see-through: the wallpaper is its own window
 // behind it, and everything here floats on it as a white panel. Left, the
 // apps and the jobs the assistant keeps ("Working for you"); then one thread
-// with the assistant, which speaks first, and a composer. Cards in the thread: brief, file, "Needs your OK", progress, a
-// new job, a notice. Nothing here names a path or a command: files are
-// tokens the host issued, jobs are ids agentd gave, and every string from
-// agentd or the model is shown as a text node.
+// with the assistant, which speaks first, and a composer. Cards in the
+// thread: brief, file, "Needs your OK", progress, a new job, a notice; alarms
+// and timers are rows without a card. Nothing here names a path or a
+// command: files are tokens the host issued, jobs are ids agentd gave, and
+// every string from agentd or the model is shown as a text node.
 //
 // The thread is saved by the host (`home_thread_save`, debounced) and read
 // at the start (`home_thread_load`). Approvals are agentd's: Approve and
@@ -25,11 +26,13 @@ import type { HomeAssistantMode } from "../../gen/HomeAssistantMode";
 import type { HomeJob } from "../../gen/HomeJob";
 import type { HomeJobSpec } from "../../gen/HomeJobSpec";
 import type { Where } from "../../gen/Where";
+import { ClockRows } from "./clock";
 import { ReviewCard } from "./review";
 import { Button } from "../../lib/components/Button";
 import { AppIcon, appIconKey } from "../../lib/components/AppIcon";
 import { Logo, LogoMark } from "../../lib/components/Logo";
 import {
+  type ClockRow,
   APPS,
   backdropOf,
   EMPTY_THREAD,
@@ -105,6 +108,8 @@ function Home() {
   const approvalJob = useRef(new Map<string, string>());
   const runWhenListed = useRef<string | null>(null);
   const lastAsk = useRef<string | null>(null);
+  // Each ask's number: the newest one decides when "Thinking…" goes.
+  const latest = useRef(0);
   const loadedRef = useRef(false);
 
   const add = (...more: Item[]) =>
@@ -143,6 +148,10 @@ function Home() {
         if (d.message) more.push({ id: newId("a"), at: nowSecs(), kind: "assistant", text: d.message, place: d.place });
         for (const f of d.files) more.push(fileItem(f));
         add(...more);
+      }),
+      on("home_clock", (d) => {
+        // What was set is always shown, also when the person has asked something else since.
+        add({ id: newId("c"), at: nowSecs(), kind: "clock", text: d.message, rows: d.rows });
       }),
       on("home_jobs", (d) => {
         setJobs(d.jobs);
@@ -303,13 +312,15 @@ function Home() {
 
   async function ask(t: string) {
     lastAsk.current = t;
+    const mine = ++latest.current;
     setWorking({ place: null });
     try {
       await call({ call: "home_ask", args: { text: t } });
     } catch (e) {
-      setWorking(null);
       notice(message(e), "retry");
     }
+    // An older ask that ends later leaves the newest one's "Thinking…" alone.
+    if (mine === latest.current) setWorking(null);
   }
 
   function send(raw?: string) {
@@ -373,6 +384,27 @@ function Home() {
       notice(message(e));
     }
     setBusyFor(i.id, null);
+  }
+
+  async function actOnClock(i: Extract<Item, { kind: "clock" }>, row: ClockRow, act: "change" | "turn_off") {
+    const key = clockKey(i.id, row);
+    if (busy[key]) return;
+    setBusyFor(key, act);
+    try {
+      // "opened"; "off"; "stopped": a timer, or an alarm that rang and still counts for its next
+      // days; "gone": there is no such one any more.
+      const did = await call({ call: "home_clock_act", args: { id: row.id, kind: row.kind, title: row.title, act } });
+      if (act === "change" && did !== "gone") {
+        await call({ call: "home_side_panel", args: { on: true } }).catch(() => undefined);
+      } else {
+        const now: Partial<ClockRow> =
+          did === "gone" ? { gone: true } : did === "stopped" && row.kind === "alarm" ? { stopped: true } : { on: false };
+        patch(i.id, (x) => (x.kind === "clock" ? { ...x, rows: x.rows.map((r) => (r === row ? { ...r, ...now } : r)) } : x));
+      }
+    } catch (e) {
+      notice(message(e));
+    }
+    setBusyFor(key, null);
   }
 
   async function startJob(i: Extract<Item, { kind: "job_draft" }>, once: boolean) {
@@ -619,6 +651,8 @@ function Home() {
               onDecline={decline}
               onUndo={undo}
               onOpen={openFile}
+              clockBusy={(row) => busy[clockKey(i.id, row)]}
+              onClock={actOnClock}
               onStart={startJob}
               onChange={changeJob}
               onRetry={() => lastAsk.current && void ask(lastAsk.current)}
@@ -694,6 +728,10 @@ function Home() {
   );
 }
 
+function clockKey(item: string, r: ClockRow): string {
+  return `${item}-${r.kind}-${r.id}`;
+}
+
 function rank(j: HomeJob): number {
   return { waiting: 0, running: 1, idle: 2, paused: 3 }[j.state];
 }
@@ -705,6 +743,8 @@ type ItemProps = {
   onDecline(i: Extract<Item, { kind: "approval" }>): void;
   onUndo(i: Extract<Item, { kind: "assistant" }>): void;
   onOpen(i: Extract<Item, { kind: "file" }>, how: "default" | "files" | "terminal"): void;
+  clockBusy(row: ClockRow): string | undefined;
+  onClock(i: Extract<Item, { kind: "clock" }>, row: ClockRow, act: "change" | "turn_off"): void;
   onStart(i: Extract<Item, { kind: "job_draft" }>, once: boolean): void;
   onChange(i: Extract<Item, { kind: "job_draft" }>): void;
   onRetry(): void;
@@ -767,6 +807,8 @@ function ThreadItem(p: ItemProps) {
           </div>
         </section>
       );
+    case "clock":
+      return <ClockRows text={i.text} rows={i.rows} busy={p.clockBusy} onAct={(row, act) => p.onClock(i, row, act)} />;
     case "approval":
       return <Approval {...p} i={i} />;
     case "progress":

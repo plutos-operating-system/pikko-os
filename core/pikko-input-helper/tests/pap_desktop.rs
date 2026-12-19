@@ -20,8 +20,8 @@ use pap::desktop::{
     Desktop, PROTECTED_NAME, SYSTEM_PROMPT_NAME, SourceRef, VerbRoute, View, ref_element,
     strings_fit,
 };
-use pap::interim::{NativeSource, SharedSources, SurfaceName, Taken};
 use pap::serve::serve;
+use pap::sources::{NativeSource, SharedSources, Taken};
 use pap_schema::{
     Body, Frame, MAX_STRING_TABLE_BYTES, MAX_STRINGS, StringTable, decode_frame, encode_frame,
     encode_parts, pb,
@@ -84,8 +84,18 @@ fn keepass_window() -> CompWindow {
     w
 }
 
-fn no_scope(_: i32) -> Option<String> {
-    None
+/// The unit each test process runs in (none: unproven, never read).
+fn no_scope(pid: i32) -> Option<String> {
+    let app = match pid {
+        46 => APP,
+        47 => "org.example.Mail2",
+        76 | 77 => "org.example.Other",
+        99 => KEEPASS,
+        10 => NOTES,
+        11 => SHEETS,
+        _ => return None,
+    };
+    Some(app.into())
 }
 
 /// What the shell's guard said, as `serve` takes it.
@@ -1159,25 +1169,35 @@ fn feed(s: &mut NativeSource, frames: &[Frame]) {
 }
 
 /// An app's surface with `nodes` (the first is the root) and `actions`.
-fn app_source(pid: i32, app: &str, nodes: Vec<Node>, actions: Vec<Action>) -> NativeSource {
+fn app_source(window: u64, app: &str, nodes: Vec<Node>, actions: Vec<Action>) -> NativeSource {
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut s = NativeSource::new(pid, SurfaceName::App(app.into()), tx);
+    let mut s = NativeSource::window(window, app.into(), SEE | SEE_TEXT | ACT, tx);
     feed(&mut s, &Provider::new().snapshot(nodes, actions));
     s
 }
 
-fn shared(list: Vec<(u32, NativeSource)>) -> SharedSources {
+const SEE: u32 = 1;
+const SEE_TEXT: u32 = 2;
+const ACT: u32 = 4;
+
+/// Each under its window's id as its tag (a shell surface from 20 on).
+fn shared(list: Vec<NativeSource>) -> SharedSources {
     let sources = SharedSources::default();
-    for (tag, s) in list {
-        let pid = s.pid;
-        assert!(sources.lock().unwrap().add(pid, tag, s));
+    for (i, s) in list.into_iter().enumerate() {
+        let tag = s.window_id.unwrap_or(20 + i as u64);
+        add(&sources, tag as u32, s);
     }
     sources
 }
 
-fn source_ref(sources: &SharedSources, pid: i32, tag: u32) -> SourceRef {
-    let serial = sources.lock().unwrap().get(pid, tag).unwrap().serial;
-    SourceRef { pid, tag, serial }
+fn add(sources: &SharedSources, tag: u32, s: NativeSource) {
+    let limits = pikko::config::RingLimits::default();
+    assert!(sources.lock().unwrap().add_ring(tag, s, &limits).is_ok());
+}
+
+fn source_ref(sources: &SharedSources, tag: u32) -> SourceRef {
+    let serial = sources.lock().unwrap().get(tag).unwrap().serial;
+    SourceRef { tag, serial }
 }
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> Option<RectI> {
@@ -1209,7 +1229,7 @@ fn new_note(id: u64, actions: Vec<u32>) -> Node {
 /// The practice mail window's tree, from its own provider.
 fn mail_source() -> NativeSource {
     app_source(
-        46,
+        1,
         APP,
         vec![root("Practice Mail", vec![2]), new_note(2, vec![1])],
         vec![],
@@ -1265,7 +1285,7 @@ fn has_key(m: &Mirror, key: &str) -> bool {
 #[test]
 fn native_tree_wins_over_atspi() {
     let mut d = Desktop::new();
-    let native = shared(vec![(1, mail_source())]);
+    let native = shared(vec![mail_source()]);
     let (u, reader) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let m = mirror_of(&u);
     let w = root_children(&m)[0];
@@ -1342,7 +1362,7 @@ fn secure_value_from_provider_is_dropped() {
             ..Node::new(5, Role::PasswordInput)
         },
     ];
-    let native = shared(vec![(1, app_source(46, APP, nodes, vec![]))]);
+    let native = shared(vec![app_source(1, APP, nodes, vec![])]);
     let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let m = mirror_of(&u);
     for name in ["Password", "PIN", "Wrapped", "Inner"] {
@@ -1371,7 +1391,7 @@ fn text_delta_on_secure_node_is_dropped() {
         ..Node::new(3, Role::TextInput)
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut s = NativeSource::new(46, SurfaceName::App(APP.into()), tx);
+    let mut s = NativeSource::window(1, APP.into(), SEE | SEE_TEXT | ACT, tx);
     feed(
         &mut s,
         &p.snapshot(
@@ -1398,7 +1418,7 @@ fn text_delta_on_secure_node_is_dropped() {
         })),
     ];
     feed(&mut s, &deltas);
-    let native = shared(vec![(1, s)]);
+    let native = shared(vec![s]);
     let (first, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let mut m = mirror_of(&first);
     assert_eq!(m.iter().find(|n| n.name == "Password").unwrap().value, None);
@@ -1418,7 +1438,7 @@ fn text_delta_on_secure_node_is_dropped() {
         vec![],
     );
     feed(
-        native.lock().unwrap().get_mut(46, 1).unwrap(),
+        native.lock().unwrap().get_mut(1).unwrap(),
         std::slice::from_ref(&change),
     );
     let (second, _) = read_native(
@@ -1437,7 +1457,7 @@ fn text_delta_on_secure_node_is_dropped() {
 #[test]
 fn provider_gone_falls_back_to_bridge() {
     let mut d = Desktop::new();
-    let native = shared(vec![(1, mail_source())]);
+    let native = shared(vec![mail_source()]);
     let json = fixture("practice-mail.json");
     let windows = [mail_window()];
     let (first, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
@@ -1445,11 +1465,11 @@ fn provider_gone_falls_back_to_bridge() {
     let mut m = mirror_of(&first);
     let window = root_children(&m)[0].id;
     let button = keyed(&m, "notes.new").id;
-    let me = source_ref(&native, 46, 1);
+    let me = source_ref(&native, 1);
     assert_eq!(d.node_source(button), Some((me.clone(), 2)));
 
     // The app closes its socket: the source goes.
-    assert!(native.lock().unwrap().remove(46, 1).is_some());
+    assert!(native.lock().unwrap().remove(1).is_some());
     let (second, _) = read_native(&mut d, &windows, &native, &req(Some(s1), PapScope::All));
     apply(&mut m, &second);
     let w = root_children(&m)[0];
@@ -1504,6 +1524,123 @@ fn sheets_window() -> CompWindow {
     w
 }
 
+/// A provider's ids hold for one observation (Task 26 ruling): pap-web
+/// numbers them afresh when it is observed again. So a ref from before a
+/// re-observe names nothing afterwards, never the node that now has the
+/// provider's old id.
+#[test]
+fn a_ref_from_before_a_reobserve_never_names_another_node() {
+    let mut d = Desktop::new();
+    let windows = [notes_window()];
+    let native = shared(vec![app_source(
+        5,
+        NOTES,
+        vec![root("Notes", vec![2]), new_note(2, vec![1])],
+        vec![],
+    )]);
+    let (u, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
+    let old = keyed(&mirror_of(&u), "notes.new").id;
+    let seen = Some(last_seq(&u));
+    let old_ref = format!("#{old}");
+    let json = fixture("practice-mail.json");
+    assert!(ref_now_with(&mut d, &json, &windows, Some(&native), &old_ref, seen).is_some());
+
+    // Observed again: the app's id 2 is now another button.
+    {
+        let mut s = native.lock().unwrap();
+        let src = s.get_mut(5).unwrap();
+        src.reobserve();
+        let delete = Node {
+            name: "Delete".into(),
+            key: Some("notes.delete".into()),
+            states: States::ENABLED,
+            bounds: rect(10, 20, 100, 30),
+            actions: vec![1],
+            ..Node::new(2, Role::Button)
+        };
+        feed(
+            src,
+            &Provider::new().snapshot(vec![root("Notes", vec![2]), delete], vec![]),
+        );
+    }
+    let (u2, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
+    let m2 = mirror_of(&u2);
+    let delete = keyed(&m2, "notes.delete").id;
+    assert_ne!(delete, old, "the new button has a new id");
+    assert_eq!(d.node_source(old), None, "the old id names nothing");
+    assert!(
+        ref_now_with(
+            &mut d,
+            &json,
+            &windows,
+            Some(&native),
+            &old_ref,
+            Some(last_seq(&u2))
+        )
+        .is_none(),
+        "the old ref is gone, never the Delete button"
+    );
+}
+
+/// The app's own resync snapshot, in its old numbering, may come after the
+/// helper asked for a new observation and before the app heard of it. Every
+/// snapshot gives the source a new serial, so one (serial, id) never names
+/// two nodes: the old-numbering tree and the new one never share an id.
+#[test]
+fn an_old_numbering_snapshot_after_a_reobserve_never_shares_ids_with_the_new() {
+    let mut d = Desktop::new();
+    let windows = [notes_window()];
+    let new_note_tree = || vec![root("Notes", vec![2]), new_note(2, vec![1])];
+    let native = shared(vec![app_source(5, NOTES, new_note_tree(), vec![])]);
+    read_native(&mut d, &windows, &native, &req(None, PapScope::All));
+    {
+        let mut s = native.lock().unwrap();
+        let src = s.get_mut(5).unwrap();
+        src.reobserve();
+        // The old numbering's snapshot lands first.
+        feed(src, &Provider::new().snapshot(new_note_tree(), vec![]));
+    }
+    let (u, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
+    let interim = keyed(&mirror_of(&u), "notes.new").id;
+    let interim_ref = format!("#{interim}");
+    let json = fixture("practice-mail.json");
+    {
+        // Then the new observation's, where the app's id 2 is another button.
+        let mut s = native.lock().unwrap();
+        let delete = Node {
+            name: "Delete".into(),
+            key: Some("notes.delete".into()),
+            states: States::ENABLED,
+            bounds: rect(10, 20, 100, 30),
+            actions: vec![1],
+            ..Node::new(2, Role::Button)
+        };
+        feed(
+            s.get_mut(5).unwrap(),
+            &Provider::new().snapshot(vec![root("Notes", vec![2]), delete], vec![]),
+        );
+    }
+    let (u2, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
+    let delete = keyed(&mirror_of(&u2), "notes.delete").id;
+    assert_ne!(
+        delete, interim,
+        "the Delete button never takes New note's id"
+    );
+    assert_eq!(d.node_source(interim), None);
+    assert!(
+        ref_now_with(
+            &mut d,
+            &json,
+            &windows,
+            Some(&native),
+            &interim_ref,
+            Some(last_seq(&u2))
+        )
+        .is_none(),
+        "the interim ref names nothing"
+    );
+}
+
 fn ids_of(m: &Mirror) -> Vec<u64> {
     m.iter().map(|n| n.id).collect()
 }
@@ -1524,8 +1661,8 @@ fn native_ids_are_renumbered_and_never_reused() {
         ]
     };
     let native = shared(vec![
-        (1, app_source(10, NOTES, tree("Notes"), vec![])),
-        (1, app_source(11, SHEETS, tree("Marks"), vec![])),
+        app_source(5, NOTES, tree("Notes"), vec![]),
+        app_source(6, SHEETS, tree("Marks"), vec![]),
     ]);
     let windows = [notes_window(), sheets_window()];
     let (u, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
@@ -1538,7 +1675,7 @@ fn native_ids_are_renumbered_and_never_reused() {
         1 + 2 * 3,
         "the desktop, two windows of three nodes"
     );
-    let (notes, sheets) = (source_ref(&native, 10, 1), source_ref(&native, 11, 1));
+    let (notes, sheets) = (source_ref(&native, 5), source_ref(&native, 6));
     let buttons: Vec<u64> = m
         .iter()
         .filter(|n| n.key.as_deref() == Some("notes.new"))
@@ -1563,22 +1700,23 @@ fn native_ids_are_renumbered_and_never_reused() {
     // helper, with ids never used before.
     {
         let mut s = native.lock().unwrap();
-        s.remove(10, 1);
-        assert!(s.add(10, 1, app_source(10, NOTES, tree("Notes"), vec![])));
+        s.remove(5);
+        let again = app_source(5, NOTES, tree("Notes"), vec![]);
+        assert!(s.add_ring(5, again, &Default::default()).is_ok());
     }
     let (third, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
     let m3 = mirror_of(&third);
     let notes_now: Vec<u64> = m3
         .iter()
         .filter(|n| matches!(n.name.as_str(), "New note" | "Title"))
-        .filter(|n| d.node_source(n.id).is_some_and(|(s, _)| s.pid == 10))
+        .filter(|n| d.node_source(n.id).is_some_and(|(s, _)| s.tag == 5))
         .map(|n| n.id)
         .collect();
     assert_eq!(notes_now.len(), 2);
     for id in &notes_now {
         assert!(!unique.contains(id), "id {id} was used before");
     }
-    assert_ne!(source_ref(&native, 10, 1), notes, "a new source");
+    assert_ne!(source_ref(&native, 5), notes, "a new source");
     assert_eq!(
         d.node_source(buttons[0]),
         None,
@@ -1601,23 +1739,17 @@ fn app_verb_indices_are_remapped_and_route_back() {
         },
     ];
     let native = shared(vec![
-        (
-            1,
-            app_source(
-                10,
-                NOTES,
-                notes_tree.clone(),
-                vec![verb(100, "notes.new", "New note")],
-            ),
+        app_source(
+            5,
+            NOTES,
+            notes_tree.clone(),
+            vec![verb(100, "notes.new", "New note")],
         ),
-        (
-            1,
-            app_source(
-                11,
-                SHEETS,
-                sheets_tree,
-                vec![verb(100, "sheet.insert_row", "Insert row")],
-            ),
+        app_source(
+            6,
+            SHEETS,
+            sheets_tree,
+            vec![verb(100, "sheet.insert_row", "Insert row")],
         ),
     ]);
     let windows = [notes_window(), sheets_window()];
@@ -1633,7 +1765,7 @@ fn app_verb_indices_are_remapped_and_route_back() {
     assert_eq!(m.action(dn).unwrap().id, "notes.new");
     assert_eq!(m.action(ds).unwrap().id, "sheet.insert_row");
     assert_eq!(m.action(ds).unwrap().label, "Insert row");
-    let (notes, sheets) = (source_ref(&native, 10, 1), source_ref(&native, 11, 1));
+    let (notes, sheets) = (source_ref(&native, 5), source_ref(&native, 6));
     assert_eq!(d.action_source(dn), Some(route(&notes, 100, "notes.new")));
     assert_eq!(
         d.action_source(ds),
@@ -1654,7 +1786,7 @@ fn app_verb_indices_are_remapped_and_route_back() {
     // a model holding `dn` never runs the new verb with it.
     let mut p = Provider::new();
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut s = NativeSource::new(10, SurfaceName::App(NOTES.into()), tx);
+    let mut s = NativeSource::window(5, NOTES.into(), SEE | SEE_TEXT | ACT, tx);
     feed(
         &mut s,
         &p.snapshot(notes_tree.clone(), vec![verb(100, "notes.new", "New note")]),
@@ -1665,8 +1797,8 @@ fn app_verb_indices_are_remapped_and_route_back() {
     );
     {
         let mut all = native.lock().unwrap();
-        all.remove(10, 1);
-        assert!(all.add(10, 1, s));
+        all.remove(5);
+        assert!(all.add_ring(5, s, &Default::default()).is_ok());
     }
     let (third, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
     let m3 = mirror_of(&third);
@@ -1681,7 +1813,7 @@ fn app_verb_indices_are_remapped_and_route_back() {
     );
     assert_eq!(
         d.action_source(now),
-        Some(route(&source_ref(&native, 10, 1), 100, "notes.delete"))
+        Some(route(&source_ref(&native, 5), 100, "notes.delete"))
     );
 }
 
@@ -1699,16 +1831,16 @@ fn a_redescribed_verb_index_never_routes_to_the_new_verb() {
     let tree = vec![root("Notes", vec![2]), new_note(2, vec![100])];
     let mut p = Provider::new();
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut s = NativeSource::new(10, SurfaceName::App(NOTES.into()), tx);
+    let mut s = NativeSource::window(5, NOTES.into(), SEE | SEE_TEXT | ACT, tx);
     feed(
         &mut s,
         &p.snapshot(tree.clone(), vec![verb(100, "notes.new", "New note")]),
     );
-    let native = shared(vec![(1, s)]);
+    let native = shared(vec![s]);
     let windows = [notes_window()];
     let (u, _) = read_native(&mut d, &windows, &native, &req(None, PapScope::All));
     let old = keyed(&mirror_of(&u), "notes.new").actions[0];
-    let me = source_ref(&native, 10, 1);
+    let me = source_ref(&native, 5);
     assert_eq!(
         d.live_verb(old, &native.lock().unwrap()),
         Some(route(&me, 100, "notes.new"))
@@ -1717,7 +1849,7 @@ fn a_redescribed_verb_index_never_routes_to_the_new_verb() {
     // The same source says its 100 is "delete note" now.
     let change = p.change(tree, vec![verb(100, "notes.delete", "Delete note")]);
     feed(
-        native.lock().unwrap().get_mut(10, 1).unwrap(),
+        native.lock().unwrap().get_mut(5).unwrap(),
         std::slice::from_ref(&change),
     );
     // Before the next read the old index still names "new note", and an
@@ -1738,7 +1870,7 @@ fn a_redescribed_verb_index_never_routes_to_the_new_verb() {
         Some(route(&me, 100, "notes.delete"))
     );
     // A source that went answers nothing.
-    native.lock().unwrap().remove(10, 1);
+    native.lock().unwrap().remove(5);
     assert_eq!(d.live_verb(new, &native.lock().unwrap()), None);
 }
 
@@ -1757,23 +1889,17 @@ fn a_root_that_doesnt_fit_takes_no_verb_room() {
     let mut d = Desktop::new().with_caps(caps);
     let long = "L".repeat(1_500);
     let native = shared(vec![
-        (
-            1,
-            app_source(
-                10,
-                NOTES,
-                vec![root("Notes", vec![])],
-                vec![verb(100, "notes.new", &format!("{long}n"))],
-            ),
+        app_source(
+            5,
+            NOTES,
+            vec![root("Notes", vec![])],
+            vec![verb(100, "notes.new", &format!("{long}n"))],
         ),
-        (
-            1,
-            app_source(
-                11,
-                SHEETS,
-                vec![root("Marks", vec![])],
-                vec![verb(100, "sheet.insert_row", &format!("{long}s"))],
-            ),
+        app_source(
+            6,
+            SHEETS,
+            vec![root("Marks", vec![])],
+            vec![verb(100, "sheet.insert_row", &format!("{long}s"))],
         ),
     ]);
     let mut notes = notes_window();
@@ -1795,7 +1921,7 @@ fn hidden_bit_from_provider_is_cleared() {
     top.states = States::HIDDEN;
     let mut button = new_note(2, vec![1]);
     button.states |= States::HIDDEN;
-    let native = shared(vec![(1, app_source(46, APP, vec![top, button], vec![]))]);
+    let native = shared(vec![app_source(1, APP, vec![top, button], vec![])]);
     let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let m = mirror_of(&u);
     assert!(
@@ -1808,10 +1934,7 @@ fn hidden_bit_from_provider_is_cleared() {
 
     // The window's name is the compositor's title, whatever the app calls
     // its root.
-    let renamed = shared(vec![(
-        1,
-        app_source(46, APP, vec![root("Bank", vec![])], vec![]),
-    )]);
+    let renamed = shared(vec![app_source(1, APP, vec![root("Bank", vec![])], vec![])]);
     let (u, _) = read_native(
         &mut d,
         &[mail_window()],
@@ -1828,14 +1951,14 @@ fn hidden_bit_from_provider_is_cleared() {
 fn shell_source_is_a_child_of_the_desktop_root() {
     let mut d = Desktop::new();
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
-    let mut dock = NativeSource::new(20, SurfaceName::Shell("dock".into()), tx);
+    let mut dock = NativeSource::shell("dock".into(), rect(0, 850, 1440, 50).unwrap(), 3, tx);
     feed(
         &mut dock,
         &Provider::new().snapshot(
             vec![
                 Node {
                     name: "Dock".into(),
-                    bounds: rect(0, 850, 1440, 50),
+                    bounds: rect(0, 0, 1440, 50),
                     children: vec![2],
                     actions: vec![1],
                     ..Node::new(1, Role::Toolbar)
@@ -1850,7 +1973,7 @@ fn shell_source_is_a_child_of_the_desktop_root() {
             vec![verb(100, "dock.open", "Open")],
         ),
     );
-    let native = shared(vec![(1, mail_source()), (1, dock)]);
+    let native = shared(vec![mail_source(), dock]);
     let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let m = mirror_of(&u);
     let kids = root_children(&m);
@@ -1889,6 +2012,65 @@ fn shell_source_is_a_child_of_the_desktop_root() {
 }
 
 #[test]
+fn home_sits_behind_the_windows() {
+    // The home is on the bottom layer: the windows cover it. The root's
+    // children are front to back, so it comes after them, and the dock
+    // (above every window) before them.
+    let mut d = Desktop::new();
+    let shell = |name: &str, at: Option<RectI>, label: &str| {
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut s = NativeSource::shell(name.into(), at.unwrap(), SEE | SEE_TEXT, tx);
+        feed(
+            &mut s,
+            &Provider::new().snapshot(
+                vec![
+                    Node {
+                        name: label.into(),
+                        bounds: rect(0, 0, at.unwrap().w, at.unwrap().h),
+                        children: vec![2],
+                        ..Node::new(1, Role::Pane)
+                    },
+                    Node {
+                        name: format!("{label} button"),
+                        bounds: rect(10, 10, 40, 40),
+                        ..Node::new(2, Role::Button)
+                    },
+                ],
+                vec![],
+            ),
+        );
+        s
+    };
+    let home = shell("home", rect(0, 0, 1440, 900), "Home");
+    let dock = shell("dock", rect(0, 850, 1440, 50), "Dock");
+    let native = shared(vec![home, mail_source(), dock]);
+    let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    let m = mirror_of(&u);
+    let order: Vec<String> = root_children(&m)
+        .iter()
+        .map(|n| n.key.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "shell.dock".to_string(),
+            format!("window.{APP}"),
+            "shell.home".to_string()
+        ],
+        "front to back"
+    );
+    // Its nodes are never a click target by ref.
+    let home_button = m
+        .iter()
+        .find(|n| n.name == "Home button")
+        .expect("the home is read");
+    assert!(
+        ref_element(&m, &format!("#{}", home_button.id)).is_none_or(|e| e.secure),
+        "a shell node can't be clicked by ref"
+    );
+}
+
+#[test]
 fn provider_nodes_stay_inside_their_window() {
     let mut d = Desktop::new();
     let nodes = vec![
@@ -1918,7 +2100,7 @@ fn provider_nodes_stay_inside_their_window() {
             ..Node::new(4, Role::Button)
         },
     ];
-    let native = shared(vec![(1, app_source(46, APP, nodes, vec![]))]);
+    let native = shared(vec![app_source(1, APP, nodes, vec![])]);
     let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     let m = mirror_of(&u);
     let window = rect(100, 50, 480, 360).unwrap();
@@ -1960,17 +2142,14 @@ fn a_provider_cant_take_the_desktops_keys_or_verb_names() {
         fake(3, "shell.dock"),
         fake(4, "desktop"),
     ];
-    let native = shared(vec![(
-        1,
-        app_source(
-            10,
-            NOTES,
-            nodes,
-            vec![
-                verb(100, "press", "Press"),
-                verb(101, "notes.new", "New note"),
-            ],
-        ),
+    let native = shared(vec![app_source(
+        5,
+        NOTES,
+        nodes,
+        vec![
+            verb(100, "press", "Press"),
+            verb(101, "notes.new", "New note"),
+        ],
     )]);
     let (u, _) = read_native(
         &mut d,
@@ -2002,7 +2181,7 @@ fn never_show_window_stays_hidden_with_a_native_source() {
             ..Node::new(2, Role::Button)
         },
     ];
-    let native = shared(vec![(1, app_source(99, KEEPASS, nodes, vec![]))]);
+    let native = shared(vec![app_source(3, KEEPASS, nodes, vec![])]);
     let (u, _) = read_native(
         &mut d,
         &[mail_window(), keepass_window()],
@@ -2021,13 +2200,13 @@ fn two_sources_claiming_one_shell_surface_are_both_left_out() {
     let mut d = Desktop::new();
     let dock = || {
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let mut s = NativeSource::new(20, SurfaceName::Shell("dock".into()), tx);
+        let mut s = NativeSource::shell("dock".into(), rect(0, 850, 1440, 50).unwrap(), 3, tx);
         feed(
             &mut s,
             &Provider::new().snapshot(
                 vec![Node {
                     name: "Dock".into(),
-                    bounds: rect(0, 850, 1440, 50),
+                    bounds: rect(0, 0, 1440, 50),
                     ..Node::new(1, Role::Toolbar)
                 }],
                 vec![],
@@ -2035,7 +2214,7 @@ fn two_sources_claiming_one_shell_surface_are_both_left_out() {
         );
         s
     };
-    let native = shared(vec![(1, dock()), (2, dock())]);
+    let native = shared(vec![dock(), dock()]);
     let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
     assert!(!has_key(&mirror_of(&u), "shell.dock"));
 }
@@ -2058,7 +2237,7 @@ fn native_trees_keep_to_the_response_caps() {
             ..Node::new(i, Role::ListItem)
         });
     }
-    let native = shared(vec![(1, app_source(10, NOTES, nodes, vec![]))]);
+    let native = shared(vec![app_source(5, NOTES, nodes, vec![])]);
     let (u, _) = read_native(
         &mut d,
         &[notes_window()],
@@ -2085,7 +2264,7 @@ fn see_text_off_drops_every_value_of_that_app() {
             ..Node::new(2, Role::MultilineTextInput)
         },
     ];
-    let native = shared(vec![(1, app_source(10, NOTES, nodes, vec![]))]);
+    let native = shared(vec![app_source(5, NOTES, nodes, vec![])]);
     let (u, _) = read_native(
         &mut d,
         &[notes_window()],
@@ -2141,4 +2320,586 @@ fn pure_looks_never_evict_what_a_read_kept() {
     assert_eq!(frames(&again)[0].header.base_seq, kept_seq, "a diff");
     let whole = read(&mut d, &json, &both, &req(None, PapScope::All));
     assert_eq!(ids_of(&mirror_of(&whole)), ids, "the same ids");
+}
+
+// ---- trees from a ring (Task 22) ----------------------------------------------
+
+/// The practice mail window's tree from a ring, whose app is `app` (its
+/// real identity) with `rights`.
+fn ring_source(app: &str, rights: u32) -> NativeSource {
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let window = u64::from(mail_window().id);
+    let mut s = NativeSource::window(window, app.into(), rights, tx);
+    let nodes = vec![
+        root("A page's own title", vec![2, 3]),
+        new_note(2, vec![1]),
+        Node {
+            name: "Body".into(),
+            value: Some(NodeValue::Text("my diary".into())),
+            bounds: rect(10, 60, 200, 30),
+            ..Node::new(3, Role::MultilineTextInput)
+        },
+    ];
+    feed(&mut s, &Provider::new().snapshot(nodes, vec![]));
+    s
+}
+
+#[test]
+fn a_rings_tree_is_its_windows_whatever_the_page_says() {
+    let mut d = Desktop::new();
+    let native = shared(vec![ring_source(APP, SEE | SEE_TEXT)]);
+    let (u, reader) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    let m = mirror_of(&u);
+    let w = root_children(&m)[0];
+    assert_eq!(w.name, "Practice Mail", "the compositor's title");
+    assert!(has_key(&m, "notes.new"));
+    assert_eq!(
+        named(&m, Role::MultilineTextInput, "Body").value_text(),
+        Some("my diary")
+    );
+    assert!(reader.raw_calls.iter().all(|n| n.bus != ":fixture.0"));
+}
+
+#[test]
+fn a_scene_without_see_text_sends_no_value_from_either_source() {
+    let mut d = Desktop::new();
+    let native = shared(vec![ring_source(APP, SEE)]);
+    let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    assert!(has_key(&mirror_of(&u), "notes.new"));
+    all_frames_lack(&u, &["my diary"]);
+    // Its ring has no tree now: the bridge reads the window, still with no
+    // values.
+    native.lock().unwrap().get_mut(1).unwrap().mirror = Mirror::new();
+    let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    let m = mirror_of(&u);
+    assert!(named(&m, Role::Button, "Send").id > 0, "the bridge's tree");
+    assert!(m.iter().all(|n| n.value.is_none()));
+}
+
+/// A ring the helper has no place for isn't read, but what the compositor
+/// said about its window still holds for the bridge.
+#[test]
+fn a_scene_whose_ring_isnt_read_keeps_its_rights_and_identity() {
+    let limits = pikko::config::RingLimits {
+        max_scenes: 0,
+        ..Default::default()
+    };
+    let read_as = |app: &str| {
+        let native = SharedSources::default();
+        let s = ring_source(app, SEE);
+        assert!(native.lock().unwrap().add_ring(1, s, &limits).is_err());
+        let r = req(None, PapScope::All);
+        let (u, _) = read_native(&mut Desktop::new(), &[mail_window()], &native, &r);
+        mirror_of(&u)
+    };
+    let m = read_as(APP);
+    assert!(named(&m, Role::Button, "Send").id > 0, "the bridge's tree");
+    assert!(m.iter().all(|n| n.value.is_none()), "without see_text");
+    let m = read_as(KEEPASS);
+    assert!(root_children(&m)[0].states.contains(States::HIDDEN));
+}
+
+#[test]
+fn a_never_show_app_is_hidden_by_its_real_identity() {
+    // The window calls itself the practice app; the compositor knows it is
+    // the password manager's.
+    for with_tree in [true, false] {
+        let mut d = Desktop::new();
+        let mut s = ring_source(KEEPASS, SEE | SEE_TEXT);
+        if !with_tree {
+            s.mirror = Mirror::new();
+        }
+        let native = shared(vec![s]);
+        let (u, reader) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+        let m = mirror_of(&u);
+        let w = root_children(&m)[0];
+        assert!(w.states.contains(States::HIDDEN));
+        assert!(w.children.is_empty() && w.name.is_empty() && w.key.is_none());
+        all_frames_lack(&u, &["New note", "my diary", "Send"]);
+        assert!(reader.raw_calls.iter().all(|n| n.bus != ":fixture.0"));
+    }
+}
+
+/// The student turns an app's text off while the helper is reading another
+/// window: the answer has none of it.
+#[test]
+fn see_text_taken_away_during_a_read_counts() {
+    for gone in [false, true] {
+        let native = shared(vec![ring_source(APP, SEE | SEE_TEXT)]);
+        let asked = std::cell::Cell::new(0);
+        // Asked for when the bridge reads the other window.
+        let scope_of = |pid: i32| {
+            asked.set(asked.get() + 1);
+            let mut sources = native.lock().unwrap();
+            if gone {
+                sources.remove(1);
+            } else if let Some(s) = sources.get_mut(1) {
+                s.rights = SEE;
+            }
+            no_scope(pid)
+        };
+        let mut other = win(7, 77, "org.example.Other", "Other", 1);
+        other.rect = r(700.0, 100.0, 400.0, 300.0);
+        let windows = [mail_window(), other];
+        let reader = FixtureAtspi::from_json(&fixture("practice-mail.json")).expect("fixture");
+        let mut tree = AtspiTree::new(reader, windows.to_vec());
+        let never_show = NeverShow::default();
+        let view = View {
+            windows: &windows,
+            screens: SCREENS,
+            never_show: &never_show,
+            scope_of: &scope_of,
+            system_prompt: false,
+            protected: &[],
+            native: Some(&native),
+        };
+        let r = req(None, PapScope::All);
+        let u = serve(&mut Desktop::new(), Some(&mut tree), &view, &r).expect("a read");
+        assert!(asked.get() > 0, "taken away during the read");
+        all_frames_lack(&u, &["my diary"]);
+    }
+}
+
+/// The compositor says where a shell surface is, not its tree: its root is
+/// at (0, 0) like any surface's.
+#[test]
+fn a_shell_ring_is_where_the_compositor_says() {
+    let mut d = Desktop::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(4);
+    let at = rect(0, 850, 1440, 50).unwrap();
+    let mut dock = NativeSource::shell("dock".into(), at, SEE | 2, tx);
+    let nodes = vec![
+        Node {
+            name: "Dock".into(),
+            bounds: rect(0, 0, 1440, 50),
+            children: vec![2],
+            ..Node::new(1, Role::Toolbar)
+        },
+        Node {
+            name: "Files".into(),
+            bounds: rect(10, 5, 40, 40),
+            actions: vec![1],
+            ..Node::new(2, Role::Button)
+        },
+    ];
+    feed(&mut dock, &Provider::new().snapshot(nodes, vec![]));
+    let native = shared(vec![dock]);
+    let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    let m = mirror_of(&u);
+    let shell = keyed(&m, "shell.dock");
+    assert_eq!(shell.bounds, rect(0, 850, 1440, 50));
+    let files = m.node(shell.children[0]).unwrap();
+    assert_eq!(files.bounds, rect(10, 855, 40, 40));
+    assert!(files.actions.is_empty(), "see only");
+}
+
+#[test]
+fn a_window_is_keyed_by_its_unit_and_unproven_when_it_says_otherwise() {
+    // Task 24: who a window's app is comes from its unit (cgroup), as the
+    // compositor names it; a window giving itself another app id (a built-in
+    // app's, or one the person said Always to) is keyed by its unit's and
+    // marked unproven, and still read (the founder's ruling on Task 41:
+    // only a window in no unit is hidden).
+    let cases: [(&str, Option<&str>, String, bool); 5] = [
+        (
+            "org.pikkoos.Docs",
+            Some("com.example.Evil"),
+            "window.com.example.Evil".into(),
+            true,
+        ),
+        (
+            "org.example.Mail",
+            Some("com.example.Evil"),
+            "window.com.example.Evil".into(),
+            true,
+        ),
+        (APP, Some(APP), format!("window.{APP}"), false),
+        (
+            "firefox_firefox",
+            Some("firefox"),
+            "window.firefox".into(),
+            false,
+        ),
+        // In no unit: its own id is no proof (Task 41 ruling).
+        (APP, None, format!("window.{APP}"), true),
+    ];
+    for (xdg, unit, key, unproven) in cases {
+        let mut d = Desktop::new();
+        let w = win(1, 46, xdg, "Practice Mail", 0);
+        let reader = FixtureAtspi::from_json(&fixture("practice-mail.json")).expect("fixture");
+        let mut tree = AtspiTree::new(reader, vec![w.clone()]);
+        let never_show = NeverShow::default();
+        let scope_of = move |_: i32| unit.map(String::from);
+        let windows = [w];
+        let view = View {
+            windows: &windows,
+            screens: SCREENS,
+            never_show: &never_show,
+            scope_of: &scope_of,
+            system_prompt: false,
+            protected: &[],
+            native: None,
+        };
+        let u = serve(&mut d, Some(&mut tree), &view, &req(None, PapScope::All)).expect("a read");
+        let m = mirror_of(&u);
+        let top = root_children(&m)[0];
+        assert_eq!(top.key.as_deref(), Some(key.as_str()), "{xdg} in {unit:?}");
+        assert_eq!(
+            top.states.contains(States::UNPROVEN),
+            unproven,
+            "{xdg} in {unit:?}"
+        );
+        // Nothing a provider or the bridge sends says unproven.
+        assert!(
+            m.iter()
+                .skip(2)
+                .all(|n| !n.states.contains(States::UNPROVEN)),
+            "{xdg}"
+        );
+        // A window whose process is in no unit is never read (Task 41
+        // ruling): hidden whole. One in a unit is read, even when it calls
+        // itself something else (it is only marked unproven).
+        if unit.is_none() {
+            assert!(top.states.contains(States::HIDDEN), "{xdg} in {unit:?}");
+            assert!(top.children.is_empty(), "{xdg} in {unit:?}");
+            assert!(
+                tree.reader_mut().raw_calls.is_empty(),
+                "nothing asked of {xdg} in {unit:?}"
+            );
+        } else {
+            assert!(!top.states.contains(States::HIDDEN), "{xdg} in {unit:?}");
+            assert!(
+                m.iter().any(|n| n.name == "Subject"),
+                "{xdg} in {unit:?} is read"
+            );
+        }
+    }
+}
+
+// ---- canvas nodes (Task 34) ---------------------------------------------------
+
+/// `plutos_agent_v1` right: the window may be captured.
+const PIXELS: u32 = 8;
+const GAME: &str = "org.example.Rocks";
+
+/// A game window the accessibility tree has no app for (pid 77).
+fn game_window() -> CompWindow {
+    win(5, 77, GAME, "Space Rocks", 0)
+}
+
+/// The apps processes belong to (their cgroups'): 46 is the practice app,
+/// 77 the game, 99 the password manager.
+fn scopes(pid: i32) -> Option<String> {
+    match pid {
+        46 => Some(APP.into()),
+        77 => Some(GAME.into()),
+        99 => Some(KEEPASS.into()),
+        _ => None,
+    }
+}
+
+/// One whole-desktop read of `json` with `windows`, processes in `scope_of`'s
+/// apps.
+fn read_scoped(
+    d: &mut Desktop,
+    json: &str,
+    windows: &[CompWindow],
+    native: Option<&SharedSources>,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> PapUpdate {
+    let mut tree = AtspiTree::new(FixtureAtspi::from_json(json).unwrap(), windows.to_vec());
+    let never_show = NeverShow::default();
+    let view = View {
+        windows,
+        screens: SCREENS,
+        never_show: &never_show,
+        scope_of,
+        system_prompt: false,
+        protected: &[],
+        native,
+    };
+    serve(d, Some(&mut tree), &view, &req(None, PapScope::All)).expect("a read")
+}
+
+/// The window with no provider and no tree to read: the practice app hung
+/// (the bridge reads nothing of it), or a game the bridge has no app for.
+fn unread_cases() -> Vec<(String, CompWindow)> {
+    vec![
+        (fixture("hung-app.json"), mail_window()),
+        (fixture("practice-mail.json"), game_window()),
+    ]
+}
+
+/// The window is the canvas: one window node, named by its title, with one
+/// canvas node covering it.
+fn assert_one_canvas(u: &PapUpdate, w: &CompWindow) -> u64 {
+    let m = mirror_of(u);
+    let win = root_children(&m)[0];
+    assert_eq!(win.role, Role::Window);
+    assert!(!win.states.contains(States::HIDDEN), "not hidden");
+    assert_eq!(win.name, w.title);
+    assert_eq!(
+        win.key.as_deref(),
+        Some(format!("window.{}", w.app_id).as_str())
+    );
+    assert_eq!(win.bounds, rect(100, 50, 480, 360));
+    assert_eq!(win.children.len(), 1, "one canvas, nothing else");
+    let c = m.node(win.children[0]).unwrap();
+    assert_eq!(c.role, Role::Canvas);
+    assert_eq!(c.bounds, win.bounds, "it covers the window");
+    assert!(c.children.is_empty() && c.actions.is_empty() && c.value.is_none());
+    assert!(!c.states.intersects(States::HIDDEN | States::SECURE));
+    let outline = compact_outline(&m, &Shape::default(), &Refs::new(&m));
+    assert!(
+        outline
+            .lines()
+            .any(|l| l.trim() == format!("[#{}] canvas", c.id)),
+        "{outline}"
+    );
+    // A point target: a ref to it is its window's rectangle, not hidden.
+    let e = ref_element(&m, &format!("#{}", c.id)).expect("the canvas");
+    assert_eq!(e.frame, r(100.0, 50.0, 480.0, 360.0));
+    assert!(!e.secure);
+    assert_eq!(e.app_bundle, w.app_id);
+    c.id
+}
+
+#[test]
+fn unread_window_with_pixels_is_one_canvas() {
+    for (json, w) in unread_cases() {
+        let mut d = Desktop::new();
+        d.set_pixels(&w.app_id, true);
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        let canvas = assert_one_canvas(&u, &w);
+        // Nothing of the app's own tree is sent (the hung app's fields).
+        all_frames_lack(&u, &["friend@example.org", "Subject"]);
+        // The canvas keeps its id from read to read.
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_eq!(assert_one_canvas(&u, &w), canvas);
+    }
+    // A scene the compositor says may be captured counts the same: the
+    // practice app's ring has no tree, and the bridge reads nothing.
+    let mut d = Desktop::new();
+    d.set_pixels(APP, true);
+    let mut s = ring_source(APP, SEE | SEE_TEXT | PIXELS);
+    s.mirror = Mirror::new();
+    let native = shared(vec![s]);
+    let u = read_scoped(
+        &mut d,
+        &fixture("hung-app.json"),
+        &[mail_window()],
+        Some(&native),
+        &scopes,
+    );
+    assert_one_canvas(&u, &mail_window());
+}
+
+/// What a window hidden whole looks like: no title, no children.
+fn assert_hidden(u: &PapUpdate, w: &CompWindow, why: &str) {
+    let m = mirror_of(u);
+    let win = root_children(&m)[0];
+    assert!(win.states.contains(States::HIDDEN), "{why}");
+    assert!(win.children.is_empty(), "{why}");
+    assert!(!m.iter().any(|n| n.role == Role::Canvas), "{why}");
+    all_frames_lack(u, &[w.title.as_str()]);
+}
+
+#[test]
+fn unread_window_without_pixels_stays_hidden() {
+    for (json, w) in unread_cases() {
+        // No pixels right: hidden whole, as before.
+        let u = read_scoped(
+            &mut Desktop::new(),
+            &json,
+            std::slice::from_ref(&w),
+            None,
+            &scopes,
+        );
+        assert_hidden(&u, &w, "no pixels");
+        // Pixels for another app.
+        let mut d = Desktop::new();
+        d.set_pixels("org.example.Other", true);
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_hidden(&u, &w, "another app's pixels");
+        // Given, then taken back.
+        let mut d = Desktop::new();
+        d.set_pixels(&w.app_id, true);
+        d.set_pixels(&w.app_id, false);
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_hidden(&u, &w, "taken back");
+        // A process in no app has no identity, so no rights.
+        let mut d = Desktop::new();
+        d.set_pixels(&w.app_id, true);
+        let in_no_unit = |_: i32| None;
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &in_no_unit);
+        assert_hidden(&u, &w, "no identity");
+        // The window calls itself the app with pixels; its process is
+        // another app's.
+        let mut d = Desktop::new();
+        d.set_pixels(&w.app_id, true);
+        let liar = |_: i32| Some("org.example.Other".to_string());
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &liar);
+        assert_hidden(&u, &w, "a borrowed app id");
+    }
+    // A never-show app is hidden whole, whatever it was given.
+    let mut d = Desktop::new();
+    d.set_pixels(KEEPASS, true);
+    let u = read_scoped(
+        &mut d,
+        &fixture("practice-mail.json"),
+        &[keepass_window()],
+        None,
+        &scopes,
+    );
+    assert_hidden(&u, &keepass_window(), "never-show");
+    assert_eq!(root_children(&mirror_of(&u))[0].name, "");
+    // The compositor's word on a scene wins: a ring without the pixels
+    // right stays hidden, whatever the helper was told.
+    let mut d = Desktop::new();
+    d.set_pixels(APP, true);
+    let mut s = ring_source(APP, SEE | SEE_TEXT);
+    s.mirror = Mirror::new();
+    let native = shared(vec![s]);
+    let u = read_scoped(
+        &mut d,
+        &fixture("hung-app.json"),
+        &[mail_window()],
+        Some(&native),
+        &scopes,
+    );
+    assert_hidden(&u, &mail_window(), "the scene lacks pixels");
+    // A window the bridge did read is its tree, never a canvas.
+    let mut d = Desktop::new();
+    d.set_pixels(APP, true);
+    let u = read_scoped(
+        &mut d,
+        &fixture("practice-mail.json"),
+        &[mail_window()],
+        None,
+        &scopes,
+    );
+    let m = mirror_of(&u);
+    assert!(named(&m, Role::Button, "Send").id > 0);
+    assert!(!m.iter().any(|n| n.role == Role::Canvas));
+}
+
+#[test]
+fn pixels_come_from_the_decided_rights_and_never_for_an_unproven_window() {
+    // The merge of Tasks 24 and 34: the pixels list is the text-loop
+    // session's decided rights, by each app's real identity.
+    let decided = |bits: u8| -> HashMap<String, u8> {
+        [(APP.to_string(), bits), (GAME.to_string(), bits)]
+            .into_iter()
+            .collect()
+    };
+    for (json, w) in unread_cases() {
+        // Decided with pixels: a canvas, keyed by its unit's app.
+        let mut d = Desktop::new();
+        d.pixels_from(Some(&decided(1 | 2 | 8)));
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_one_canvas(&u, &w);
+        // Decided without pixels (see, see text, act, teach): hidden whole.
+        let mut d = Desktop::new();
+        d.pixels_from(Some(&decided(1 | 2 | 4 | 16)));
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_hidden(&u, &w, "decided without pixels");
+        // The session ended: nothing decided, hidden whole.
+        let mut d = Desktop::new();
+        d.pixels_from(Some(&decided(1 | 2 | 8)));
+        d.pixels_from(None);
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &scopes);
+        assert_hidden(&u, &w, "no session");
+        // Unproven (its unit is another app's, which has pixels too): never
+        // a canvas, and keyed by its unit's app.
+        let mut d = Desktop::new();
+        let mut both = decided(1 | 2 | 8);
+        both.insert("org.example.Other".into(), 1 | 2 | 8);
+        d.pixels_from(Some(&both));
+        let other = |_: i32| Some("org.example.Other".to_string());
+        let u = read_scoped(&mut d, &json, std::slice::from_ref(&w), None, &other);
+        assert_hidden(&u, &w, "unproven");
+        let m = mirror_of(&u);
+        let top = root_children(&m)[0];
+        assert!(top.states.contains(States::UNPROVEN));
+        assert_eq!(top.key.as_deref(), Some("window.org.example.Other"));
+    }
+}
+
+#[test]
+fn slide_editor_toolbar_is_tree_and_slide_is_canvas() {
+    // A slide editor's own tree: a toolbar of buttons, and the slide it
+    // draws itself, which it marks as a canvas. No pixels right is needed:
+    // the canvas is the app's word on where its pixels are.
+    let nodes = vec![
+        root("Slides", vec![2, 5]),
+        Node {
+            name: "Format".into(),
+            bounds: rect(0, 0, 480, 40),
+            children: vec![3, 4],
+            ..Node::new(2, Role::Toolbar)
+        },
+        Node {
+            name: "Bold".into(),
+            key: Some("bold".into()),
+            states: States::ENABLED,
+            bounds: rect(4, 4, 32, 32),
+            actions: vec![1],
+            ..Node::new(3, Role::Button)
+        },
+        Node {
+            name: "New slide".into(),
+            states: States::ENABLED,
+            bounds: rect(40, 4, 80, 32),
+            actions: vec![1],
+            ..Node::new(4, Role::Button)
+        },
+        Node {
+            name: "Slide 1".into(),
+            states: States::ENABLED,
+            bounds: rect(20, 50, 440, 300),
+            ..Node::new(5, Role::Canvas)
+        },
+    ];
+    let native = shared(vec![app_source(1, APP, nodes, vec![])]);
+    let mut d = Desktop::new();
+    let (u, _) = read_native(&mut d, &[mail_window()], &native, &req(None, PapScope::All));
+    let m = mirror_of(&u);
+    let w = root_children(&m)[0];
+    assert!(!w.states.contains(States::HIDDEN));
+    let bar = named(&m, Role::Toolbar, "Format");
+    assert_eq!(bar.children.len(), 2, "the toolbar is a tree");
+    assert_eq!(keyed(&m, "bold").actions, vec![1]);
+    assert_eq!(named(&m, Role::Button, "New slide").actions, vec![1]);
+    let slide = named(&m, Role::Canvas, "Slide 1");
+    assert_eq!(slide.bounds, rect(120, 100, 440, 300), "screen points");
+    assert!(!slide.states.contains(States::HIDDEN));
+    assert_eq!(w.children, vec![bar.id, slide.id], "siblings, in order");
+    let outline = compact_outline(&m, &Shape::default(), &Refs::new(&m));
+    assert!(outline.contains(r#"[bold] button "Bold""#), "{outline}");
+    assert!(outline.contains(r#"canvas "Slide 1""#), "{outline}");
+    // The slide covers most of the window: agentd sends a picture too.
+    assert!(pikko_agent::computer::pap::is_thin(&m, w.id, 2));
+}
+
+/// Asking which app a process is in may take time (it reads `/proc`), so
+/// the helper never asks while it holds the apps' trees.
+#[test]
+fn a_canvas_windows_app_is_asked_before_the_sources_are_held() {
+    let native = shared(vec![]);
+    let free = std::cell::Cell::new(true);
+    let scope_of = |pid: i32| {
+        free.set(free.get() && native.try_lock().is_ok());
+        scopes(pid)
+    };
+    let mut d = Desktop::new();
+    d.set_pixels(GAME, true);
+    let u = read_scoped(
+        &mut d,
+        &fixture("practice-mail.json"),
+        &[game_window()],
+        Some(&native),
+        &scope_of,
+    );
+    assert!(free.get(), "asked while the sources were held");
+    assert_one_canvas(&u, &game_window());
 }

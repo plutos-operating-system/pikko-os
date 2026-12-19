@@ -5,11 +5,14 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::call::Envelope;
+use crate::call::{Call, Envelope};
 use crate::surface::{Namespace, Surface, allowed};
 
 /// The largest message a surface may send, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
+
+/// The most [`Call::RingerDismiss`] may carry: there are at most 100 alarms and 20 timers.
+const MAX_DISMISSED: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(tag = "error", content = "namespace", rename_all = "snake_case")]
@@ -17,7 +20,7 @@ pub const MAX_MESSAGE_BYTES: usize = 65_536;
 pub enum BridgeError {
     /// Over [`MAX_MESSAGE_BYTES`]; refused before any parsing.
     TooBig,
-    /// Not exactly one known call with exactly its fields.
+    /// Not exactly one known call with exactly its fields, or a list that is too long.
     Malformed,
     /// A real call, but not one this surface may make.
     NotAllowed(Namespace),
@@ -56,6 +59,9 @@ pub fn decode(s: Surface, raw: &str) -> Result<Envelope, BridgeError> {
         return Err(BridgeError::TooBig);
     }
     let env: Envelope = parse_exact(raw)?;
+    if matches!(&env.body, Call::RingerDismiss { ids } if ids.len() > MAX_DISMISSED) {
+        return Err(BridgeError::Malformed);
+    }
     let ns = env.body.namespace();
     if !allowed(s, ns) {
         return Err(BridgeError::NotAllowed(ns));

@@ -1,0 +1,27 @@
+name: Idea or request
+description: Something Plutos should do, or do differently.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Start with the problem, not the solution. What gets in your way today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: How you picture it working. A sketch or a screenshot is welcome.
+  - type: textarea
+    id: other
+    attributes:
+      label: Anything else?
+      description: Other ways you've tried, or apps that do this well.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Building it
+      options:
+        - label: I'd like to work on this myself

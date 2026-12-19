@@ -1,7 +1,8 @@
 //! The command line, fixed (5.3.2):
 //! `pikko-app <calculator|notes|files|viewer|convert|hwcheck> [--place <home|recent|bin>] [FILE_OR_URI…]`.
 //! `pikko-app <calculator|notes|files|viewer> [--place <home|recent|bin>] [FILE_OR_URI…]`,
-//! `pikko-app settings [--page <id>]`, and for sub-project 7: `pikko-app store [--detail <source>:<id>]`,
+//! `pikko-app settings [--page <id>]`, `pikko-app clock [--alarm <id>]`,
+//! and for sub-project 7: `pikko-app store [--detail <source>:<id>]`,
 //! `pikko-app <office|photos|music> [FILE_OR_URI…]` (`docs`, `sheets` and
 //! `slides` are aliases that run Office: see [`app_of`]) and
 //! `pikko-app made <id>`. (`AppId::Camera` and `AppId::Browser` have no word
@@ -48,9 +49,11 @@ pub struct Args {
     /// `docs`, `sheets` or `slides` (the old apps' words, now aliases for
     /// Office) without a file: the kind of blank file to start.
     pub new_kind: Option<Kind>,
+    /// `clock --alarm <id>`: the alarm to show, ready to change.
+    pub alarm: Option<u32>,
 }
 
-pub const USAGE: &str = "usage: pikko-app <calculator|notes|files|viewer|convert|hwcheck> [--place <home|recent|bin>] [FILE_OR_URI…]\n       pikko-app store [--detail <apt|snap|flatpak>:<id>]\n       pikko-app <office|docs|sheets|slides|photos|music> [FILE_OR_URI…]\n       pikko-app made <id>\n       pikko-app settings [--page <id>]";
+pub const USAGE: &str = "usage: pikko-app <calculator|notes|files|viewer|convert|hwcheck> [--place <home|recent|bin>] [FILE_OR_URI…]\n       pikko-app store [--detail <apt|snap|flatpak>:<id>]\n       pikko-app <office|docs|sheets|slides|photos|music> [FILE_OR_URI…]\n       pikko-app made <id>\n       pikko-app settings [--page <id>]\n       pikko-app clock [--alarm <id>]";
 
 /// The page folder and command-line word of an app.
 pub fn app_name(app: AppId) -> &'static str {
@@ -72,6 +75,7 @@ pub fn app_name(app: AppId) -> &'static str {
         AppId::Settings => "settings",
         AppId::Office => "office",
         AppId::Browser => "browser",
+        AppId::Clock => "clock",
     }
 }
 
@@ -96,6 +100,7 @@ pub fn app_of(name: &str) -> Option<AppId> {
         AppId::Music,
         AppId::MadeApp,
         AppId::Settings,
+        AppId::Clock,
     ]
     .into_iter()
     .find(|a| app_name(*a) == name)
@@ -128,6 +133,15 @@ pub fn page_of(name: &str) -> Option<&'static str> {
     SETTINGS_PAGES.into_iter().find(|p| *p == name)
 }
 
+/// An alarm's number: digits and nothing else.
+fn alarm_of(value: &str) -> Option<u32> {
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
+    }
+}
+
 fn place_of(name: &str) -> Option<Place> {
     [Place::Home, Place::Recent, Place::Bin]
         .into_iter()
@@ -156,6 +170,7 @@ impl Args {
             detail: None,
             made: None,
             new_kind: None,
+            alarm: None,
         };
         while let Some(a) = it.next() {
             let (opt, inline) = match a.split_once('=') {
@@ -183,6 +198,15 @@ impl Args {
                     return Err("--detail given twice".into());
                 }
                 out.detail = Some(detail_of(&value)?);
+            } else if opt == "--alarm" && app == AppId::Clock {
+                let value = match inline {
+                    Some(v) => v,
+                    None => it.next().cloned().ok_or("--alarm needs a number")?,
+                };
+                if out.alarm.is_some() {
+                    return Err("--alarm given twice".into());
+                }
+                out.alarm = Some(alarm_of(&value).ok_or("--alarm needs a number")?);
             } else if opt == "--page" {
                 if app != AppId::Settings {
                     return Err("--page is only for settings".into());
@@ -216,8 +240,8 @@ impl Args {
         if app == AppId::Office && out.targets.is_empty() {
             out.new_kind = alias_kind(name);
         }
-        if app == AppId::Settings && !out.targets.is_empty() {
-            return Err("settings takes no files".into());
+        if matches!(app, AppId::Settings | AppId::Clock) && !out.targets.is_empty() {
+            return Err(format!("{name} takes no files"));
         }
         Ok(out)
     }
@@ -269,6 +293,35 @@ mod tests {
         assert!(p(&["docs", "--page", "wifi"]).is_err());
         assert_eq!(app_name(AppId::Office), "office");
         assert_eq!(AppId::Office.app_id(), "org.pikkoos.Office");
+    }
+
+    #[test]
+    fn clock_takes_an_alarms_number_and_nothing_else() {
+        let a = p(&["clock"]).unwrap();
+        assert_eq!((a.app, a.alarm), (AppId::Clock, None));
+        for words in [&["clock", "--alarm", "12"][..], &["clock", "--alarm=12"]] {
+            assert_eq!(p(words).unwrap().alarm, Some(12), "{words:?}");
+        }
+        for bad in [
+            &["clock", "--alarm"][..],
+            &["clock", "--alarm", ""],
+            &["clock", "--alarm="],
+            &["clock", "--alarm", "+7"],
+            &["clock", "--alarm", "-7"],
+            &["clock", "--alarm", " 7"],
+            &["clock", "--alarm", "7:00"],
+            &["clock", "--alarm", "Yoga"],
+            &["clock", "--alarm", "٧"],
+            &["clock", "--alarm", "4294967296"],
+            &["clock", "--alarm", "1", "--alarm", "2"],
+            &["clock", "--alarm", "1", "/tmp/a.txt"],
+            &["clock", "/tmp/a.txt"],
+            &["clock", "--place", "home"],
+            &["clock", "--page", "wifi"],
+            &["notes", "--alarm", "1"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

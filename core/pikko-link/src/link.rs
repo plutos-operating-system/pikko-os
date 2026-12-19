@@ -21,6 +21,27 @@ use crate::noise::{self, Channel, PROTOCOL};
 use crate::questions::Questions;
 use crate::store::{Phone, Store, hex, random_bytes32, random_hex16, unhex16};
 
+/// Whether this computer sends notifications, as `hello` tells the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushMode {
+    /// Through the push service at this address.
+    On(String),
+    /// The person turned them off (`link-push` holds `off`).
+    Off,
+    /// No push service is set up.
+    Unavailable,
+}
+
+impl PushMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PushMode::On(_) => "on",
+            PushMode::Off => "off",
+            PushMode::Unavailable => "unavailable",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Where the relay is, `ws://host:port` or `wss://host`, no trailing slash.
@@ -36,6 +57,8 @@ pub struct Config {
     /// How long the person has to tap Allow once the phones have shaken hands.
     pub pair_allow_wait: Duration,
     pub pair_attempts: u32,
+    /// Notifications: told to every phone in `hello`.
+    pub push: PushMode,
 }
 
 impl Config {
@@ -50,6 +73,7 @@ impl Config {
             pair_valid: Duration::from_secs(5 * 60),
             pair_allow_wait: Duration::from_secs(2 * 60),
             pair_attempts: 5,
+            push: PushMode::Unavailable,
         }
     }
 }
@@ -105,6 +129,9 @@ struct Inner {
     pairing: Mutex<Option<Pairing>>,
     /// Ids of the phones with a live, encrypted connection now.
     connected: Mutex<std::collections::HashSet<String>>,
+    /// When each phone last said its app was in front (`presence`). In
+    /// memory only: a restart forgets it, which only means a push too many.
+    visible: Mutex<HashMap<String, Instant>>,
     next_pairing: std::sync::atomic::AtomicU64,
     shutdown: watch::Sender<bool>,
 }
@@ -123,6 +150,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn refused(id: Option<u64>, why: &str) -> Out {
     json!({"id": id, "refused": why})
+}
+
+/// A link message was taken. Only a message with an `id` gets an answer.
+fn ok_reply(id: Option<u64>) -> Flow {
+    match id {
+        Some(id) => Flow::Reply(json!({"id": id, "ok": true})),
+        None => Flow::Continue,
+    }
 }
 
 fn where_json(p: Option<pikko_agent::ipc::Where>) -> Value {
@@ -146,6 +181,7 @@ impl Link {
                 rooms: Mutex::new(HashMap::new()),
                 pairing: Mutex::new(None),
                 connected: Mutex::new(std::collections::HashSet::new()),
+                visible: Mutex::new(HashMap::new()),
                 next_pairing: std::sync::atomic::AtomicU64::new(1),
                 shutdown,
             }),
@@ -288,6 +324,12 @@ impl Link {
         self.inner.store.phones()
     }
 
+    /// When this phone last said its app was in front, unless it has since
+    /// said it went to the back.
+    pub fn last_visible(&self, id: &str) -> Option<Instant> {
+        lock(&self.inner.visible).get(id).copied()
+    }
+
     pub fn set_level(&self, id: &str, level: Level) -> bool {
         self.inner.store.set_level(id, level).unwrap_or(false)
     }
@@ -298,6 +340,7 @@ impl Link {
             return false;
         };
         let removed = self.inner.store.remove(id).unwrap_or(false);
+        lock(&self.inner.visible).remove(id);
         if let Some(r) = lock(&self.inner.rooms).remove(&p.room) {
             let _ = r.cancel.send(true);
         }
@@ -308,6 +351,7 @@ impl Link {
     pub fn remove_all(&self) -> usize {
         self.pair_cancel();
         let gone = self.inner.store.remove_all().unwrap_or_default();
+        lock(&self.inner.visible).clear();
         for (_, r) in lock(&self.inner.rooms).drain() {
             let _ = r.cancel.send(true);
         }
@@ -442,6 +486,7 @@ impl Link {
                                         "protocol": PROTOCOL,
                                         "name": self.inner.cfg.computer_name,
                                         "level": phone.level,
+                                        "push": self.inner.cfg.push.as_str(),
                                     }});
                                     if let Some(frames) = sess.seal_message(hello) {
                                         send_frames!(frames);
@@ -598,6 +643,20 @@ impl Link {
                 self.spawn_call(sess, &phone, id, req, out_tx, in_flight, false);
                 Flow::Continue
             }
+            // The link's own messages: kept here, never sent to agentd.
+            Vetted::PushToken(push) => match self.inner.store.set_push_token(&phone.id, push) {
+                Ok(_) => ok_reply(id),
+                Err(_) => Flow::Reply(refused(id, "I couldn't keep that. Try again.")),
+            },
+            Vetted::Presence { visible } => {
+                let mut v = lock(&self.inner.visible);
+                if visible {
+                    v.insert(phone.id.clone(), now);
+                } else {
+                    v.remove(&phone.id);
+                }
+                ok_reply(id)
+            }
         }
     }
 
@@ -620,12 +679,14 @@ impl Link {
         };
         let link = self.clone();
         let (out, name, shown) = (out_tx.clone(), phone.name.clone(), sess.shown.clone());
+        let phone_id = phone.id.clone();
         tokio::spawn(async move {
             let _permit = permit;
             debug_assert!(crate::allow::is_phone_request(&req));
             let wrapped = Request::OnBehalf {
                 from: name,
                 request: Box::new(req),
+                phone: Some(phone_id),
             };
             let v = match link.inner.agent.call(&wrapped).await {
                 Ok(r) => link.phone_reply(id, r, &shown),

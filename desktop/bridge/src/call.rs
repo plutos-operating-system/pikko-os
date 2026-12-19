@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::event::MediaAction;
-use crate::home::{HomeConflict, HomeJobAct, HomeJobSpec, HomeOpenWith};
+use crate::event::{MediaAction, RingKind};
+use crate::home::{HomeClockAct, HomeConflict, HomeJobAct, HomeJobSpec, HomeOpenWith};
 use crate::surface::Namespace;
 
 /// One request from a surface: `{"id": 1, "body": {"call": "...", "args": {...}}}`.
@@ -121,6 +121,11 @@ pub enum Call {
     AgentApprove {
         id: Uuid,
     },
+    /// The third button of a card that offers it ("Always", an app's
+    /// first-use question): a yes that is kept. The dock's alone.
+    AgentApproveAlways {
+        id: Uuid,
+    },
     AgentDecline {
         id: Uuid,
     },
@@ -150,7 +155,7 @@ pub enum Call {
     /// "Clear conversation": deletes the saved thread.
     HomeThreadClear,
     /// Asks the assistant from the composer. The answer comes as events
-    /// (`agent_card`, `home_files`), not as the reply.
+    /// (`agent_card`, `home_files`, `home_clock`), not as the reply.
     HomeAsk {
         text: String,
     },
@@ -159,6 +164,17 @@ pub enum Call {
     HomeOpenFile {
         token: String,
         with: HomeOpenWith,
+    },
+    /// A button on the row of an alarm or a timer. A row can be old and its
+    /// number another one's by now, so nothing is turned off that isn't
+    /// called `title` any more. The reply is what happened: "opened", "off",
+    /// "stopped" (it rang, or it is a timer), or "gone" when there is no such
+    /// one any more.
+    HomeClockAct {
+        id: u32,
+        kind: RingKind,
+        title: String,
+        act: HomeClockAct,
     },
     /// The standing jobs, as `Event::HomeJobs` (also the reply).
     HomeJobs,
@@ -213,6 +229,13 @@ pub enum Call {
     /// only). It names no job; agentd pauses every job, stops every run and
     /// declines what jobs wait on, and the reply says how many.
     ShellStopJobs,
+    /// The looking dot's "Stop reading <App>" (menu bar only). `app_id` is
+    /// one from the `PapReading` event the page was given; the host takes
+    /// the app's `see` away for the rest of the screen session (agentd and
+    /// the compositor both), and nothing is saved.
+    ShellStopReading {
+        app_id: String,
+    },
 
     /// A button of the now-playing popover (menu bar only). The host acts
     /// on the player it chose for the bar; the call names no player.
@@ -607,6 +630,28 @@ pub enum Call {
     TimelineRestore {
         change_id: Uuid,
     },
+
+    /// Answers an alarm or a timer that rings. `id` is from the latest
+    /// `Event::Ringing`; one that has stopped meanwhile changes nothing.
+    RingerAnswer {
+        id: u32,
+        answer: RingAnswer,
+    },
+    /// OK on the quiet card, for the missed ones it showed.
+    RingerDismiss {
+        ids: Vec<u32>,
+    },
+}
+
+/// What [`Call::RingerAnswer`] may say: a closed list. `Snooze` is for an
+/// alarm only, `AddMinute` for a timer only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub enum RingAnswer {
+    Stop,
+    Snooze,
+    AddMinute,
 }
 
 /// What [`Call::GreeterPower`] may ask for: a closed list.
@@ -756,7 +801,12 @@ pub enum ShellTarget {
     BinWindow,
     WallpaperPicker,
     Overview,
+    /// The whole Apps grid (the launchpad): the command bar's "Apps", the
+    /// home's All apps.
     AppsGrid,
+    /// The Apps grid as a panel at the left of the screen, over the windows
+    /// (the dock's All apps): the same surface, opened its other way.
+    AppsSide,
     /// The Settings app (the Pikko menu's **Settings…**).
     Settings,
     /// The App store (the Pikko menu's **App store**).
@@ -802,6 +852,7 @@ impl Call {
             Call::PapOpen | Call::PapFrame { .. } => Namespace::Pap,
             Call::AgentAsk { .. }
             | Call::AgentApprove { .. }
+            | Call::AgentApproveAlways { .. }
             | Call::AgentDecline { .. }
             | Call::AgentUndo { .. }
             | Call::AgentStartAssistant
@@ -813,6 +864,7 @@ impl Call {
             | Call::HomeThreadClear
             | Call::HomeAsk { .. }
             | Call::HomeOpenFile { .. }
+            | Call::HomeClockAct { .. }
             | Call::HomeJobs
             | Call::HomeJobCreate { .. }
             | Call::HomeJobAct { .. }
@@ -820,9 +872,10 @@ impl Call {
             | Call::ReviewUndo { .. }
             | Call::ReviewAccept { .. }
             | Call::HomeSidePanel { .. } => Namespace::Home,
-            Call::ShellOpen { .. } | Call::ShellAppMenuActivate { .. } | Call::ShellStopJobs => {
-                Namespace::Shell
-            }
+            Call::ShellOpen { .. }
+            | Call::ShellAppMenuActivate { .. }
+            | Call::ShellStopJobs
+            | Call::ShellStopReading { .. } => Namespace::Shell,
             Call::BackgroundMedia { .. }
             | Call::BackgroundTrayActivate { .. }
             | Call::BackgroundTrayMenu { .. }
@@ -896,6 +949,7 @@ impl Call {
             | Call::SpacesUndoSort
             | Call::TimelineList
             | Call::TimelineRestore { .. } => Namespace::Spaces,
+            Call::RingerAnswer { .. } | Call::RingerDismiss { .. } => Namespace::Ringer,
         }
     }
 }

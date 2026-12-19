@@ -17,6 +17,8 @@ key (Tab and Enter included) and writes all its text to FILE after each
 change, so a test can see what was typed into it. Its text area is
 #13579B, so a test can find it on screen and click into it.
 
+--fullscreen before any of these covers the whole screen.
+
 Each run is its own instance (NON_UNIQUE), so a test can open several.
 """
 
@@ -32,6 +34,9 @@ APP_ID = "org.pikkoos.TestApp"
 
 def main() -> int:
     args = sys.argv[1:]
+    whole_screen = bool(args) and args[0] == "--fullscreen"
+    if whole_screen:
+        args = args[1:]
     refuse = bool(args) and args[0] == "--refuse-close"
     if refuse:
         args = args[1:]
@@ -66,6 +71,8 @@ def main() -> int:
         if refuse:
             # True: the close request is refused; the window stays.
             win.connect("close-request", lambda _w: True)
+        if whole_screen:
+            win.fullscreen()
         win.present()
 
     app.connect("activate", activate)

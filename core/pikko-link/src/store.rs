@@ -47,6 +47,40 @@ pub fn random_bytes32() -> [u8; 32] {
     b
 }
 
+/// Which push service a phone's address belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushPlatform {
+    /// Apple's push service (an iPhone).
+    Apns,
+    /// Google's (an Android phone with Play services).
+    Fcm,
+}
+
+impl PushPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PushPlatform::Apns => "apns",
+            PushPlatform::Fcm => "fcm",
+        }
+    }
+}
+
+/// A phone's push address: an opaque string from Apple or Google. It is only
+/// an address (sending needs Plutos's keys), but it is still never logged, so
+/// `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushToken {
+    pub platform: PushPlatform,
+    pub token: String,
+}
+
+impl std::fmt::Debug for PushToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PushToken({}, [hidden])", self.platform.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Phone {
     /// Names the phone for the person ("Remove this one"). Not secret.
@@ -62,6 +96,10 @@ pub struct Phone {
     /// P-256 point. Empty for a phone paired before protocol 2.
     #[serde(default)]
     pub approval_key: String,
+    /// Where to send "a question is waiting" (protocol 3). The phone sends it
+    /// inside the link whenever it changes; it goes when the phone is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushToken>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -175,6 +213,7 @@ impl Store {
                 &base64::engine::general_purpose::STANDARD,
                 approval_key,
             ),
+            push: None,
         };
         {
             let mut s = self.lock();
@@ -201,6 +240,26 @@ impl Store {
             self.save()?;
         }
         Ok(found)
+    }
+
+    /// Keeps (or, with `None`, forgets) a phone's push address. True if the
+    /// phone is there.
+    pub fn set_push_token(&self, id: &str, push: Option<PushToken>) -> Result<bool, StoreError> {
+        let changed = {
+            let mut s = self.lock();
+            match s.phones.iter_mut().find(|p| p.id == id) {
+                Some(p) if p.push == push => return Ok(true),
+                Some(p) => {
+                    p.push = push;
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     /// Removes one phone. True if it was there.

@@ -310,6 +310,7 @@ async fn risk_is_the_higher_of_the_apps_and_plutoss() {
         window: None,
         verb: "mail.discard".into(),
         params: json!({}),
+        wait_for: None,
     };
     assert!(matches!(
         judge_pap(&discard, &m, &refs, &ns),
@@ -320,6 +321,7 @@ async fn risk_is_the_higher_of_the_apps_and_plutoss() {
         window: None,
         verb: "mail.buy".into(),
         params: json!({}),
+        wait_for: None,
     };
     let Verdict::AskFirst { preview } = judge_pap(&buy, &m, &refs, &ns) else {
         panic!("a purchase asks first");
@@ -341,6 +343,7 @@ async fn risk_is_the_higher_of_the_apps_and_plutoss() {
         node: "#7".into(),
         action: "press".into(),
         params: json!({}),
+        wait_for: None,
     };
     assert_eq!(judge_pap(&apply, &m, &refs, &ns), Verdict::Allow);
 }
@@ -538,6 +541,7 @@ async fn judge_keeps_its_signature() {
         node: "#9".into(),
         action: "press".into(),
         params: json!({}),
+        wait_for: None,
     };
     let today: Judge = judge;
     assert_eq!(today(&press_pw, None, None, &screens, &ns), Verdict::Allow);
@@ -700,6 +704,7 @@ fn new_actions_parse_from_their_wire_names() {
             node: "[save]".into(),
             action: "press".into(),
             params: json!({}),
+            wait_for: None,
         })
     );
     assert_eq!(
@@ -711,6 +716,7 @@ fn new_actions_parse_from_their_wire_names() {
             window: Some("#3".into()),
             verb: "notes.new".into(),
             params: json!({ "title": "x" }),
+            wait_for: None,
         })
     );
     assert_eq!(
@@ -941,6 +947,7 @@ async fn settings_named_actions_are_refused_but_scrolling() {
             node: node.into(),
             action: verb.into(),
             params: json!({}),
+            wait_for: None,
         };
         assert_eq!(judge_pap(&a, &m, &refs, &ns), refused, "{node} {verb}");
     }
@@ -948,12 +955,14 @@ async fn settings_named_actions_are_refused_but_scrolling() {
         window: None,
         verb: "mail.buy".into(),
         params: json!({}),
+        wait_for: None,
     };
     assert_eq!(judge_pap(&by_verb, &m, &refs, &ns), refused);
     let scroll = ComputerAction::Act {
         node: "[list]".into(),
         action: "scroll_into_view".into(),
         params: json!({}),
+        wait_for: None,
     };
     assert_eq!(judge_pap(&scroll, &m, &refs, &ns), Verdict::Allow);
 }
@@ -1070,7 +1079,16 @@ async fn a_click_stays_a_click_under_a_node_with_other_actions() {
     }));
     let mut s = session();
     s.show_tree(m);
-    step(&r, &mut s, CLICK, json!({ "x": 50, "y": 270 })).await;
+    // A point that isn't on a canvas asks first (Task 34); after the yes it
+    // is a click, never a press of the group.
+    let st = step(&r, &mut s, CLICK, json!({ "x": 50, "y": 270 })).await;
+    let SessionState::WaitingApproval { id, preview } = st else {
+        panic!("{st:?}");
+    };
+    assert_eq!(preview, "Click at (50, 270), outside a drawing area.");
+    assert!(r.helper.performed().is_empty());
+    s.approve(id);
+    s.step(&r.deps).await;
     assert!(r.helper.invokes().is_empty(), "{:?}", r.helper.invokes());
     assert_eq!(r.helper.performed().len(), 1, "{:?}", logs(&s));
 }
@@ -1094,4 +1112,309 @@ fn a_screenshot_element_id_never_resolves_to_a_pap_node() {
         Verdict::Allow
     );
     assert_eq!(refs.resolve("46:0.1"), None);
+}
+
+// ---- teaching marks (Task 32) -----------------------------------------------
+
+const SHOW: &str = "computer__teach__show";
+const CLEAR: &str = "computer__teach__clear";
+
+fn tool_names(v: Vec<Value>) -> Vec<String> {
+    v.iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn steps_kind_parses_with_nodes() {
+    use pikko_agent::computer::pap::Mark;
+    // The helper's wire names desktop node ids.
+    let wire: Mark = serde_json::from_value(json!({ "kind": "steps", "nodes": [4, 7] })).unwrap();
+    assert_eq!(wire, Mark::Steps { nodes: vec![4, 7] });
+    // The model's tool names refs, a bare number among them.
+    assert_eq!(
+        parse_action(
+            SHOW,
+            &json!({ "marks": [{ "kind": "steps", "nodes": [4, "[save]"] }] })
+        ),
+        Ok(ComputerAction::TeachShow {
+            marks: vec![Mark::Steps {
+                nodes: vec!["4".into(), "[save]".into()]
+            }]
+        })
+    );
+}
+
+#[test]
+fn each_teach_kind_parses_from_the_tool() {
+    use pikko_agent::computer::pap::Mark;
+    let marks = json!({ "marks": [
+        { "kind": "arrow", "node": "[apply]" },
+        { "kind": "highlight", "node": "#8" },
+        { "kind": "note", "node": 7, "text": "  Press Apply  " },
+        { "kind": "canvas_point", "node": "#11", "x": 30.4, "y": 40, "text": "Draw here" },
+        { "kind": "canvas_point", "node": "#11", "x": 0, "y": 0, "text": " " },
+    ] });
+    assert_eq!(
+        parse_action(SHOW, &marks),
+        Ok(ComputerAction::TeachShow {
+            marks: vec![
+                Mark::Arrow {
+                    node: "[apply]".into()
+                },
+                Mark::Highlight { node: "#8".into() },
+                Mark::Note {
+                    node: "7".into(),
+                    text: "Press Apply".into()
+                },
+                Mark::CanvasPoint {
+                    node: "#11".into(),
+                    x: 30,
+                    y: 40,
+                    text: Some("Draw here".into())
+                },
+                Mark::CanvasPoint {
+                    node: "#11".into(),
+                    x: 0,
+                    y: 0,
+                    text: None
+                },
+            ]
+        })
+    );
+    assert_eq!(
+        parse_action(CLEAR, &json!({})),
+        Ok(ComputerAction::TeachClear)
+    );
+    // Refused in plain words.
+    let refused = |args: Value| parse_action(SHOW, &args).unwrap_err();
+    assert!(refused(json!({})).contains("marks"));
+    assert!(refused(json!({ "marks": [] })).contains("computer__teach__clear"));
+    assert_eq!(
+        refused(json!({ "marks": [{ "kind": "circle", "node": "#7" }] })),
+        "Mark 1: the kind must be arrow, highlight, note, steps or canvas_point."
+    );
+    assert_eq!(
+        refused(
+            json!({ "marks": [{ "kind": "arrow", "node": "#7" }, { "kind": "note", "node": "#7" }] })
+        ),
+        "Mark 2: a note needs text."
+    );
+    assert!(
+        refused(json!({ "marks": [{ "kind": "note", "node": "#7", "text": "\n\t" }] }))
+            .contains("needs text")
+    );
+    assert!(
+        refused(json!({ "marks": [{ "kind": "canvas_point", "node": "#11", "y": 4 }] }))
+            .contains("\"x\"")
+    );
+    assert!(
+        refused(json!({ "marks": [{ "kind": "canvas_point", "node": "#11", "x": -1, "y": 4 }] }))
+            .contains("\"x\"")
+    );
+    assert_eq!(
+        refused(json!({ "marks": [{ "kind": "steps", "nodes": [] }] })),
+        "Mark 1 has no steps."
+    );
+    assert!(refused(json!({ "marks": [{ "kind": "arrow" }] })).contains("\"node\""));
+    let many: Vec<Value> = (0..33)
+        .map(|_| json!({ "kind": "arrow", "node": "#7" }))
+        .collect();
+    assert!(refused(json!({ "marks": many })).contains("32 at most"));
+    let long = "x".repeat(201);
+    assert!(
+        refused(json!({ "marks": [{ "kind": "note", "node": "#7", "text": long }] }))
+            .contains("200")
+    );
+}
+
+#[test]
+fn marks_travel_to_the_helper_as_ids() {
+    use pikko_agent::computer::helper_protocol::Request;
+    use pikko_agent::computer::pap::Mark;
+    let marks = vec![
+        Mark::Arrow { node: 7 },
+        Mark::Note {
+            node: 8,
+            text: "Save it".into(),
+        },
+        Mark::Steps { nodes: vec![7, 8] },
+        Mark::CanvasPoint {
+            node: 11,
+            x: 3,
+            y: 4,
+            text: None,
+        },
+    ];
+    let line = serde_json::to_value(Request::PapTeach {
+        marks: marks.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        line,
+        json!({ "op": "pap_teach", "marks": [
+            { "kind": "arrow", "node": 7 },
+            { "kind": "note", "node": 8, "text": "Save it" },
+            { "kind": "steps", "nodes": [7, 8] },
+            { "kind": "canvas_point", "node": 11, "x": 3, "y": 4 },
+        ] })
+    );
+    let back: Request = serde_json::from_value(line).unwrap();
+    assert_eq!(back, Request::PapTeach { marks });
+}
+
+#[test]
+fn teach_tools_are_offered_in_the_text_loop_only() {
+    let text = tool_names(text_loop_tool_schemas());
+    for t in [SHOW, CLEAR] {
+        assert!(text.contains(&t.to_string()), "{t}");
+        assert!(!tool_names(computer_tool_schemas()).contains(&t.to_string()));
+    }
+    let schema = teach_tool_schemas()
+        .into_iter()
+        .find(|t| t["function"]["name"] == SHOW)
+        .unwrap();
+    let kinds = &schema["function"]["parameters"]["properties"]["marks"]["items"]["properties"]["kind"]
+        ["enum"];
+    assert_eq!(
+        kinds,
+        &json!(["arrow", "highlight", "note", "steps", "canvas_point"])
+    );
+}
+
+#[tokio::test]
+async fn teach_show_sends_the_nodes_the_model_named() {
+    use pikko_agent::computer::pap::Mark;
+    let r = rig();
+    let mut s = session();
+    let marks = json!({ "marks": [
+        { "kind": "arrow", "node": "[apply]" },
+        { "kind": "steps", "nodes": ["#7", "#8"] },
+        { "kind": "canvas_point", "node": "#11", "x": 5, "y": 6, "text": "Here" },
+    ] });
+    let st = step(&r, &mut s, SHOW, marks).await;
+    assert_eq!(st, SessionState::Running);
+    assert_eq!(
+        r.helper.teaches(),
+        vec![vec![
+            Mark::Arrow { node: 7 },
+            Mark::Steps { nodes: vec![7, 8] },
+            Mark::CanvasPoint {
+                node: 11,
+                x: 5,
+                y: 6,
+                text: Some("Here".into())
+            },
+        ]]
+    );
+    assert!(r.helper.performed().is_empty(), "no pointer, no keys");
+    assert!(r.helper.invokes().is_empty(), "nothing done in the app");
+    assert!(
+        logs(&s).iter().any(|l| l == "Showed 5 teaching marks."),
+        "{:?}",
+        logs(&s)
+    );
+    // Taken away.
+    step(&r, &mut s, CLEAR, json!({})).await;
+    assert_eq!(r.helper.teaches().last(), Some(&vec![]));
+    assert!(
+        logs(&s)
+            .iter()
+            .any(|l| l == "Took the teaching marks away."),
+        "{:?}",
+        logs(&s)
+    );
+}
+
+#[tokio::test]
+async fn teach_show_refuses_what_the_tree_doesnt_have() {
+    let r = rig();
+    let mut s = session();
+    // Not in the tree.
+    step(
+        &r,
+        &mut s,
+        SHOW,
+        json!({ "marks": [{ "kind": "arrow", "node": "#999" }] }),
+    )
+    .await;
+    // A point on something that isn't a canvas.
+    step(
+        &r,
+        &mut s,
+        SHOW,
+        json!({ "marks": [{ "kind": "canvas_point", "node": "#7", "x": 1, "y": 1 }] }),
+    )
+    .await;
+    assert!(r.helper.teaches().is_empty(), "nothing sent");
+    let l = logs(&s);
+    assert!(
+        l.iter()
+            .any(|l| l == "Skipped: Mark 1: I can't find #999 on screen."),
+        "{l:?}"
+    );
+    assert!(
+        l.iter()
+            .any(|l| l == "Skipped: Mark 1: a canvas point needs a canvas, and #7 isn't one."),
+        "{l:?}"
+    );
+    // The helper's own refusal is said as it is.
+    r.helper.push_teach(Err(HelperError::Failed(
+        "Teaching marks are shown only during a session.".into(),
+    )));
+    step(
+        &r,
+        &mut s,
+        SHOW,
+        json!({ "marks": [{ "kind": "arrow", "node": "#7" }] }),
+    )
+    .await;
+    assert!(
+        logs(&s)
+            .iter()
+            .any(|l| l == "Skipped: Teaching marks are shown only during a session."),
+        "{:?}",
+        logs(&s)
+    );
+    assert_eq!(s.state(), &SessionState::Running);
+}
+
+#[tokio::test]
+async fn an_old_helper_cant_show_marks() {
+    use pikko_agent::computer::pap::{CANT_TEACH, Mark};
+    struct Old;
+    #[async_trait::async_trait]
+    impl InputHelper for Old {
+        async fn screens(&self) -> Result<Vec<Rect>, HelperError> {
+            Ok(vec![])
+        }
+        async fn capture(&self, _: Option<&str>) -> Result<Capture, HelperError> {
+            Err(HelperError::Unreachable)
+        }
+        async fn elements(&self) -> Result<Vec<Element>, HelperError> {
+            Ok(vec![])
+        }
+        async fn element_at(&self, _: Point) -> Result<Option<Element>, HelperError> {
+            Ok(None)
+        }
+        async fn focused(&self) -> Result<Option<Element>, HelperError> {
+            Ok(None)
+        }
+        async fn perform(&self, _: &ComputerAction) -> Result<(), HelperError> {
+            Ok(())
+        }
+        async fn user_active_since(&self, _: std::time::Instant) -> Result<bool, HelperError> {
+            Ok(false)
+        }
+        async fn bar(&self, _: BarState) -> Result<(), HelperError> {
+            Ok(())
+        }
+        async fn events(&self) -> Result<Vec<HelperEvent>, HelperError> {
+            Ok(vec![])
+        }
+    }
+    assert_eq!(
+        Old.pap_teach(vec![Mark::Arrow { node: 1 }]).await,
+        Err(HelperError::Failed(CANT_TEACH.into()))
+    );
 }

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs the pikko .deb into a clean Ubuntu and checks the promises in
-# docs/superpowers/plans/2026-11-28-ubuntu-package.md (Review Focus 1-4).
+# docs/plans/2026-11-28-ubuntu-package.md (Review Focus 1-4).
 set -eu
 fail() { echo "FAIL: $*"; exit 1; }
 DEB=$(ls /debs/pikko_*.deb | head -1)

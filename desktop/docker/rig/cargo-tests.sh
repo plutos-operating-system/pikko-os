@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Rust tests and clippy for the crates that link GTK, WebKit or Wayland
-# (pikko-session, pikko-web-host, pikko-shell, pikko-browser, ...), which only
+# (pikko-session, pikko-web-host, pikko-shell, pikko-lock, pikko-browser, ...), which only
 # build here. CI's
 # desktop-session job runs it; locally:
 #   desktop/docker/ui-run.sh npm run build:test
@@ -22,7 +22,7 @@ shell_ui_ready
 desktop/docker/rig/clippy.sh
 
 M=(--manifest-path desktop/Cargo.toml --locked)
-CRATES=(-p pikko-session -p pikko-web-host -p pikko-shell -p pikko-app-host -p pikko-terminal -p pikko-browser)
+CRATES=(-p pikko-session -p pikko-web-host -p pikko-shell -p pikko-lock -p pikko-app-host -p pikko-terminal -p pikko-browser)
 trap rig_down EXIT
 rig_up
 cargo test "${M[@]}" "${CRATES[@]}"

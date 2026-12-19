@@ -76,7 +76,10 @@ function Camera({ app }: { app: AppApi }) {
 
   return (
     <div class="camera">
-      <div class="cam-bar">
+      {/* One dark strip under the picture, as drawn: the modes, then the
+          shutter, then "On this device only". Scan and the call check need
+          more room, so their controls take the row under the modes. */}
+      <div class="cam-strip" data-mode={mode}>
         <div class="cam-tabs" role="tablist" aria-label="Camera" onKeyDown={onKeys}>
           {MODES.map((m) => (
             <button
@@ -93,24 +96,24 @@ function Camera({ app }: { app: AppApi }) {
             </button>
           ))}
         </div>
+        {card ? (
+          <div class="cam-card" role="alert">
+            <p dir="auto">{card}</p>
+            <button type="button" class="cam-key" onClick={start}>
+              Try again
+            </button>
+          </div>
+        ) : (
+          <div class="cam-body" role="tabpanel" aria-label={MODES.find((m) => m.id === mode)?.label}>
+            {mode === "photo" || mode === "video" ? (
+              <Controls mode={mode} state={state} ready={on} onSaved={saved} onError={fail} />
+            ) : null}
+            {mode === "scan" ? <Scan ready={on} onSaved={saved} onError={fail} /> : null}
+            {mode === "call" ? <CallCheck ready={on} /> : null}
+          </div>
+        )}
         <span class="cam-device">On this device only</span>
       </div>
-      {card ? (
-        <div class="cam-card" role="alert">
-          <p dir="auto">{card}</p>
-          <button type="button" class="cam-key" onClick={start}>
-            Try again
-          </button>
-        </div>
-      ) : (
-        <div class="cam-body" role="tabpanel" aria-label={MODES.find((m) => m.id === mode)?.label}>
-          {mode === "photo" || mode === "video" ? (
-            <Controls mode={mode} state={state} ready={on} onSaved={saved} onError={fail} />
-          ) : null}
-          {mode === "scan" ? <Scan ready={on} onSaved={saved} onError={fail} /> : null}
-          {mode === "call" ? <CallCheck ready={on} /> : null}
-        </div>
-      )}
       {notice && !card ? (
         <p class="cam-notice" role="status">
           <span dir="auto">{notice}</span>
@@ -123,4 +126,4 @@ function Camera({ app }: { app: AppApi }) {
   );
 }
 
-startApp((app) => <Camera app={app} />);
+startApp((app) => <Camera app={app} />, { look: "light" });

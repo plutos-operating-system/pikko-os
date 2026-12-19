@@ -16,7 +16,7 @@ import { registerUndoVerb, registerVerb, type VerbResult } from "../../lib/pap/v
 import { type AppApi, startApp } from "../_shell";
 import { focusWhenHere } from "../_shell/keyboard";
 import { OnlyOfficeButton } from "../office/OnlyOffice";
-import { documentsChanged, done, failed, OPENING, refused, startPap, UndoTokens } from "../_shell/pap";
+import { documentsChanged, done, failed, OPENING, refused, startPap, UndoTokens, useSettle } from "../_shell/pap";
 import { word } from "../office/words";
 import { AskPanel, type AskResult } from "./Ask";
 import { Charts } from "./Charts";
@@ -60,7 +60,6 @@ interface Step {
  * what puts it back. It is taken back only while every cell it wrote still
  * holds what it wrote. */
 interface AgentChange {
-  book: number;
   sheet: number;
   applied: CellInput[];
   back: CellInput[];
@@ -78,9 +77,9 @@ const MAX_INPUT_CHARS = 32_767;
 export const LOOK_MS = 2000;
 /** What a save says (its start) when the file changed from outside and was not answered. */
 export const CHANGED_OUTSIDE = "changed_outside";
-const LOST_TO_RELOAD = "Something else changed this file, so its new version is open. What you typed just now wasn't kept.";
 /** What the host says to edits for a workbook this window no longer holds: none was made. */
 const ANOTHER_BOOK = "Another workbook is open in this window now, so I left it as it is.";
+const LOST_TO_RELOAD = "Something else changed this file, so its new version is open. What you typed just now wasn't kept.";
 /** A verb's answer to a call that went wrong. */
 const notDone = (e: unknown): VerbResult => ([ANOTHER_BOOK, OPENING].includes(words(e)) ? refused(words(e)) : failed(words(e)));
 
@@ -119,6 +118,8 @@ function Sheets({ app }: { app: AppApi }) {
   const [autosaveOff, setAutosaveOff] = useState<string | null>(null);
   const [draftAt, setDraftAt] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Saving, exporting or a file operation: busy for the agent too.
+  useSettle(busy);
   const [started, setStarted] = useState(false);
   /** Another workbook is on its way here: the one still shown can't be changed. */
   const [opening, setOpening] = useState(false);
@@ -592,6 +593,18 @@ function Sheets({ app }: { app: AppApi }) {
     return out;
   };
 
+  /** `readAt`, again while anything the page shows moves meanwhile; null when
+   * another workbook is shown by then. */
+  const readStill = async (sh: number, at: readonly { row: number; col: number }[]): Promise<Map<string, string> | null> => {
+    const { book } = cur.current;
+    for (;;) {
+      const { changes } = cur.current;
+      const now = await readAt(sh, at);
+      if (cur.current.book !== book) return null;
+      if (cur.current.changes === changes) return now;
+    }
+  };
+
   /** Throws unless `book` is the workbook shown, with no other on its way:
    * what is done to one that goes is in no file, so a verb must not call it done. */
   const stays = (book: number) => {
@@ -631,7 +644,9 @@ function Sheets({ app }: { app: AppApi }) {
   const insertRow = async (above: number): Promise<VerbResult> => {
     if (!Number.isInteger(above) || above < 1 || above > MAX_ROWS) return refused(`Give a row number from 1 to ${MAX_ROWS}.`);
     if (cur.current.draft !== null) return refused(BUSY_TYPING);
-    const { sheet: sh, changes: stamp, book: shown } = cur.current;
+    const sh = cur.current.sheet;
+    const { changes: stamp, book: shown } = cur.current;
+    const mark = tokens.mark();
     try {
       const book = (await appCall({ call: "sheets_current" })) as BookInfo;
       const sheets = book.sheets ?? [];
@@ -681,7 +696,7 @@ function Sheets({ app }: { app: AppApi }) {
       if (plan.back.some((b) => (now.get(keyOf(b.row, b.col)) ?? "") !== b.input)) return refused(CHANGED_WHILE_READING);
       if (cur.current.draft !== null || cur.current.changes !== stamp || cur.current.sheet !== sh) return refused(CHANGED_WHILE_READING);
       const applied = await writeStep(shown, sh, plan.edits, plan.back, true);
-      return done(tokens.issue({ book: shown, sheet: sh, applied, back: plan.back }));
+      return done(tokens.issue({ sheet: sh, applied, back: plan.back }, mark));
     } catch (e) {
       report("sheet.insert_row", e);
       return notDone(e);
@@ -695,13 +710,17 @@ function Sheets({ app }: { app: AppApi }) {
     if ([...value].length > MAX_INPUT_CHARS) return refused(`That is longer than a cell can hold (${MAX_INPUT_CHARS.toLocaleString("en")} characters).`);
     if (cur.current.draft !== null) return refused(BUSY_TYPING);
     const { sheet: sh, book } = cur.current;
+    const mark = tokens.mark();
     try {
-      const was = (await readAt(sh, [at])).get(keyOf(at.row, at.col)) ?? "";
+      const now = await readStill(sh, [at]);
+      if (!now) return refused(ANOTHER_BOOK);
+      if (cur.current.draft !== null) return refused(BUSY_TYPING);
+      const was = now.get(keyOf(at.row, at.col)) ?? "";
       stays(book);
       if (was === value) return done();
       const back = [{ ...at, input: was }];
       const applied = await writeStep(book, sh, [{ ...at, input: value }], back, true);
-      return done(tokens.issue({ book, sheet: sh, applied, back }));
+      return done(tokens.issue({ sheet: sh, applied, back }, mark));
     } catch (e) {
       report("sheet.set_cell", e);
       return notDone(e);
@@ -731,7 +750,8 @@ function Sheets({ app }: { app: AppApi }) {
   };
 
   /** `sheet.undo`: takes back the change `token` names, if every cell it
-   * wrote still holds what it wrote. */
+   * wrote still holds what it wrote. It writes only into the workbook it read:
+   * not into one opened meanwhile, which may hold the same cells. */
   const undoChange = async (token: string): Promise<VerbResult> => {
     const c = tokens.take(token);
     if (!c) return refused("That change can't be undone here any more.");
@@ -739,12 +759,18 @@ function Sheets({ app }: { app: AppApi }) {
       tokens.keep(token, c);
       return refused(BUSY_TYPING);
     }
+    const { book } = cur.current;
     try {
-      const now = await readAt(c.sheet, c.applied);
+      const now = await readStill(c.sheet, c.applied);
+      if (!now) return refused(ANOTHER_BOOK);
       if (c.applied.some((e) => (now.get(keyOf(e.row, e.col)) ?? "") !== e.input)) {
         return refused("Those cells changed since, so I left them as they are.");
       }
-      await writeStep(c.book, c.sheet, c.back, c.applied, false);
+      if (cur.current.draft !== null) {
+        tokens.keep(token, c);
+        return refused(BUSY_TYPING);
+      }
+      await writeStep(book, c.sheet, c.back, c.applied, false);
       return done();
     } catch (e) {
       tokens.keep(token, c);
@@ -1104,7 +1130,7 @@ function Sheets({ app }: { app: AppApi }) {
         }}>
           Charts
         </button>
-        <button type="button" class="quiet" aria-pressed={panel === "ask"} onClick={() => setPanel(panel === "ask" ? "none" : "ask")}>
+        <button type="button" class="quiet ask-button" aria-pressed={panel === "ask"} onClick={() => setPanel(panel === "ask" ? "none" : "ask")}>
           Ask the assistant
         </button>
         <button type="button" class="quiet" onClick={() => void closeWindow()}>
@@ -1274,4 +1300,4 @@ function Sheets({ app }: { app: AppApi }) {
   );
 }
 
-startApp((app) => <Sheets app={app} />);
+startApp((app) => <Sheets app={app} />, { look: "light" });

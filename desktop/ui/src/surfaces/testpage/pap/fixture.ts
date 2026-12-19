@@ -19,6 +19,8 @@ declare global {
     __papVerbs?: { registerVerb: typeof registerVerb; registerUndoVerb: typeof registerUndoVerb };
     /** What the actions fixture's controls saw, in order. */
     __papLog?: string[];
+    /** The app bridge's `appCall`, on the app carrier: a call to the host. */
+    __papAppCall?: (c: unknown) => Promise<unknown>;
   }
 }
 
@@ -166,6 +168,21 @@ const fixtures: Record<string, (host: HTMLElement) => void> = {
     const dial = el("div", { role: "slider", tabindex: "0", "aria-label": "Volume", "aria-valuenow": "5", "data-pap-key": "dial" });
     host.append(count, off, name, pw, more, lines, dial);
   },
+  // Pixels the page draws itself (Task 34): a canvas, a video and a slide
+  // marked data-pap-canvas (its own elements aren't read), beside a toolbar.
+  canvas(host) {
+    const bar = el("div", { role: "toolbar", "aria-label": "Format" });
+    bar.append(el("button", { "data-pap-key": "bold" }, "Bold"));
+    const drawing = el("canvas", { "aria-label": "Drawing", "data-pap-key": "drawing", width: "200", height: "100" });
+    const clip = el("video", { "aria-label": "Clip", "data-pap-key": "clip" });
+    Object.assign(clip.style, { display: "block", width: "200px", height: "100px" });
+    const slide = el("div", { "data-pap-canvas": "", "data-pap-key": "slide", role: "group", "aria-label": "Slide 1" });
+    Object.assign(slide.style, { width: "300px", height: "200px" });
+    const pin = el("input", { type: "password", "aria-label": "PIN", "data-pap-key": "pin" });
+    pin.value = "4321";
+    slide.append(el("p", {}, "Quarterly plan"), el("button", {}, "Inner"), pin);
+    host.append(bar, drawing, clip, slide);
+  },
   // A 5,000-row grid that shows about 16 rows at a time.
   grid(host) {
     const grid = el("div", { role: "grid", "aria-label": "Marks", "data-pap-key": "marks" });
@@ -212,6 +229,7 @@ export function mountPapFixture(name: string, observe: boolean, maxPartBytes?: n
   if (carrier === "app") {
     // Loaded only here: the app bridge takes over the page's host events.
     void import("../../../lib/appbridge").then((b) => {
+      window.__papAppCall = (c) => b.appCall(c as Parameters<typeof b.appCall>[0]);
       window.__papProvider = b.startAppProvider({ root: host, maxPartBytes });
     });
     return;

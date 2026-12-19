@@ -259,11 +259,21 @@ impl Group {
     }
 }
 
-/// The transient scope an app the dock starts runs in:
-/// `app-pikko-<id>-<rand>.scope`, `<id>` being the desktop id without
-/// `.desktop`, with `-` and every character systemd doesn't allow in a
-/// unit name written as `\xNN`; `<rand>` 8 hex digits.
+/// The transient scope an app the shell could only start through GIO runs
+/// in: `app-pikko-<id>-<rand>.scope`, systemd's `app-<launcher>-<id>-<N>`
+/// scope form, `<id>` as [`unit_app_part`] writes it and `<rand>` eight
+/// decimal digits (`rand` modulo 10^8, so an N: the compositor and the
+/// helper name a scope's app only when N is all digits). The usual unit is
+/// a service ([`crate::appstart::app_unit_name`]).
 pub fn app_scope_name(desktop_id: &str, rand: u32) -> String {
+    let n = rand % 100_000_000;
+    format!("app-pikko-{}-{n:08}.scope", unit_app_part(desktop_id))
+}
+
+/// A desktop id as the `<id>` of an app unit's name: without `.desktop`,
+/// with `-` (it separates the parts) and every character systemd doesn't
+/// allow in a unit name, `@` included, written as `\xNN`.
+pub fn unit_app_part(desktop_id: &str) -> String {
     let id = desktop_id.strip_suffix(".desktop").unwrap_or(desktop_id);
     let mut escaped = String::new();
     for b in id.bytes() {
@@ -273,7 +283,7 @@ pub fn app_scope_name(desktop_id: &str, rand: u32) -> String {
             escaped.push_str(&format!("\\x{b:02x}"));
         }
     }
-    format!("app-pikko-{escaped}-{rand:08x}.scope")
+    escaped
 }
 
 /// agentd's words as a card shows them: each line made plain
@@ -320,6 +330,8 @@ pub fn card_for(r: Result<Response, AgentDown>) -> AgentCard {
                 not_run: not_run.iter().map(item).collect(),
                 approve_label: label,
                 place,
+                always_label: None,
+                decline_label: None,
             }
         }
         Ok(Response::Refused { message, .. }) => AgentCard::Refused {
@@ -371,6 +383,10 @@ pub struct DockAgent {
     latest_change: Option<Uuid>,
     safe_mode: Option<String>,
     too_old: bool,
+    /// Questions that take a third answer that is kept ("Always", an app's
+    /// first-use question), from agentd's `PapAsk`: their Always and
+    /// decline words (at most [`MAX_UNANSWERED`]).
+    always: Vec<(Uuid, String, String)>,
 }
 
 /// [`DockAgent::chat`]'s answer: the chat's card, and the card the dock
@@ -383,6 +399,8 @@ pub struct ChatAnswer {
 
 /// The words when an approval that was never on the dock is answered.
 pub const NOT_OFFERED: &str = "That question isn't on the dock.";
+/// "Always" for a question that doesn't offer it.
+pub const NO_ALWAYS: &str = "That question can't be answered with Always.";
 
 /// How many unanswered approvals the dock is given again, at most (the
 /// oldest go first; one dropped is never approved, only no longer shown).
@@ -458,7 +476,18 @@ impl DockAgent {
 
     fn settle_as(&mut self, origin: CardOrigin, r: Result<Response, AgentDown>) -> AgentCard {
         self.note_change(&r);
-        let card = card_for(r);
+        let mut card = card_for(r);
+        if let AgentCard::NeedsApproval {
+            id,
+            always_label,
+            decline_label,
+            ..
+        } = &mut card
+            && let Some((_, a, d)) = self.always.iter().find(|(i, _, _)| i == id)
+        {
+            *always_label = Some(a.clone());
+            *decline_label = Some(d.clone());
+        }
         if let AgentCard::NeedsApproval { id, .. } = &card
             && self.offered.insert(*id, origin).is_none()
             && !self.answered.contains(id)
@@ -514,6 +543,15 @@ impl DockAgent {
     /// Approve approval `id`: allowed once per id, ever (a double-click,
     /// Enter twice, Approve then Not now), and only for one on the dock.
     pub fn approve(&mut self, id: Uuid) -> Result<(), &'static str> {
+        self.answer(id)
+    }
+
+    /// "Always" for approval `id`: only for a question that offers it
+    /// (agentd said so with `PapAsk`), and once per id, as Approve.
+    pub fn approve_always(&mut self, id: Uuid) -> Result<(), &'static str> {
+        if !self.always.iter().any(|(i, _, _)| *i == id) {
+            return Err(NO_ALWAYS);
+        }
         self.answer(id)
     }
 
@@ -573,6 +611,22 @@ impl DockAgent {
                 change_id: Some(c), ..
             }) => {
                 self.latest_change = Some(*c);
+                None
+            }
+            // The next question takes "Always" too (an app's first use).
+            AgentSignal::Event(Response::PapAsk {
+                id,
+                always_label,
+                decline_label,
+            }) => {
+                self.always.push((
+                    *id,
+                    plain_text(always_label, MAX_APPROVE_LABEL),
+                    plain_text(decline_label, MAX_APPROVE_LABEL),
+                ));
+                if self.always.len() > MAX_UNANSWERED {
+                    self.always.remove(0);
+                }
                 None
             }
             AgentSignal::Event(r @ Response::NeedsApproval { .. }) => {

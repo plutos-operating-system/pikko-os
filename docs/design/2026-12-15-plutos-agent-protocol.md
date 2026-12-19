@@ -138,13 +138,26 @@ agentd.
 - **Provider requests:** `get_scene(wl_surface)` returns a scene object for
   that surface. `scene.set_ring(fd, size)` hands over a sealed memfd.
   `scene.commit(seq)` is sent before `wl_surface.commit`, so tree state N
-  belongs to frame N, as in Newton.
+  belongs to frame N, as in Newton. A provider sends it only with a frame
+  whose picture already shows that state: for a web page, once the page says
+  it has drawn it. A tree may be a few frames late, never early, so a click
+  never lands on something the student hasn't seen.
+- **The shell's own surfaces:** windows are toplevels, but the dock, the menu
+  bar, the app grid and the home screen are layer surfaces. Only
+  `pikko-shell` gets a scene for these four, by the same program check as the
+  admin side, and for no other layer surface. The consumer hears the
+  surface's name and its place on screen, before the commit it belongs to;
+  the scene goes when the surface is not shown. Their rights are fixed at see
+  and see text, so nothing can press them this way. What goes wrong with one
+  of them ends that scene, never the shell's connection.
 - **Provider events:** `observed(bool)` says someone is subscribed, so apps
   build trees only when needed. It never says who. `invoke(...)` delivers an
   action; `teach_anchor(...)` asks where a node is now.
 - **Consumer side:** the compositor passes the helper each permitted
   provider's ring fd, plus surface geometry, stacking and focus. The
-  compositor never parses tree data, which keeps the patch small.
+  compositor never parses tree data, which keeps the patch small. The
+  helper's `invoke` names a scene handle the compositor announced to it,
+  subscribed or not (see Permissions per app for when it is refused).
 
 ### Data plane: one ring per surface
 
@@ -183,7 +196,7 @@ sleeping and looking again.
 
 | Field | Type | Notes |
 |---|---|---|
-| id | u64 | Unique per surface for the node's lifetime. Never reused within a session. |
+| id | u64 | Unique per surface for the node's lifetime. Never reused for the life of the surface: a node keeps its id while it is observed, unobserved and observed again, and an id that named one node never names another. (The helper still takes every node as new after a snapshot, as a guard: its own ids change then.) |
 | key | string, optional | Stable meaning set by the app, such as `save` or `export.pdf`. Same in Tamil and English and across layout changes. |
 | role | enum | Button, text field, list item, canvas and so on, with a raw string for unknown roles. |
 | name, description | string | The visible label, in the student's language. |
@@ -271,8 +284,12 @@ actions by id; a click at a point is only the last resort.
 6. If the app doesn't answer within 2 seconds (estimate), or the node has no
    matching action, the helper may fall back to virtual input at the node's
    bounds or its shortcut, as today, within these limits:
-   - A node read through the AT-SPI bridge has no invoke. It goes straight
-     to the fallback, with no wait.
+   - A node read through the AT-SPI bridge has an invoke when the app offers
+     a matching AT-SPI action (`DoAction`, `SetTextContents`, `Value`,
+     `GrabFocus`). These don't pass through the compositor, so the helper
+     checks the app's `act` right, the lock, the rate limit and that the node
+     is still what was judged, before each one. Any other bridge node goes
+     straight to the fallback, with no wait.
    - An invoke that timed out may still have happened, so after a timeout
      only a read action falls back. A change action answers failed: "It
      didn't answer in time; it may or may not have happened."
@@ -305,14 +322,43 @@ them by deciding which ring fds the helper ever receives.
 | pixels | Use the pixel fallback on this app | Off | Off until granted |
 | teach | Draw teaching overlays over this app | On | On |
 
-- **App identity:** the compositor matches a surface to its app from the
-  client's process and cgroup, using the same window matching as today,
-  including Snap and Flatpak scopes. An app can't claim another app's id.
-- **Never readable:** the lock screen, password prompts, the shell's system
-  prompts and any surface in the protected-surface registry. Apps on the
-  NeverShow list, which today covers password managers and keyrings plus
-  whatever the student adds in `never-show.toml`, have every right off and
-  can't be granted.
+- **App identity:** the compositor names a surface's app from the cgroup of
+  the client's process, with the same rule as the helper's window matching
+  (`scope_app_id`): Flatpak and other app scopes, Snap scopes, and
+  `app-<launcher>-<id>@<random>.service` units. The dock starts each app in
+  `app-pikko-<desktop id>@<8 hex>.service`, so a dock-launched app is named
+  by its desktop id. The process is the one that connected to the
+  compositor: a client whose socket is passed to another process keeps the
+  connector's identity.
+- **What identity is worth:** a sandboxed app (Flatpak, Snap) can't choose
+  its unit, so it can't claim another app's id. An unsandboxed app runs
+  with the student's full rights and can start itself in a unit of any
+  name, so its identity is not proof. PAP identity guards against sandboxed
+  apps; it is not a sandbox.
+- **Never readable:** the lock screen, password prompts and the shell's
+  system prompts never become scenes in the compositor (session-lock
+  surfaces and the lock and prompt layer namespaces). Apps on the NeverShow
+  list, which today covers password managers and keyrings plus whatever the
+  student adds in `never-show.toml`, have every right off and can't be
+  granted: the shell sends their rights with the `never_readable` flag. The
+  flag lasts only as long as the entry; `clear` or a later `set_rights`
+  without it lifts it, and the compositor keeps no list of its own, so the
+  shell is what enforces "never show can't be granted".
+- **Protected-surface registry:** the compositor doesn't enforce it. The
+  shell names its protected panes to agentd on each read, and the helper
+  enforces them: `core/pikko-input-helper/src/pap/desktop.rs` shows each
+  as an opaque pane with no children, and `logic.rs`'s
+  `refuse_hidden_target` refuses every action on one.
+- **Invoke:** the helper may invoke through any scene handle the compositor
+  announced to it (`scene_added`); a subscription isn't needed. The
+  compositor checks, at the moment of the invoke, that the scene is still
+  there, the session isn't locked, the app has `act` and the scene has had
+  fewer than 64 invokes in the last second; otherwise the helper gets
+  `invoke_refused` with the reason. A payload over 4000 bytes is a protocol
+  error.
+- **Locked:** while the session is locked no invoke reaches any app and no
+  `scene_committed` is sent; rings stay with the helper. On unlock each
+  subscriber gets the latest seq latched meanwhile, and commits flow again.
 - **Secure fields:** a node marked secure never carries its value. The helper
   drops the value even if a provider sends it, and blacks out those bounds in
   any pixel capture.
@@ -530,6 +576,27 @@ Three things the calculation shows:
   drops to 6.7 times, under the 10 times target. Outline size and how often
   it is resent need tuning in stage 1.
 
+### Measured, stage 7 (interim)
+
+Offline run on 18 December 2026, by `t_pap_offline.sh`:
+- **Where:** a container with no network, on a shared test server (AMD EPYC-Genoa, 8 threads, 9 GB). This is not the 8 GB reference laptop.
+- **What:** "This device only" on, the task `notes-groceries` in Notes, read through Notes's own tree.
+- **Model:** Qwen3-4B Q4_K_M on llama.cpp b12751, on the processor (pinned in `desktop/docker/rig/offline/model.lock`).
+
+| Measure | Result |
+|---|---|
+| Offline task, scripted on-device model | Pass: it ends Done, makes no try to reach an address off the computer, and sends no picture |
+| Offline task, real on-device model | 0 of 10 finished (both tool sets); not yet a fair figure, see below |
+| Steps per minute, real model | 3.7 (9 tools) and 5.3 (every tool), against about 27 calculated |
+| Model call per step | 15 s mean: prompt read at 20 to 35 tokens a second, answers at 5 to 7 tokens a second, on a shared server |
+| Prompt tokens per step | About 1,700, of which 1,156 are fixed with 9 tools and 1,576 with every tool |
+
+The 10 runs are not yet a fair test of the model, for two reasons, both fixed since:
+- After Notes restarted, 9 runs read it through the accessibility bridge, so the model saw no Notes tree.
+- In the run that read the tree, the model named nodes as `[notes.new] button`, which named nothing. Refs now resolve when they are followed by words.
+
+The pass/fail run on the reference laptop (Task 39 step 5) is still to do.
+
 Skydive is not a measured baseline, because OpenAI publishes no frame rate or
 token figures. Its "over 10 times" claim is context only.
 
@@ -541,7 +608,7 @@ The nine open questions from the first draft are settled as follows, decided
 | Question | Decision | Why |
 |---|---|---|
 | Own schema or AccessKit's? | AccessKit's role set, PAP's own frames. | Shared roles make a GTK adapter cheap; own frames keep field-level diffs and stable keys. |
-| Align with Newton? | Build the GTK provider on AccessKit now. If Newton merges upstream, the helper reads Newton trees as a source. | Toolkits shouldn't need a second protocol. Actions, risk, keys and wait-for stay in PAP either way. |
+| Align with Newton? | Changed 17 Dec 2026: GTK apps are read through the AT-SPI tree they already publish, used better (`pap/gtk.md`, route C), because Ubuntu builds GTK without AccessKit. `pap-accesskit` stays for apps that use AccessKit directly. If Newton merges upstream, the helper reads Newton trees as a source. | Toolkits shouldn't need a second protocol. Actions, risk, keys and wait-for stay in PAP either way. |
 | Apps that lie | For send, delete and spend actions, the approval card shows a crop of the real pixels at the node's bounds, and on-device text recognition checks the label where it is installed. | The student approves what is really on screen, not what the app claims. |
 | Chromium and Electron apps | AT-SPI bridge with viewport-only reads and a depth limit. | Covers them now without a per-app integration. |
 | XWayland apps | AT-SPI bridge where it answers, otherwise the pixel fallback with the pixels right. | No Wayland surface to attach a PAP scene to. |
@@ -560,7 +627,7 @@ the Plutos core team.
 |---|---|---|
 | pap-schema | The Protocol Buffers schema, generated Rust and C bindings, and `pikko pap dump` | Draft spec is published |
 | pap-conformance | A test app and checker that every provider must pass | pap-schema |
-| pap-gtk | GTK 4 provider through an AccessKit adapter | pap-schema |
+| pap-gtk | A library a GTK app can link to add its own verbs, risks and undo | pap-conformance |
 | pap-qt | Qt 6 provider | pap-schema |
 | pap-web | Provider library for web apps, building nodes from the DOM and ARIA labels; also used by Plutos's own apps | pap-schema |
 | pap-atspi-bridge | Faster AT-SPI bridge for Chromium, Electron and older apps, with viewport limits | Stage 1 |

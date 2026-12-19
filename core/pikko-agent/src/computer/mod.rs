@@ -20,9 +20,11 @@ pub use action::{
 pub use helper::{
     BarState, Capture, FakeHelper, HelperError, HelperEvent, InputHelper, Permission,
 };
-pub use helper_protocol::{Envelope, Request, Response, serve_connection};
+pub use helper_protocol::{Envelope, Request, Response, serve_connection, serve_connection_pap};
 pub use redact::{NOTIFICATION_OWNERS, is_notification_owner, must_hide, redact};
-pub use remote::{ChildLauncher, Launch, RemoteHelper, helper_launcher, trusted_launcher};
+pub use remote::{
+    ChildLauncher, Launch, Launched, RemoteHelper, helper_launcher, trusted_launcher,
+};
 pub use rules::{
     NeverShow, Verdict, is_system_prompt_owner, judge, judge_pap, plutos_risk, rule_regex_builds,
 };
@@ -31,6 +33,7 @@ pub use session::{
     SessionDeps, SessionState, StepHold, StepLog, SystemClock, VisionModel,
 };
 pub use vision::{
-    OpenAiVisionModel, SpendBudget, computer_tool_schemas, pap_tool_schemas, platform_note,
-    system_prompt, text_loop_system_prompt, text_loop_tool_schemas,
+    OpenAiVisionModel, SpendBudget, computer_tool_schemas, device_system_prompt,
+    device_tool_schemas, pap_tool_schemas, platform_note, system_prompt, teach_tool_schemas,
+    text_loop_system_prompt, text_loop_tool_schemas,
 };

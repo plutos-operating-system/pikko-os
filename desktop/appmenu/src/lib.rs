@@ -8,7 +8,7 @@
 //!
 //! [`server::AppMenuServer`] refuses callers that are not the built-in apps
 //! (the resolved `/proc/<pid>/exe`, see [`server::ExeCheck`]), `app_id`s other
-//! than the five fixed ones, and menus that fail
+//! than the fixed ones, and menus that fail
 //! [`pikko_apps_core::appmenu::validate`]. [`client::AppMenuClient`] is the
 //! apps' side.
 

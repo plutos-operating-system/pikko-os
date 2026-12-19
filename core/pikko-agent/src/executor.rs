@@ -22,6 +22,8 @@ use crate::undo::{Snapshot, SnapshotKind, TASK_ACTION, UndoError, UndoStore};
 /// are dropped whole rather than cut mid-JSON.
 const RESULT_LIMIT: usize = 4096;
 
+pub(crate) const UNKNOWN_TOOL: &str = "I don't know how to do that.";
+
 #[derive(Debug, Clone)]
 pub enum Submit {
     /// Ran straight away. `change_id` is set when the change can be put back.
@@ -436,6 +438,11 @@ impl Executor {
         self.registry.get(tool).is_some()
     }
 
+    /// False for a tool that a model isn't offered and can't run.
+    pub fn for_model(&self, tool: &str) -> bool {
+        self.registry.get(tool).is_none_or(|t| t.for_model())
+    }
+
     pub fn reads_untrusted(&self, tool: &str) -> bool {
         self.registry
             .get(tool)
@@ -469,7 +476,7 @@ impl Executor {
     pub async fn submit_with(&self, call: ToolCall, tainted: bool, ctx: &ToolContext) -> Submit {
         self.purge_expired();
         let Some(tool) = self.registry.get(&call.tool) else {
-            return Submit::Refused("I don't know how to do that.".into());
+            return Submit::Refused(UNKNOWN_TOOL.into());
         };
         let raised = tool.raise_action(&call.args, ctx);
         let mut tier = {
@@ -582,7 +589,7 @@ impl Executor {
                 Err(e) => Submit::Refused(e.to_string()),
             };
         }
-        if !tool.irreversible() && !self.undo.can_undo(tool.action()) {
+        if !tool.irreversible() && !tool.own_undo() && !self.undo.can_undo(tool.action()) {
             return Submit::Refused(
                 "I can't do that because it can't be undone on this computer, and I only make changes you can take back."
                     .into(),
@@ -668,8 +675,9 @@ impl Executor {
         if matches!(tier, Tier::Off | Tier::UserOnly) {
             return Err(ExecError::NotAllowed);
         }
-        if tool.irreversible() {
-            // No undo exists for this one; its summary already said so.
+        if tool.irreversible() || tool.own_undo() {
+            // No undo exists for this one; its summary already said so. Or it
+            // has one of its own.
             let outcome = in_run(&pending.run, tool.apply(&pending.plan, &pending.call.args))
                 .await
                 .map_err(|e| ExecError::Tool(e.to_string()))?;
@@ -1289,6 +1297,7 @@ impl ScreenChanges for ExecutorScreen {
                         app: t.app,
                         namespace: t.namespace,
                         window_key: t.window_key,
+                        tab: t.tab,
                         token: t.token,
                         label: step.label.clone(),
                     },

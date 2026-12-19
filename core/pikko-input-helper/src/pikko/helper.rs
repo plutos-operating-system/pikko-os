@@ -2,9 +2,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use pap_schema::StringTable;
 use pikko_agent::computer::pap::{
-    MAX_INVOKE_TIMEOUT_MS, PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome,
-    PapRead, PapUpdate,
+    MAX_INVOKE_TIMEOUT_MS, Mark, PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome,
+    PapRead, PapScope, PapUpdate, marks_problem,
 };
 use pikko_agent::computer::{
     BarState, Capture, ComputerAction, Element, HelperError, HelperEvent, InputHelper, Point, Rect,
@@ -25,10 +26,13 @@ use super::toplevels::LiveSource;
 use super::windows::{CompWindow, proc_scope_app_id};
 use super::wl::WlHandle;
 use super::xkb::XkbLookup;
+use crate::pap::bridge_act::{self, BridgeBus, BridgeJob, BridgeRate, BusDone, Gate};
+use crate::pap::consumer::Consumer;
 use crate::pap::desktop::{Desktop, SourceRef, View};
-use crate::pap::interim::{self, SharedSources};
 use crate::pap::invoke::{self, InvokeEnv, RequestIds};
-use crate::pap::serve::serve;
+use crate::pap::serve::{serve, serve_into};
+use crate::pap::sources::{self, SharedSources};
+use crate::pap::teach::{Drawn, Pinned, Scene, marks_json, resolve};
 
 /// Says how many windows and shell surfaces have their app's own tree
 /// (counts only); `Desktop::build` reads those from it (Task 16). Only
@@ -36,10 +40,10 @@ use crate::pap::serve::serve;
 fn log_native(native: &SharedSources, view: &View) {
     static LAST: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
     let counts = {
-        let sources = native.lock().unwrap_or_else(|e| e.into_inner());
+        let all = native.lock().unwrap_or_else(|e| e.into_inner());
         (
-            interim::window_sources(&sources, view.windows).len(),
-            interim::shell_sources(&sources).len(),
+            sources::window_sources(&all, view.windows).len(),
+            sources::shell_sources(&all).len(),
         )
     };
     if let Some((windows, shell)) = native_line_due(&LAST, counts) {
@@ -67,6 +71,14 @@ struct Input {
     lookup: XkbLookup,
 }
 
+/// See `PikkoHelper::rings`.
+#[derive(Default)]
+struct Rings {
+    live: Option<Consumer>,
+    /// When connecting last failed. Reads go on without rings.
+    failed: Option<Instant>,
+}
+
 pub struct PikkoHelper {
     pub(super) config: PikkoConfig,
     /// Tripped by the pause latch (Task 22): a running `Type` or drag stops.
@@ -75,7 +87,7 @@ pub struct PikkoHelper {
     /// The shell's guard (R5): the D-Bus client in a real run (`with_guard`),
     /// and when none was given every read is refused; `--fake-guard` stands
     /// one in.
-    guard: Arc<dyn ShellGuard>,
+    pub(super) guard: Arc<dyn ShellGuard>,
     /// Set for one `--even-while-sharing` session: `guard` then leaves a
     /// shared screen out of its answer.
     allow_shared: Arc<std::sync::atomic::AtomicBool>,
@@ -85,19 +97,39 @@ pub struct PikkoHelper {
     activity: std::sync::Mutex<Option<Activity>>,
     /// The AT-SPI reader, connected on first use.
     atspi: Arc<std::sync::Mutex<Option<AtspiTree<ZbusAtspi>>>>,
+    /// A text-loop session reads (from `pap_config` to `pap_end`): the
+    /// AT-SPI reader listens to the apps' events meanwhile, and only then.
+    listening: Arc<std::sync::atomic::AtomicBool>,
     /// The PAP desktop tree's ids and the trees sent lately (Task 4).
     desktop: Arc<std::sync::Mutex<Desktop>>,
     /// agentd's `[pap]` values, from its last `PapConfig`.
     // Kept now, read from Task 29 (the settle stage).
     pap_config: std::sync::Mutex<PapConfig>,
+    /// The apps' rights the text-loop session decided (Task 24), until
+    /// `pap_end`; None: today's loop, input goes by the other rules only.
+    pub(super) pap_rights: Arc<std::sync::Mutex<Option<invoke::Decided>>>,
+    /// Teaching marks pinned to nodes (PAP Task 32), the task that follows
+    /// them while there are any, and the lock that sends one push at a time.
+    teach: Arc<std::sync::Mutex<Pinned>>,
+    teach_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    teach_one: Arc<tokio::sync::Mutex<()>>,
+    /// The shell's Stop, Pause and Resume a wait heard (Task 28), until
+    /// `events` gives them to agentd.
+    held_events: std::sync::Mutex<Vec<HelperEvent>>,
     /// Invoke request ids (Task 17): each sent once, never again.
     request_ids: RequestIds,
-    /// Trees from Plutos's own apps and shell on the stage 2 socket
-    /// (`pap::interim`; empty while it is off).
+    /// Trees from the apps themselves, from their rings (`rings`).
     native: SharedSources,
+    /// The connection that brings apps' rings, only while somebody reads
+    /// trees.
+    rings: tokio::sync::Mutex<Rings>,
     /// Wait between choosing the output and requesting the copy.
     #[cfg(feature = "test-hooks")]
     pub(super) delay_before_copy: Option<std::time::Duration>,
+    /// In a session with decided rights: wait between the copy and the
+    /// second read of the window list.
+    #[cfg(feature = "test-hooks")]
+    pub(super) delay_after_copy: Option<std::time::Duration>,
     /// The connection thread to the trusted display, started on first use.
     pub(super) wl: tokio::sync::Mutex<Option<Arc<WlHandle>>>,
     /// The latest screen picture, in memory only and overwritten by the next.
@@ -105,6 +137,99 @@ pub struct PikkoHelper {
     pub(super) latest: tokio::sync::Mutex<Option<RgbaFrame>>,
     /// The live window list `capture` and `elements` follow.
     pub(super) windows: Arc<dyn WindowSource>,
+    /// The apps' accessibility actions in the last second (Task 41).
+    bridge_rate: BridgeRate,
+    /// The accessibility switch while PAP reads and actions come (R16, Task
+    /// 41): see [`Linger`].
+    linger: Arc<std::sync::Mutex<Option<Linger>>>,
+    /// The task that lets the switch go once nothing has read for
+    /// [`A11Y_IDLE`] is running.
+    releaser: std::sync::atomic::AtomicBool,
+}
+
+/// How long the accessibility switch stays on after the last PAP read or
+/// accessibility action: a few seconds, longer than a read may take
+/// (`read_plan::READ_TIME`).
+const A11Y_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The accessibility switch, turned on by a PAP read or an accessibility
+/// action (R16) and put back once none has come for [`A11Y_IDLE`]: so
+/// reads close together keep what their apps' events didn't name, and if
+/// agentd stops asking (it ended, or died) everything is let go within
+/// seconds. After letting go the next read reads everything again.
+struct Linger {
+    status: ZbusA11yStatus,
+    /// It was off: put it back off at the end.
+    restore: bool,
+    last: Instant,
+}
+
+/// Turns the switch on for a read or an action (blocking), or notes that it
+/// is still in use. True when it wasn't on for us just before: the apps that
+/// need it said nothing meanwhile, so the next read walks afresh.
+fn a11y_touch(slot: &std::sync::Mutex<Option<Linger>>) -> bool {
+    use super::a11y_switch::A11yStatus;
+    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = held.as_mut() {
+        l.last = Instant::now();
+        return false;
+    }
+    let Ok(status) = ZbusA11yStatus::connect() else {
+        return true;
+    };
+    let restore = !status.get().unwrap_or(false) && status.set(true);
+    *held = Some(Linger {
+        status,
+        restore,
+        last: Instant::now(),
+    });
+    true
+}
+
+/// Lets the switch go (blocking) when it has been idle for [`A11Y_IDLE`],
+/// or now with `force`. The next read reads in full, since apps may say
+/// nothing of what changed while the switch is off. The switch
+/// goes off while the slot is still held, so a read that starts meanwhile
+/// finds it off and turns it on again itself. With no switch held at all
+/// (the status couldn't be reached), nothing kept may be trusted either.
+fn a11y_release(
+    slot: &std::sync::Mutex<Option<Linger>>,
+    atspi: &std::sync::Mutex<Option<AtspiTree<ZbusAtspi>>>,
+    force: bool,
+) {
+    use super::a11y_switch::A11yStatus;
+    let stop = {
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = held
+            .as_ref()
+            .map(|l| force || l.last.elapsed() >= A11Y_IDLE);
+        match idle {
+            None => true,
+            Some(false) => false,
+            Some(true) => {
+                // Off while the slot is still held.
+                if let Some(l) = held.take()
+                    && l.restore
+                {
+                    l.status.set(false);
+                }
+                true
+            }
+        }
+    };
+    if !stop {
+        return;
+    }
+    // Not while a read holds the tree: it touched the switch, and stops
+    // nothing of its own.
+    let Ok(mut tree) = atspi.try_lock() else {
+        return;
+    };
+    if let Some(t) = tree.as_mut()
+        && (force || slot.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+    {
+        t.note_gap();
+    }
 }
 
 impl PikkoHelper {
@@ -127,12 +252,27 @@ impl PikkoHelper {
             break_flag,
             input: Arc::new(std::sync::Mutex::new(None)),
             atspi: Arc::new(std::sync::Mutex::new(None)),
+            listening: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             desktop: Arc::new(std::sync::Mutex::new(Desktop::new())),
             pap_config: std::sync::Mutex::new(PapConfig::default()),
+            pap_rights: Arc::new(std::sync::Mutex::new(None)),
+            teach: Arc::default(),
+            teach_task: std::sync::Mutex::new(None),
+            teach_one: Arc::default(),
+            held_events: std::sync::Mutex::default(),
             request_ids: RequestIds::new(),
             native: SharedSources::default(),
+            rings: tokio::sync::Mutex::default(),
+            bridge_rate: BridgeRate::default(),
+            linger: Arc::new(std::sync::Mutex::new(None)),
+            releaser: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             delay_before_copy: std::env::var("PIKKO_HELPER_DELAY_BEFORE_COPY_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map(std::time::Duration::from_millis),
+            #[cfg(feature = "test-hooks")]
+            delay_after_copy: std::env::var("PIKKO_HELPER_DELAY_AFTER_COPY_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .map(std::time::Duration::from_millis),
@@ -161,6 +301,7 @@ impl PikkoHelper {
         let windows = self.windows.clone();
         let atspi = self.atspi.clone();
         let never_show = self.config.never_show.clone();
+        let listen = self.listening.load(std::sync::atomic::Ordering::SeqCst);
         tokio::task::spawn_blocking(move || {
             let list = windows
                 .windows()
@@ -173,6 +314,10 @@ impl PikkoHelper {
                 *slot = ZbusAtspi::connect()
                     .ok()
                     .map(|r| AtspiTree::new(r, Vec::new()));
+            }
+            if let Some(t) = slot.as_mut() {
+                t.set_listening(listen);
+                t.set_window_refs(windows.a11y_refs());
             }
             Ok(elements::collect(
                 slot.as_mut(),
@@ -204,20 +349,31 @@ impl PikkoHelper {
             self.native.clone(),
         );
         let never_show = self.config.never_show.clone();
+        let listen = self.listening.load(std::sync::atomic::Ordering::SeqCst);
         let system_prompt = state.system_prompt;
         let protected: Vec<Rect> = state.protected.iter().map(|p| p.rect).collect();
+        self.ensure_releaser();
+        let linger = self.linger.clone();
         tokio::task::spawn_blocking(move || {
             let list = windows
                 .windows()
                 .map_err(|_| HelperError::Failed("I can't list the windows right now.".into()))?;
-            let status = ZbusA11yStatus::connect();
-            let _switch = status.as_ref().ok().map(|s| A11ySwitch::on(s));
+            let gap = a11y_touch(&linger);
             let mut slot = atspi.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
                 // A bus that can't be reached reads nothing: every window is hidden whole.
                 *slot = ZbusAtspi::connect()
                     .ok()
                     .map(|r| AtspiTree::new(r, Vec::new()));
+            }
+            if let Some(t) = slot.as_mut() {
+                t.set_listening(listen);
+                t.set_window_refs(windows.a11y_refs());
+                // Apps that go quiet while the switch is off said nothing
+                // of what changed meanwhile (Task 41).
+                if gap {
+                    t.note_gap();
+                }
             }
             let mut desktop = desktop.lock().unwrap_or_else(|e| e.into_inner());
             let view = View {
@@ -229,10 +385,48 @@ impl PikkoHelper {
                 protected: &protected,
                 native: Some(&native),
             };
-            Ok(f(&mut desktop, slot.as_mut(), &view))
+            let out = f(&mut desktop, slot.as_mut(), &view);
+            // The live tests read how a read went (Task 41).
+            #[cfg(feature = "test-hooks")]
+            if let Some(tree) = slot.as_ref() {
+                eprintln!(
+                    "pap read: {} object(s) asked of the bus, {} kept, {}",
+                    tree.stats().asked,
+                    tree.stats().kept,
+                    if tree.stats().full {
+                        "read in full"
+                    } else {
+                        "kept what was still true"
+                    }
+                );
+            }
+            a11y_touch(&linger);
+            Ok(out)
         })
         .await
         .map_err(|_| HelperError::Failed("I couldn't read the screen.".into()))?
+    }
+
+    /// Starts the task that lets the accessibility switch go once PAP reads
+    /// and actions stop (see [`Linger`]), if it isn't running.
+    fn ensure_releaser(&self) {
+        use std::sync::atomic::Ordering;
+        if self.releaser.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.releaser.store(false, Ordering::SeqCst);
+            return;
+        };
+        let (linger, atspi) = (self.linger.clone(), self.atspi.clone());
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let (linger, atspi) = (linger.clone(), atspi.clone());
+                let _ =
+                    tokio::task::spawn_blocking(move || a11y_release(&linger, &atspi, false)).await;
+            }
+        });
     }
 
     /// Opens the virtual devices if needed and does one action whose points
@@ -287,25 +481,212 @@ impl PikkoHelper {
         &self.config
     }
 
-    /// Starts the stage 2 PAP socket if the config turns it on (inside the
-    /// runtime). None when it is off or can't start (said on stderr).
-    pub fn start_interim(&self) -> Option<interim::Listener> {
-        match interim::listen(
-            &self.config,
+    /// Follows the apps' rings from now on, if it doesn't yet: the first
+    /// read of a session or a dump waits a moment for the apps' first
+    /// trees. Without rings (an older compositor, say) every window is read
+    /// as before.
+    async fn follow_rings(&self) {
+        let limits = &self.config.rings;
+        let mut rings = self.rings.lock().await;
+        if rings.live.as_ref().is_some_and(Consumer::alive) {
+            return;
+        }
+        rings.live = None;
+        if rings
+            .failed
+            .is_some_and(|t| t.elapsed() < limits.connect_again)
+        {
+            return;
+        }
+        match Consumer::start(
+            self.config.display.clone(),
+            limits.clone(),
+            self.config.never_show.clone(),
             self.native.clone(),
-            Arc::new(interim::ProcPeers),
-        ) {
-            Ok(l) => l,
+        )
+        .await
+        {
+            Ok(c) => {
+                c.ready().await;
+                *rings = Rings {
+                    live: Some(c),
+                    failed: None,
+                };
+            }
             Err(e) => {
-                eprintln!("pap interim: the socket didn't start: {e}");
-                None
+                // Once, not at every read.
+                if rings.failed.replace(Instant::now()).is_none() {
+                    eprintln!("pap rings: not followed: {e}");
+                }
             }
         }
+    }
+
+    /// One read of the desktop for PAP: what `f` makes of it.
+    async fn read_pap<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Desktop, Option<&mut AtspiTree<ZbusAtspi>>, &View) -> Result<T, HelperError>
+        + Send
+        + 'static,
+    ) -> Result<T, HelperError> {
+        if !self.display_reachable() {
+            return Err(HelperError::Unreachable);
+        }
+        // The shell is asked first (R5): a locked or shared screen is refused.
+        let state = elements::check(&*self.guard).await?;
+        // Nothing is read while a system prompt is open.
+        if !state.system_prompt {
+            self.follow_rings().await;
+        }
+        let screens = self.screens_now().await?;
+        let native = self.native.clone();
+        self.on_desktop(&state, screens, move |desktop, tree, view| {
+            log_native(&native, view);
+            f(desktop, tree, view)
+        })
+        .await?
+    }
+
+    /// Lets the accessibility switch go now (the session ended).
+    async fn release_switch(&self) {
+        let (linger, atspi) = (self.linger.clone(), self.atspi.clone());
+        let _ = tokio::task::spawn_blocking(move || a11y_release(&linger, &atspi, true)).await;
     }
 
     /// Whether the trusted display accepts a connection. Nothing is sent.
     pub fn display_reachable(&self) -> bool {
         std::os::unix::net::UnixStream::connect(&self.config.display).is_ok()
+    }
+
+    /// What follows the teaching marks (PAP Task 32).
+    fn teacher(&self) -> Teacher {
+        Teacher {
+            pinned: self.teach.clone(),
+            desktop: self.desktop.clone(),
+            native: self.native.clone(),
+            windows: self.windows.clone(),
+            guard: self.guard.clone(),
+            decided: self.pap_rights.clone(),
+            one: self.teach_one.clone(),
+        }
+    }
+
+    /// Stops following the teaching marks.
+    fn stop_teaching(&self) {
+        let task = self
+            .teach_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(t) = task {
+            t.abort();
+        }
+    }
+}
+
+/// Teaching marks pinned to nodes, as the live helper follows them (PAP
+/// Task 32): on every frame an app's ring brings, every change of the
+/// window list and every tree the helper sends, the marks are placed again
+/// (`pap::teach`), and the shell is sent them only when that changed.
+#[derive(Clone)]
+struct Teacher {
+    pinned: Arc<std::sync::Mutex<Pinned>>,
+    desktop: Arc<std::sync::Mutex<Desktop>>,
+    native: SharedSources,
+    windows: Arc<dyn WindowSource>,
+    guard: Arc<dyn ShellGuard>,
+    decided: Arc<std::sync::Mutex<Option<invoke::Decided>>>,
+    one: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn pinned(m: &std::sync::Mutex<Pinned>) -> std::sync::MutexGuard<'_, Pinned> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a list of marks none of which can be shown is refused with.
+const NOTHING_TO_MARK: &str = "I can't show those marks: what they point at isn't on screen, \
+                               or its app doesn't allow teaching marks.";
+
+impl Teacher {
+    /// The marks as they are to be drawn now, kept off `protected`.
+    fn place(&self, windows: &[CompWindow], protected: &[Rect]) -> Vec<Drawn> {
+        let decided = self
+            .decided
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // The desktop first, then the sources (the order every reader takes).
+        let d = self.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        let p = pinned(&self.pinned);
+        let scene = Scene {
+            desktop: &d,
+            sources: &s,
+            windows,
+            decided: decided.as_ref(),
+            scope_of: &proc_scope_app_id,
+            protected,
+        };
+        resolve(p.marks(), &scene)
+    }
+
+    /// Places the marks again and sends the shell what changed, if anything
+    /// did. Answers how many are drawn. Marks are drawn only after the
+    /// shell's guard (R5): a locked or shared screen, or a system prompt,
+    /// sends nothing and says why; a clear is always sent.
+    async fn push(&self) -> Result<usize, HelperError> {
+        let _one = self.one.lock().await;
+        let windows = windows_now(self.windows.clone()).await?;
+        let first = self.place(&windows, &[]);
+        let now = if first.is_empty() {
+            first
+        } else {
+            if !pinned(&self.pinned).differs(&first) {
+                return Ok(first.len());
+            }
+            let state = elements::check(&*self.guard).await?;
+            if state.system_prompt {
+                return Err(HelperError::Failed(SYSTEM_PROMPT_OPEN.into()));
+            }
+            let protected: Vec<Rect> = state.protected.iter().map(|p| p.rect).collect();
+            self.place(&windows, &protected)
+        };
+        let shown = now.len();
+        let send = pinned(&self.pinned).next(now);
+        if let Some(drawn) = send
+            && let Err(e) = self.guard.teach_marks(&marks_json(&drawn)).await
+        {
+            pinned(&self.pinned).unsent();
+            return Err(e);
+        }
+        Ok(shown)
+    }
+
+    /// Follows the marks until there are none (`wake`: the apps' frames,
+    /// and moves).
+    async fn follow(
+        self,
+        mut wake: (
+            tokio::sync::watch::Receiver<u64>,
+            tokio::sync::watch::Receiver<u64>,
+        ),
+    ) {
+        let mut said = false;
+        loop {
+            tokio::select! {
+                r = wake.0.changed() => if r.is_err() { return; },
+                r = wake.1.changed() => if r.is_err() { return; },
+            }
+            if pinned(&self.pinned).idle() {
+                return;
+            }
+            // Said once: words only, never a node or a place.
+            if let Err(e) = self.push().await
+                && !std::mem::replace(&mut said, true)
+            {
+                eprintln!("pap teach: the marks weren't placed again: {e}");
+            }
+        }
     }
 }
 
@@ -330,13 +711,28 @@ impl InputHelper for PikkoHelper {
         // The shell is asked first (R5), before anything is read.
         let state = elements::check(&*self.guard).await?;
         let screens = self.screens_now().await?;
-        elements::elements_after_guard(
+        let all = elements::elements_after_guard(
             &state,
             &screens,
             &self.config.never_show,
             self.read_seen(screens.clone(), false),
         )
-        .await
+        .await?;
+        // A text-loop session (Task 24): only elements of windows it may see
+        // and read, as the windows are now (the picture keeps the same).
+        let decided = self
+            .pap_rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(decided) = decided else {
+            return Ok(all);
+        };
+        let list = windows_now(self.windows.clone()).await?;
+        Ok(all
+            .into_iter()
+            .filter(|e| invoke::seen_at(&list, centre(&e.frame), &decided, &proc_scope_app_id))
+            .collect())
     }
     async fn element_at(&self, p: Point) -> Result<Option<Element>, HelperError> {
         if !self.display_reachable() {
@@ -388,6 +784,12 @@ impl InputHelper for PikkoHelper {
         Ok(self.latch.since(t).unwrap_or(true))
     }
     async fn bar(&self, state: BarState) -> Result<(), HelperError> {
+        // The shell takes the teaching marks away with the bar (PAP Task
+        // 31): nothing follows them after.
+        if state == BarState::Hidden {
+            pinned(&self.teach).forget();
+            self.stop_teaching();
+        }
         // The watcher is on before any bar is up, and the latch knows the new
         // state before the shell does, so a key pressed while the call is in
         // flight is judged by the state the person is about to see.
@@ -404,22 +806,74 @@ impl InputHelper for PikkoHelper {
         Ok(())
     }
     async fn pap_read(&self, req: PapRead) -> Result<PapUpdate, HelperError> {
-        if !self.display_reachable() {
-            return Err(HelperError::Unreachable);
-        }
-        // The shell is asked first (R5): a locked or shared screen is refused.
-        let state = elements::check(&*self.guard).await?;
-        let screens = self.screens_now().await?;
-        let native = self.native.clone();
-        self.on_desktop(&state, screens, move |desktop, tree, view| {
-            log_native(&native, view);
-            serve(desktop, tree, view, &req)
+        self.read_pap(move |desktop, tree, view| serve(desktop, tree, view, &req))
+            .await
+    }
+    async fn pap_read_lasting(
+        &self,
+        req: PapRead,
+        mut strings: StringTable,
+    ) -> Result<(PapUpdate, StringTable), HelperError> {
+        self.read_pap(move |desktop, tree, view| {
+            let mut update = serve_into(desktop, tree, view, &req, &mut strings)?;
+            update.lasting = true;
+            Ok((update, strings))
         })
-        .await?
+        .await
+    }
+    async fn pap_rights(
+        &self,
+        rights: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let decided: invoke::Decided = rights.into_iter().collect();
+        // A window with no tree is a canvas only for an app decided with
+        // `pixels` (Task 34).
+        self.desktop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pixels_from(Some(&decided));
+        *self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) = Some(decided);
+        Ok(())
+    }
+    async fn pap_end(&self) -> Result<(), HelperError> {
+        // The session is over: its teaching marks go (best effort).
+        self.stop_teaching();
+        let teacher = self.teacher();
+        if !pinned(&teacher.pinned).idle() {
+            pinned(&teacher.pinned).set(Vec::new());
+            let _ = teacher.push().await;
+        }
+        // Input goes by the other rules again.
+        *self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.desktop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pixels_from(None);
+        let live = self.rings.lock().await.live.take();
+        if let Some(c) = live {
+            c.stop().await;
+        }
+        // Nobody reads: the AT-SPI reader stops listening, so no events pile
+        // up while the helper is idle, and apps stop sending them.
+        self.listening
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let atspi = self.atspi.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(t) = atspi.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                t.set_listening(false);
+            }
+        })
+        .await;
+        self.release_switch().await;
+        Ok(())
     }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
         // Kept for the stages that use it (settle, canvas).
         *self.pap_config.lock().unwrap_or_else(|e| e.into_inner()) = c;
+        // A session reads from now: the AT-SPI reader listens at its next
+        // read.
+        self.listening
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
     async fn pap_invoke(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
@@ -444,6 +898,72 @@ impl InputHelper for PikkoHelper {
         )
         .await
     }
+    async fn pap_wait(
+        &self,
+        cond: &str,
+        timeout: std::time::Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        if !self.display_reachable() {
+            return Err(HelperError::Unreachable);
+        }
+        // A locked or shared screen is refused, as for any read, and while
+        // a system prompt is open nothing is read.
+        let state = elements::check(&*self.guard).await?;
+        if state.system_prompt {
+            return Err(HelperError::Failed(SYSTEM_PROMPT_OPEN.into()));
+        }
+        // A wait before any read still watches the apps' own trees, and
+        // the student's own input.
+        self.follow_rings().await;
+        self.ensure_activity();
+        crate::pap::serve::serve_wait(
+            &self.desktop,
+            &self.native,
+            cond,
+            timeout,
+            self,
+            &self.config.waits,
+        )
+        .await
+    }
+    async fn pap_teach(&self, marks: Vec<Mark>) -> Result<(), HelperError> {
+        if let Some(why) = marks_problem(&marks) {
+            return Err(HelperError::Failed(why));
+        }
+        let clearing = marks.is_empty();
+        if !clearing && !self.display_reachable() {
+            return Err(HelperError::Unreachable);
+        }
+        self.stop_teaching();
+        let teacher = self.teacher();
+        // Woken from now on: nothing that moves after this push is missed.
+        let wake = (
+            crate::pap::wait::watch_applied(),
+            crate::pap::teach::watch_moved(),
+        );
+        pinned(&teacher.pinned).set(marks);
+        match teacher.push().await {
+            Ok(_) if clearing => Ok(()),
+            Ok(0) => {
+                pinned(&teacher.pinned).forget();
+                Err(HelperError::Failed(NOTHING_TO_MARK.into()))
+            }
+            Ok(_) => {
+                let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                    return Ok(());
+                };
+                let task = rt.spawn(teacher.follow(wake));
+                *self.teach_task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+                Ok(())
+            }
+            Err(e) => {
+                // Nothing of these is left drawn, or followed.
+                pinned(&teacher.pinned).set(Vec::new());
+                let _ = teacher.push().await;
+                Err(e)
+            }
+        }
+    }
     async fn pap_files(&self, q: PapFilesQuery) -> Result<PapFiles, HelperError> {
         if !self.display_reachable() {
             return Err(HelperError::Unreachable);
@@ -456,18 +976,132 @@ impl InputHelper for PikkoHelper {
         Ok(invoke::files(&d, &s, &q))
     }
     async fn events(&self) -> Result<Vec<HelperEvent>, HelperError> {
-        // The shell's own events (its buttons) and the latch's Pause, in order.
+        // What a wait heard from the shell first (it came first), then the
+        // shell's own events (its buttons) and the latch's Pause, in order.
         let shell = self.guard.events().await;
+        let mut out = std::mem::take(&mut *held(&self.held_events));
         let own = self.latch.take_events();
         match shell {
-            Ok(mut all) => {
-                all.extend(own);
-                Ok(all)
+            Ok(all) => {
+                out.extend(all);
+                out.extend(own);
+                Ok(out)
             }
-            // The shell not answering must not lose a Pause the helper noticed itself.
-            Err(_) if !own.is_empty() => Ok(own),
+            // The shell not answering must not lose a Pause the helper noticed
+            // itself, nor what a wait heard.
+            Err(_) if !out.is_empty() || !own.is_empty() => {
+                out.extend(own);
+                Ok(out)
+            }
             Err(e) => Err(e),
         }
+    }
+}
+
+fn held(m: &std::sync::Mutex<Vec<HelperEvent>>) -> std::sync::MutexGuard<'_, Vec<HelperEvent>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What ends a wait early, as the live helper knows it (Task 28).
+#[async_trait]
+impl crate::pap::wait::WaitWatch for PikkoHelper {
+    async fn ended(
+        &self,
+        since: Instant,
+        input_expected: bool,
+    ) -> Result<Option<pap_tree::WaitOutcome>, HelperError> {
+        use pap_tree::WaitOutcome;
+        // Nothing about the trees under a lock, a shared screen or a
+        // system prompt.
+        let state = elements::check(&*self.guard).await?;
+        if state.system_prompt {
+            return Err(HelperError::Failed(SYSTEM_PROMPT_OPEN.into()));
+        }
+        // The bar's buttons: heard here, kept for agentd's next `events`.
+        if let Ok(heard) = self.guard.events().await
+            && !heard.is_empty()
+        {
+            let stop = heard.contains(&HelperEvent::Stop);
+            let pause = heard.contains(&HelperEvent::Pause);
+            held(&self.held_events).extend(heard);
+            if stop {
+                return Ok(Some(WaitOutcome::Stopped));
+            }
+            if pause {
+                return Ok(Some(WaitOutcome::Interrupted));
+            }
+        }
+        // The student's mouse or keyboard ends it, but for the keys a wait
+        // for their press expects (the latch doesn't count those).
+        let _ = input_expected;
+        if self.latch.since(since) == Some(true) {
+            return Ok(Some(WaitOutcome::Interrupted));
+        }
+        Ok(None)
+    }
+    fn input_between(&self, from: Instant, to: Instant) -> Option<bool> {
+        self.latch.input_between(from, to)
+    }
+    /// A look (`PapScope::Settle`: the focused window, the others by id
+    /// only; nothing kept, no id aged), through the same guard as any read.
+    async fn glance(&self) -> Option<crate::pap::bridge::Glance> {
+        // No window on screen without its own tree: nothing is bridge-read,
+        // and nothing is looked at.
+        let list = windows_now(self.windows.clone()).await.ok()?;
+        let native: std::collections::HashSet<u64> = {
+            let s = self.native.lock().unwrap_or_else(|e| e.into_inner());
+            s.iter().filter_map(|(_, src)| src.window_id).collect()
+        };
+        if list.iter().all(|w| native.contains(&u64::from(w.id))) {
+            return None;
+        }
+        let req = PapRead {
+            keep: false,
+            since: None,
+            scope: PapScope::Settle,
+            shape: pap_tree::Shape::default(),
+        };
+        let decided = crate::pap::wait::WaitWatch::decided(self);
+        self.read_pap(move |desktop, tree, view| {
+            let u = serve(desktop, tree, view, &req)?;
+            Ok(crate::pap::wait::glance(desktop, &u, decided.as_ref()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    fn decided(&self) -> Option<invoke::Decided> {
+        self.pap_rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    fn settle_ms(&self) -> u32 {
+        self.pap_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settle_ms
+    }
+    fn expect_press(&self) {
+        self.latch.expect_press();
+    }
+    async fn keys_go_to(&self, window: u64) -> Option<bool> {
+        let list = windows_now(self.windows.clone()).await.ok()?;
+        Some(
+            list.iter()
+                .any(|w| u64::from(w.id) == window && w.focused()),
+        )
+    }
+    fn keys_expected(&self, on: bool) {
+        self.latch.keys_expected(on);
+    }
+    fn press_over(&self, press: Option<Instant>, within: std::time::Duration) {
+        self.latch.press_over(press, within);
+    }
+    /// The bar says it is the student's turn. agentd shows its own bar
+    /// again after the wait.
+    async fn your_turn(&self, words: &str) {
+        let _ = InputHelper::bar(self, BarState::NeedsYou(words.to_string())).await;
     }
 }
 
@@ -504,6 +1138,12 @@ impl InvokeEnv for LiveEnv<'_> {
         }
         perform::perform_press(&*self.0.guard, &Live(self.0), id, seq, name).await
     }
+    fn watch(&self) -> &dyn crate::pap::wait::WaitWatch {
+        self.0
+    }
+    fn wait_limits(&self) -> crate::pap::wait::WaitLimits {
+        self.0.config.waits.clone()
+    }
     async fn shortcut(&self, src: &SourceRef, combo: &str) -> Result<bool, HelperError> {
         let list = windows_now(self.0.windows.clone()).await?;
         let focused = {
@@ -516,6 +1156,74 @@ impl InvokeEnv for LiveEnv<'_> {
         }
         perform::perform_shortcut(&*self.0.guard, &Live(self.0), combo).await?;
         Ok(true)
+    }
+    fn bridge(&self) -> Option<&dyn BridgeBus> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl BridgeBus for LiveEnv<'_> {
+    async fn locked(&self) -> Result<Option<String>, HelperError> {
+        // The shell is asked again, just before the action.
+        match elements::check(&*self.0.guard).await {
+            Ok(state) if state.system_prompt => Ok(Some(SYSTEM_PROMPT_OPEN.into())),
+            Ok(_) => Ok(None),
+            Err(HelperError::Failed(w)) => Ok(Some(w)),
+            Err(e) => Err(e),
+        }
+    }
+    async fn gate(&self, window: u32) -> Result<Gate, HelperError> {
+        let list = windows_now(self.0.windows.clone()).await?;
+        // The rights the session decided (Task 24); none decided is no.
+        let decided = self
+            .0
+            .pap_rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sources = self.0.native.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(bridge_act::window_gate(
+            &list,
+            &sources,
+            window,
+            decided.as_ref(),
+            &proc_scope_app_id,
+        ))
+    }
+    fn rate(&self) -> &BridgeRate {
+        &self.0.bridge_rate
+    }
+    async fn run(&self, job: BridgeJob, began: Instant) -> Result<BusDone, HelperError> {
+        let (atspi, linger) = (self.0.atspi.clone(), self.0.linger.clone());
+        let latch = self.0.latch.clone();
+        self.0.ensure_releaser();
+        tokio::task::spawn_blocking(move || {
+            let gap = a11y_touch(&linger);
+            let mut slot = atspi.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = ZbusAtspi::connect()
+                    .ok()
+                    .map(|r| AtspiTree::new(r, Vec::new()));
+            }
+            // No bus: nothing was asked, and a press falls back as before.
+            let done = match slot.as_mut() {
+                Some(tree) => {
+                    if gap {
+                        tree.note_gap();
+                    }
+                    // Unknown counts as used: the safe answer is to pause.
+                    let typing = || latch.since(began).unwrap_or(true);
+                    bridge_act::act(tree.reader_mut(), &job, &typing)
+                }
+                None => BusDone::NoAction,
+            };
+            drop(slot);
+            a11y_touch(&linger);
+            Ok(done)
+        })
+        .await
+        .map_err(|_| HelperError::Failed("I couldn't do that.".into()))?
     }
 }
 
@@ -557,9 +1265,17 @@ impl perform::Surface for Live<'_> {
         pap_seq: Option<u64>,
     ) -> Result<Option<Element>, HelperError> {
         // Read now, not the last tree sent: a window may have moved since.
+        // Input lands where the read says, so this read walks afresh: an
+        // object can move inside its window without a change signal from
+        // some toolkits, and what is kept would put the click elsewhere
+        // (Task 41).
         let r = r.to_string();
         self.0
             .on_desktop(state, screens.to_vec(), move |desktop, tree, view| {
+                let mut tree = tree;
+                if let Some(t) = tree.as_deref_mut() {
+                    t.note_gap();
+                }
                 desktop.ref_now(tree, view, &r, pap_seq)
             })
             .await
@@ -572,8 +1288,20 @@ impl perform::Surface for Live<'_> {
         // The windows now: a Settings window anywhere it lands, and the
         // see-only parts of the apps' own trees.
         let list = windows_now(self.0.windows.clone()).await?;
+        let decided = self
+            .0
+            .pap_rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let sources = self.0.native.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(invoke::input_refusal(&list, &sources, at))
+        Ok(invoke::input_refusal_with(
+            &list,
+            &sources,
+            at,
+            decided.as_ref(),
+            &proc_scope_app_id,
+        ))
     }
 }
 
@@ -691,6 +1419,14 @@ fn insert_into_focused(
         .as_mut()
         .ok_or("the accessibility bus is not reachable")?;
     tree.reader_mut().insert_text(&node, text)
+}
+
+/// The middle of a rectangle.
+fn centre(r: &Rect) -> Point {
+    Point {
+        x: r.x + r.width / 2.0,
+        y: r.y + r.height / 2.0,
+    }
 }
 
 #[cfg(test)]

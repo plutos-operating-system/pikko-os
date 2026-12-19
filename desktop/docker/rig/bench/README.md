@@ -11,7 +11,7 @@ and is reused in stages 2 to 7. The report's rows are the Benchmarks rows of
 | `tasks.json` | The fixed task list: id, practice page, goal, success lines, and the questions to approve |
 | `run_bench.sh` | Runs every task on each path, each run its own `pikko do` session |
 | `sample_helper.py` | Samples the helper from `/proc` at 10 Hz |
-| `report.py` | Prints the markdown table; `--self-test` checks its arithmetic |
+| `report.py` | Prints the markdown table; `--per-task` prints one line per task and path; `--self-test` checks its arithmetic |
 | `../../cc-tests/scripts/bench-<task>-<path>.json` | The scripted model's answers, one file per task and path |
 | `../../cc-tests/t_pap_bench.sh` | The CI smoke: one scripted run of everything |
 
@@ -32,17 +32,23 @@ desktop/docker/ui-run.sh npm run build:test
 desktop/docker/rig-run.sh desktop/docker/rig/bench/run_bench.sh --runs 5 --model script
 ```
 
-The report is printed at the end and saved as `out/<time>-script/report.md`.
+The report is printed at the end and saved as `out/<time>-script/report.md`,
+with the per-task table beside it in `per-task.md`.
 
 ### With the real model, on the 8 GB reference laptop (Task 8)
 
 This run spends real money, so the founder approves the spend first. It never
 runs in CI or in a container; the script refuses there.
 
+The practice pages are not one of Plutos's apps, so the first pap run on a
+laptop gets their first-use question ("Let Plutos see and use CcPractice?").
+The harness answers it Always, once, and says so for that run (its first
+steps used pictures). Remove `[apps."org.pikkoos.CcPractice"]` from
+`~/.config/pikko/pap-rights.toml` afterwards if you like. In the rig the
+practice app is allowed from the start (`rig/pap-rights.toml`).
+
 1. Install the branch build.
-2. Set `[pap] interim = true` in `~/.config/pikko/config.toml`, then restart
-   agentd. The harness sets every other `[pap]` key it needs, for each run.
-3. Run:
+2. Run (the harness sets the `[pap]` keys it needs, for each run):
 
    ```sh
    desktop/docker/rig/bench/run_bench.sh --runs 5 --model cloud
@@ -56,9 +62,9 @@ pauses the session. When it ends, or on Ctrl-C or `kill`, it puts your
 
 **If it is killed with SIGKILL** (`kill -9`, or the machine stops), it can't
 clean up: `config.toml` keeps the `[pap]` keys it set (`bench_log`,
-`bench_task`, `bench_run`, `text_loop` and `interim`), and every session goes
-on writing its timings to `bench_log`. To undo it, copy back the saved file
-the script named when it started
+`bench_task`, `bench_run` and `text_loop`), and every session goes on
+writing its timings to `bench_log`. To undo it, copy back the saved file the
+script named when it started
 (`$TMPDIR/pap-bench.XXXXXX/config.toml.orig`), or delete those lines from
 the `[pap]` table yourself, then restart agentd.
 The practice app needs Python's GTK 4 and WebKitGTK 6 bindings
@@ -83,14 +89,18 @@ To print the table again from a folder:
 
 ```sh
 python3 desktop/docker/rig/bench/report.py OUT --stage 1
+python3 desktop/docker/rig/bench/report.py OUT --per-task
 ```
+
+The per-task table has, for each task and path: success, end phases, steps a
+run, seconds a step, read and act (mean and p95), build, settle, bytes a step,
+picture steps and fallbacks.
 
 ## What one run does
 
 1. **Config.** It writes agentd's `[pap]` table and keeps any other `[pap]`
    keys there, such as tuning values. It sets:
    - `text_loop` to true on the PAP path, false on the screenshot path;
-   - `interim = true`;
    - `bench_log` to `OUT/steps.jsonl`;
    - `bench_task` and `bench_run` to the run's labels.
 
@@ -142,10 +152,11 @@ The bench log has one line per step (`computer::bench::StepTiming`):
 - **settle_ms:** the PAP loop's wait for the screen to settle. The screenshot
   loop has none.
 - **settle_reads, settle_read_ms, settle_changes:** inside `settle_ms`, the
-  settle's reads of the screen: how many, how long they took, and how many
-  found the screen changed. A settle reads with a look (`PapScope::Settle`:
-  the focused window, and the other windows by id only), so the next step's
-  `read_ms` is a real read of the whole desktop.
+  settle's calls to the helper: since Task 29 a settle is one `pap_wait` (two
+  when the model's own condition can't be waited for), timed here. The helper
+  watches the apps' frames itself, so agentd sees no changes and
+  `settle_changes` is 0. The next step's `read_ms` is a real read of the whole
+  desktop.
 - **screen_bytes:** what the step sent about the screen. On the screenshot
   path, that is the PNG and the element list. On the PAP path, it is the
   outline or diff text, plus any picture.
@@ -191,6 +202,14 @@ machine (CPU and RAM), and any kept `[pap]` tuning keys.
 The practice app's lines for each run: `click:`, `field:`, `toggle:`, `row:`
 and `scroll:` lines with labels only, never what was typed.
 
+### AT-SPI read counts in `agentd.log`
+
+In script mode the harness sets `PIKKO_ATSPI_STATS=1`, so the helper logs one
+line per AT-SPI read: `atspi read: asked A, kept K, changed C, full F`. A is
+the objects read in full, K the objects kept from the last read (their states
+and extents asked again), C the objects the apps' events said changed, and F
+whether everything was read again. Counts only, never names.
+
 ### `agentd.log` and `dump/<path>-<task>-<run>/`
 
 These are written in script mode only. `dump/…/outline.txt` is what the
@@ -227,8 +246,11 @@ run (`--model script`) measures no model, so its speed, success and token
 rows say "scripted: not a measurement" in place of pass or miss.
 
 `--stage 2` prints the fallback row. `--stage 3` prints the laptop cost rows,
-plus the stage 3 rows that this harness doesn't measure yet, which say so.
-The same goes for stages 4, 6 and 7.
+plus the stage 3 rows (protocol overhead, snapshot time, ring overflow and
+resync, invoke round trip) that this harness doesn't measure yet. Those are
+**placeholders**: every cell says `placeholder` and the result says
+`placeholder: not measured yet (Task 27)`, so nobody reads them as results.
+The same goes for stages 4, 6 and 7 (Tasks 30, 37 and 39).
 
 ## Known limits (stage 1)
 
@@ -237,9 +259,16 @@ These were seen on the first scripted runs (CI, 2026-12-16):
 - **mail-send can't finish on the PAP path with AT-SPI apps.** Send, delete
   and spend never fall back to input on a bridge node (Task 17), so the
   approved Send hands over.
-- **list-150 depends on the 40-children cap.** The outline shows a list's
-  first 40 rows (`max_children`), not the rows in view. Item 150 never shows
-  on the PAP path unless `max_children` is raised.
+- **list-150 and the 40-children cap.** A list past `max_children` rows
+  keeps the rows that matter: the ones holding the focus or a selection
+  (and their neighbours), the ones on screen, and the ones the goal names
+  ("Item 150"); each gap is one `… <n> more rows` line. A row off the
+  window says `offscreen`, so the scripted run scrolls until Item 150's
+  line no longer does, then clicks it.
+- **A window too slow to read** (its app doesn't answer, or the read runs
+  out of time) gets a picture step, as the screenshot loop takes it; the
+  session goes on. A read that fails, or a settle read that fails, does the
+  same. Such a step is logged on the PAP path with `picture: true`.
 - **The screenshot loop lists rows the list clips.** The helper's element
   list holds every row on the screen, even the rows below the list's
   viewport, so a row is "shown" before it can be clicked. The scripted

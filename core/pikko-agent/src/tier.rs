@@ -30,6 +30,7 @@ const DEFAULTS: &[(&str, Tier)] = &[
     ("printers.*", Tier::JustDoesIt),
     ("media.*", Tier::JustDoesIt),
     ("music.play_mix", Tier::JustDoesIt),
+    ("clock.*", Tier::JustDoesIt),
     ("docs.create", Tier::JustDoesIt),
     ("docs.rewrite", Tier::JustDoesIt),
     ("docs.export", Tier::JustDoesIt),

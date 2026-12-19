@@ -585,11 +585,13 @@ impl Host {
     }
 
     /// Shows the toast when it is wanted (and hides it while the screen is
-    /// locked or presenting: it waits), and sets the timer for the end of
-    /// Remind me. Called whenever a hold changes too.
+    /// locked or presenting, or while what rings has its place: it waits),
+    /// and sets the timer for the end of Remind me. Called whenever one of
+    /// these changes too.
     pub(super) fn restart_toast_sync(self: &Rc<Self>) {
         let held = self.notifications.holding(HoldReason::Locked)
-            || self.notifications.holding(HoldReason::Presenting);
+            || self.notifications.holding(HoldReason::Presenting)
+            || self.ring_shows();
         let now = Instant::now();
         let (want, open, next) = {
             let p = self.power.borrow();

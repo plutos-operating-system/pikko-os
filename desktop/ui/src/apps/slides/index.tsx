@@ -13,7 +13,7 @@ import type { OfficeTemplate } from "../../gen/apps/OfficeTemplate";
 import { type AppApi, startApp } from "../_shell";
 import { byteLength, CHOOSE_FIRST, MAX_BODY_BYTES, splitChunks } from "../docs/upload";
 import { OnlyOfficeButton } from "../office/OnlyOffice";
-import { documentsChanged, done, failed, OPENING, refused, startPap, UndoTokens } from "../_shell/pap";
+import { documentsChanged, done, failed, Loads, refused, startPap, UndoTokens, useSettle } from "../_shell/pap";
 import { word } from "../office/words";
 import { Editor } from "./Editor";
 import { Present } from "./Present";
@@ -94,6 +94,8 @@ function Slides({ app }: { app: AppApi }) {
   const [hasFile, setHasFile] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
+  // Saving, exporting or a file operation: busy for the agent too.
+  useSettle(busy);
   /** Another deck is on its way here: the one still shown can't be changed. */
   const [opening, setOpening] = useState(false);
   const [showing, setShowing] = useState<Showing>(null);
@@ -158,11 +160,11 @@ function Slides({ app }: { app: AppApi }) {
     setIndex((i) => Math.min(i, d.slides.length - 1));
   };
 
-  /** Runs one of the agent's verbs, but not on a deck another is taking the place of. */
-  const onShown = async (run: () => VerbResult | Promise<VerbResult>): Promise<VerbResult> => (cur.current.opening > 0 ? refused(OPENING) : run());
+  /** The files being opened here; the agent's verbs wait for them. */
+  const loads = useRef(new Loads(() => cur.current.shown)).current;
   /** Asks the host for another deck with `body` and shows it (see `show`). */
   const load = (body: Parameters<typeof appCall>[0]): Promise<boolean> =>
-    locked(async () => show((await appCall(body)) as OpenReply));
+    loads.run(() => locked(async () => show((await appCall(body)) as OpenReply)));
 
   /** Runs `open` with the deck shown locked: it goes once another is open, so
    * what was changed meanwhile would be lost. It can be changed again if it stays. */
@@ -447,13 +449,13 @@ function Slides({ app }: { app: AppApi }) {
     startPap(() => (fileToken.current ? [fileToken.current] : []));
     const off = [
       registerVerb({ id: "slides.add_slide", label: word("verbSlidesAddSlide"), params: [], risk: "change", undo: "app" }, () =>
-        onShown(() => latest.current.addSlide()),
+        loads.verb(() => latest.current.addSlide()),
       ),
       registerVerb(
         { id: "slides.export_pdf", label: word("verbSlidesExportPdf"), params: [], risk: "change", undo: "files" },
-        () => onShown(() => latest.current.exportPdf()),
+        () => loads.verb(() => latest.current.exportPdf()),
       ),
-      registerUndoVerb("slides", word("verbUndo"), (token) => onShown(() => latest.current.undoChange(token))),
+      registerUndoVerb("slides", word("verbUndo"), (token) => loads.verb(() => latest.current.undoChange(token))),
     ];
     return () => off.forEach((f) => f());
     // Once: the verbs read the latest state through refs.
@@ -589,7 +591,7 @@ function Slides({ app }: { app: AppApi }) {
         <button type="button" class="slides-key" onClick={() => void openDeck()}>
           Open
         </button>
-        <button type="button" class="slides-key" data-pap-key="save" onClick={() => void save()} disabled={busy}>
+        <button type="button" class="slides-go" data-pap-key="save" onClick={() => void save()} disabled={busy}>
           {word("save")}
         </button>
         <label>
@@ -633,7 +635,7 @@ function Slides({ app }: { app: AppApi }) {
         <button type="button" class="slides-key" onClick={() => void present(index)}>
           Present from here
         </button>
-        <button type="button" class="slides-go" onClick={() => void present(0)}>
+        <button type="button" class="slides-key" onClick={() => void present(0)}>
           Present
         </button>
       </div>
@@ -671,4 +673,4 @@ function Slides({ app }: { app: AppApi }) {
   );
 }
 
-startApp((app) => <Slides app={app} />);
+startApp((app) => <Slides app={app} />, { look: "light" });

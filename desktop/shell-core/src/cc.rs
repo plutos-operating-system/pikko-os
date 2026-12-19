@@ -39,6 +39,15 @@ pub const XML: &str = r#"<node>
     <method name="OpenApp">
       <arg name="name" type="s" direction="in"/>
     </method>
+    <method name="TeachMarks">
+      <arg name="json" type="s" direction="in"/>
+    </method>
+    <method name="TeachHide">
+      <arg name="teach_hidden_until" type="t" direction="out"/>
+    </method>
+    <method name="TeachShow">
+      <arg name="teach_hidden_until" type="t" direction="in"/>
+    </method>
   </interface>
 </node>"#;
 
@@ -47,7 +56,9 @@ pub const XML: &str = r#"<node>
 pub const HELPER_EXE: &str = "pikko-input-helper";
 pub const PARENT_COMM: &str = "agentd";
 
-/// The caller is the input helper, started by agentd.
+/// The caller is the input helper, started by agentd. pikko-labwc lets only
+/// the same program bind plutos_agent_consumer_v1 (`bind_rule` in
+/// os/pikko-labwc/patches/0012-plutos-agent.patch): keep the two in step.
 pub fn caller_ok(exe_name: &str, parent_comm: &str) -> bool {
     exe_name == HELPER_EXE && parent_comm == PARENT_COMM
 }

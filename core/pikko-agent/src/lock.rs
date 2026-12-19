@@ -11,7 +11,16 @@ use async_trait::async_trait;
 
 /// The only tools a request may run while the screen is locked, and only
 /// when a fixed pattern picks them (never the model).
-pub const LOCKED_SAFE_TOOLS: [&str; 3] = ["media.play", "media.pause", "media.next"];
+pub const LOCKED_SAFE_TOOLS: [&str; 7] = [
+    "media.play",
+    "media.pause",
+    "media.next",
+    "clock.set",
+    "clock.stop",
+    "clock.snooze",
+    // Only what was set while locked (see `clock::Clock::next`).
+    "clock.turn_off",
+];
 
 /// The reply to everything else while the screen is locked.
 pub const LOCKED_REFUSAL: &str = "I can do that after you unlock.";

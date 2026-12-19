@@ -4,7 +4,7 @@
 
 Status: approved direction; open questions decided by the founder on 29 November 2026 · 30 November 2026
 Extends: `docs/design/2026-11-27-pikko-os-design.md` section 7.10, build-order step 2 ("Ubuntu through the portals").
-Builds on: the Mac prototype (`docs/superpowers/plans/2026-11-29-computer-control-mac.md`, rulings R1–R14) as merged. In particular:
+Builds on: the Mac prototype (`docs/plans/2026-11-29-computer-control-mac.md`, rulings R1–R14) as merged. In particular:
 - `computer/remote.rs` (R13): the helper is agentd's own child and talks to it over a socket pair passed as fd 3, with no socket on disk;
 - `pikko-input-helper/src/walk.rs`: the fail-closed reading and window-matching rules.
 

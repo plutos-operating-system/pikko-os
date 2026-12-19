@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pikko_agent::secrets::MemoryStore;
+use pikko_agent::secrets::SecretStore;
 use pikko_link::allow::Level;
 use pikko_link::frame::{self, Joined, MAX_MESSAGE, PIECE, Reassembler};
 use pikko_link::noise::{self, Channel};
 use pikko_link::questions::{ALREADY_ANSWERED, NOT_SHOWN, Questions, TOO_LATE};
-use pikko_link::store::{Store, hex, unhex};
+use pikko_link::store::{PushPlatform, PushToken, SECRET_NAME, Store, hex, unhex};
 use proptest::prelude::*;
 use uuid::Uuid;
 
@@ -230,4 +231,89 @@ fn the_same_phone_pairing_twice_has_one_record() {
         .add_phone("A again", &[7u8; 32], &[4u8; 65], Level::ViewAndApprove)
         .unwrap();
     assert_eq!(store.phones().len(), 1);
+}
+
+fn token(platform: PushPlatform, t: &str) -> Option<PushToken> {
+    Some(PushToken {
+        platform,
+        token: t.into(),
+    })
+}
+
+#[test]
+fn a_push_token_lives_in_the_phone_record_and_goes_with_it() {
+    let secrets = Arc::new(MemoryStore::default());
+    let store = Store::open(secrets.clone()).unwrap();
+    let a = store
+        .add_phone("A", &[1u8; 32], &[4u8; 65], Level::ViewAndApprove)
+        .unwrap();
+    assert_eq!(a.push, None, "a new phone has no address yet");
+    assert!(
+        store
+            .set_push_token(&a.id, token(PushPlatform::Apns, "abc123"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .set_push_token("nobody", token(PushPlatform::Fcm, "x"))
+            .unwrap(),
+        "no such phone"
+    );
+    // A restart (a second store over the same secrets) still has it.
+    let again = Store::open(secrets.clone()).unwrap();
+    assert_eq!(
+        again.phone(&a.id).unwrap().push,
+        token(PushPlatform::Apns, "abc123")
+    );
+    // Forgetting it, then removing the phone, leaves nothing of it saved.
+    assert!(again.set_push_token(&a.id, None).unwrap());
+    assert!(!secrets.get(SECRET_NAME).unwrap().contains("abc123"));
+    again
+        .set_push_token(&a.id, token(PushPlatform::Fcm, "def456"))
+        .unwrap();
+    assert!(again.remove(&a.id).unwrap());
+    assert!(!secrets.get(SECRET_NAME).unwrap().contains("def456"));
+    // Remove all too.
+    let b = again
+        .add_phone("B", &[2u8; 32], &[4u8; 65], Level::ViewOnly)
+        .unwrap();
+    again
+        .set_push_token(&b.id, token(PushPlatform::Apns, "ghi789"))
+        .unwrap();
+    again.remove_all().unwrap();
+    assert!(!secrets.get(SECRET_NAME).unwrap().contains("ghi789"));
+}
+
+#[test]
+fn a_push_token_is_never_printed() {
+    let store = Store::open(Arc::new(MemoryStore::default())).unwrap();
+    let a = store
+        .add_phone("A", &[1u8; 32], &[4u8; 65], Level::ViewAndApprove)
+        .unwrap();
+    store
+        .set_push_token(&a.id, token(PushPlatform::Fcm, "secret-ish-token"))
+        .unwrap();
+    let phone = store.phone(&a.id).unwrap();
+    let shown = format!("{phone:?} {:?}", phone.push);
+    assert!(!shown.contains("secret-ish-token"), "{shown}");
+    assert!(shown.contains("fcm"));
+}
+
+#[test]
+fn a_record_saved_before_protocol_3_still_reads_and_saves_without_a_token_field() {
+    let secrets = Arc::new(MemoryStore::default());
+    let fresh = Store::open(secrets.clone()).unwrap();
+    let key = hex(&fresh.private_key());
+    let public = hex(&fresh.public_key());
+    // Exactly what a protocol 2 link wrote.
+    let old = serde_json::json!({"v": 1, "private": key, "public": public, "phones": [{
+        "id": "0123456789abcdef", "name": "Pixel 8", "public_key": "09".repeat(32),
+        "room": "aa".repeat(16), "level": "view_and_approve", "paired_unix": 5,
+        "approval_key": "BAAA",
+    }]});
+    secrets.set(SECRET_NAME, &old.to_string()).unwrap();
+    let store = Store::open(secrets.clone()).unwrap();
+    assert_eq!(store.phones().len(), 1);
+    assert_eq!(store.phones()[0].push, None);
+    assert!(!secrets.get(SECRET_NAME).unwrap().contains("push"));
 }

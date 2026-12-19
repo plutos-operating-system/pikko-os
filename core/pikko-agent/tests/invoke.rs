@@ -79,6 +79,12 @@ const NAMES: &[&str] = &[
     "audio.set_volume",
     "docs.export",
     "music.play_mix",
+    "clock.set",
+    "clock.stop",
+    "clock.cancel",
+    "clock.snooze",
+    "clock.turn_off",
+    "clock.list",
 ];
 
 fn service(ran: &Arc<AtomicUsize>, tmp: &std::path::Path) -> Service {
@@ -135,6 +141,12 @@ async fn invoke_refuses_tools_not_on_the_list() {
         "audio.set_volume",
         "docs.export",
         "music.play_mix",
+        "clock.set",
+        "clock.stop",
+        "clock.cancel",
+        "clock.snooze",
+        "clock.turn_off",
+        "clock.list",
     ] {
         match svc.handle(invoke(tool)).await {
             Response::Refused { message, .. } => assert_eq!(

@@ -31,7 +31,14 @@ export XDG_SESSION_TYPE=wayland HOME="$TMP/home"
 mkdir -p "$HOME"
 echo '{}' >"$TMP/guard.json"
 rig_spawn "$PWD/core/target/debug/examples/probe" toplevels >"$TMP/probe.out" 2>"$TMP/probe.err"
-rig_spawn python3 examples/shopping-list/shopping_list.py >"$TMP/app.out" 2>&1
+# The rig has no systemd: the app runs in the unit the launcher would start
+# it in, by its pid, as a session gives every app one. A window in no unit
+# is never read (the founder's ruling on PAP Task 41).
+# shellcheck disable=SC2154
+as_app() { # PROGRAM...
+  rig_spawn bash -c 'printf "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-pikko-%s@%x.service\n" "$1" "$$" >"$PIKKO_TEST_CGROUP_DIR/$$"; shift; exec "$@"' as-app "$APP" "$@"
+}
+as_app python3 examples/shopping-list/shopping_list.py >"$TMP/app.out" 2>&1
 rig_wait 'jq -e "select(.title == \"Shopping list\" and (.state % 2) == 1)" "$TMP/probe.out" >/dev/null 2>&1' 30 ||
   { cat "$TMP/probe.out" >&2; echo "the example never showed up focused" >&2; exit 1; }
 sleep 1
@@ -60,7 +67,7 @@ nodes | jq -c '{role, name, value, key, actions} | with_entries(select(.value !=
 pkill -f "[s]hopping_list.py" || true
 sleep 1
 grep -v "add.update_property" examples/shopping-list/shopping_list.py >"$TMP/no_name.py"
-rig_spawn python3 "$TMP/no_name.py" >"$TMP/app.out" 2>&1
+as_app python3 "$TMP/no_name.py" >"$TMP/app.out" 2>&1
 found=0
 for _ in $(seq 20); do
   sleep 1

@@ -1,5 +1,7 @@
 //! agentd's side of the helper: it starts `pikko-input-helper` as its own
-//! child and talks to it over a socket pair the child gets as fd 3.
+//! child and talks to it over a socket pair the child gets as fd 3. On Linux
+//! it gets a second pair as fd 4, for the frames of the PAP trees agentd asks
+//! for on fd 3 (`pap::stream`).
 //!
 //! The helper is never reached through a file on disk, so no other process
 //! can use the screen and input permissions it holds. Because agentd starts
@@ -20,29 +22,55 @@ use super::helper::{BarState, Capture, HelperError, HelperEvent, InputHelper, Pe
 use super::helper_protocol::{
     BAD_REQUEST, Envelope, GARBLED, MAX_RESPONSE_BYTES, Request, Response,
 };
+use super::pap::stream::{FrameReader, NotTaken};
+use super::pap::wire::{CANT_WAIT_HERE, MAX_PRESS_WAIT_MS, MAX_WAIT_MS};
 use super::pap::{
-    CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, INVOKE_ANSWER_WITHIN, PapConfig, PapFiles,
-    PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapSettings, PapUpdate,
+    CANT_INVOKE, CANT_NAME_FILES, CANT_READ_TREES, CANT_TEACH, INVOKE_ANSWER_WITHIN, Mark,
+    PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapUpdate,
 };
 
 const SLOW: &str = "The screen helper took too long to answer.";
+const LOST_FRAMES: &str = "The screen helper's picture of the apps got lost on the way.";
 
 /// Held while a helper's socket pair is made and its process spawned.
 static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A started helper, as agentd holds it.
+pub struct Launched {
+    /// This side of the request line (the helper's fd 3).
+    pub line: StdStream,
+    /// This side of the frames' stream (its fd 4), if it was given one.
+    pub pap: Option<StdStream>,
+    /// The process, if there is one (so it can be stopped).
+    pub child: Option<Child>,
+}
 
 /// Starts a helper and hands back this side of its socket pair, plus the
 /// child process if there is one (so it can be stopped).
 pub trait Launch: Send + Sync {
     fn launch(&self) -> std::io::Result<(StdStream, Option<Child>)>;
+
+    /// As `launch`, with a second pair for PAP frames when this launcher
+    /// gives its helpers one. What agentd starts helpers with.
+    fn launch_pap(&self) -> std::io::Result<Launched> {
+        let (line, child) = self.launch()?;
+        Ok(Launched {
+            line,
+            pap: None,
+            child,
+        })
+    }
 }
 
-/// Starts a real program with the far end of a fresh socket pair as fd 3.
+/// Starts a real program with the far end of a fresh socket pair as fd 3,
+/// and of a second one as fd 4 when asked to ([`ChildLauncher::with_pap_fd`]).
 #[derive(Debug, Clone)]
 pub struct ChildLauncher {
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
     remove_env: Vec<String>,
+    pap_fd: bool,
 }
 
 impl ChildLauncher {
@@ -53,7 +81,15 @@ impl ChildLauncher {
             args: vec!["--fd".into(), "3".into()],
             env: Vec::new(),
             remove_env: Vec::new(),
+            pap_fd: false,
         }
+    }
+
+    /// With `on`, `launch_pap` also gives the program fd 4 and adds
+    /// `--pap-fd 4` to its arguments. Off by default: the Mac helper, and
+    /// one from before fd 4, refuse arguments they don't know.
+    pub fn with_pap_fd(self, on: bool) -> Self {
+        Self { pap_fd: on, ..self }
     }
 
     /// `pikko-input-helper` in the same folder as the running program (agentd).
@@ -86,21 +122,6 @@ impl ChildLauncher {
         }
     }
 
-    /// Sets what `[pap]` asks of the helper's environment: with `interim`
-    /// on, `PIKKO_PAP_INTERIM=1` (the stage 2 PAP socket); off, the variable
-    /// is removed, whatever this program's own environment says.
-    pub fn with_pap(mut self, pap: &PapSettings) -> Self {
-        const INTERIM: &str = "PIKKO_PAP_INTERIM";
-        self.env.retain(|(k, _)| k != INTERIM);
-        self.remove_env.retain(|k| k != INTERIM);
-        if pap.interim {
-            self.env.push((INTERIM.into(), "1".into()));
-        } else {
-            self.remove_env.push(INTERIM.into());
-        }
-        self
-    }
-
     pub fn program(&self) -> &Path {
         &self.program
     }
@@ -112,6 +133,17 @@ impl ChildLauncher {
 
 impl Launch for ChildLauncher {
     fn launch(&self) -> std::io::Result<(StdStream, Option<Child>)> {
+        let l = self.start(false)?;
+        Ok((l.line, l.child))
+    }
+
+    fn launch_pap(&self) -> std::io::Result<Launched> {
+        self.start(self.pap_fd)
+    }
+}
+
+impl ChildLauncher {
+    fn start(&self, with_pap: bool) -> std::io::Result<Launched> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
 
@@ -124,8 +156,11 @@ impl Launch for ChildLauncher {
         let _one_launch_at_a_time = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (ours, theirs) = StdStream::pair()?;
         let fd = theirs.as_raw_fd();
+        let pap = with_pap.then(StdStream::pair).transpose()?;
+        let pap_fd = pap.as_ref().map(|(_, theirs)| theirs.as_raw_fd());
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args)
+            .args(pap_fd.map(|_| ["--pap-fd", "4"]).iter().flatten())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null());
         for name in &self.remove_env {
@@ -136,13 +171,23 @@ impl Launch for ChildLauncher {
         }
         // SAFETY: the closure runs in the child between fork and exec and only
         // calls dup2 and fcntl, which are async-signal-safe. It puts the
-        // child's end at fd 3 without close-on-exec, so the program keeps it.
+        // child's end at fd 3 (and the second one at fd 4) without
+        // close-on-exec, so the program keeps it. Either end may be at 3 or
+        // 4 already, where the other goes: with two, both are copied out of
+        // the way first (close-on-exec, so the copies end with the exec).
         unsafe {
             cmd.pre_exec(move || {
-                let ok = if fd == 3 {
-                    libc::fcntl(3, libc::F_SETFD, 0) != -1
-                } else {
-                    libc::dup2(fd, 3) != -1
+                let ok = match pap_fd {
+                    None if fd == 3 => libc::fcntl(3, libc::F_SETFD, 0) != -1,
+                    None => libc::dup2(fd, 3) != -1,
+                    Some(pap_fd) => {
+                        let line = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5);
+                        let pap = libc::fcntl(pap_fd, libc::F_DUPFD_CLOEXEC, 5);
+                        line != -1
+                            && pap != -1
+                            && libc::dup2(line, 3) != -1
+                            && libc::dup2(pap, 4) != -1
+                    }
                 };
                 if ok {
                     Ok(())
@@ -152,9 +197,13 @@ impl Launch for ChildLauncher {
             });
         }
         let child = cmd.spawn()?;
-        // Only the child holds the far end now, so its exit is seen as a hang-up.
+        // Only the child holds the far ends now, so its exit is seen as a hang-up.
         drop(theirs);
-        Ok((ours, Some(child)))
+        Ok(Launched {
+            line: ours,
+            pap: pap.map(|(ours, _theirs)| ours),
+            child: Some(child),
+        })
     }
 }
 
@@ -197,13 +246,17 @@ pub fn helper_launcher(runtime_dir: &Path) -> std::io::Result<ChildLauncher> {
 struct Conn {
     reader: BufReader<tokio::io::Take<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
+    /// The frames' stream (fd 4), if the helper has one.
+    pap: Option<FrameReader>,
     child: Option<Child>,
 }
 
 impl Conn {
     fn start(launcher: &dyn Launch) -> Result<Self, HelperError> {
-        let (stream, child) = launcher.launch().map_err(|_| HelperError::Unreachable)?;
-        let mut conn = Self::over(stream).map_err(|_| HelperError::Unreachable);
+        let Launched { line, pap, child } = launcher
+            .launch_pap()
+            .map_err(|_| HelperError::Unreachable)?;
+        let mut conn = Self::over(line, pap).map_err(|_| HelperError::Unreachable);
         if let Ok(c) = &mut conn {
             c.child = child;
         } else if let Some(mut c) = child {
@@ -213,12 +266,13 @@ impl Conn {
         conn
     }
 
-    fn over(stream: StdStream) -> std::io::Result<Self> {
+    fn over(stream: StdStream, pap: Option<StdStream>) -> std::io::Result<Self> {
         stream.set_nonblocking(true)?;
         let (read, writer) = tokio::net::UnixStream::from_std(stream)?.into_split();
         Ok(Self {
             reader: BufReader::new(read.take(MAX_RESPONSE_BYTES)),
             writer,
+            pap: pap.map(FrameReader::new).transpose()?,
             child: None,
         })
     }
@@ -319,6 +373,7 @@ impl Drop for RemoteHelper {
 pub struct RemoteHelper {
     launcher: Box<dyn Launch>,
     timeout: Duration,
+    frames_within: Duration,
     conn: tokio::sync::Mutex<Option<Conn>>,
     next_id: std::sync::atomic::AtomicU64,
 }
@@ -326,11 +381,15 @@ pub struct RemoteHelper {
 impl RemoteHelper {
     /// The default wait for one answer.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+    /// The default wait for an answer's frames on fd 4, once fd 3 has named
+    /// them (the helper has read by then and only writes).
+    pub const DEFAULT_FRAMES_WITHIN: Duration = Duration::from_secs(5);
 
     pub fn new(launcher: Box<dyn Launch>) -> Self {
         Self {
             launcher,
             timeout: Self::DEFAULT_TIMEOUT,
+            frames_within: Self::DEFAULT_FRAMES_WITHIN,
             conn: tokio::sync::Mutex::new(None),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
@@ -338,6 +397,12 @@ impl RemoteHelper {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// How long an answer's frames may take on fd 4.
+    pub fn with_frames_within(mut self, within: Duration) -> Self {
+        self.frames_within = within;
         self
     }
 
@@ -482,23 +547,31 @@ impl InputHelper for RemoteHelper {
         .await
     }
     async fn pap_read(&self, req: PapRead) -> Result<PapUpdate, HelperError> {
-        let req = Request::PapRead {
-            since: req.since,
-            scope: req.scope,
-            shape: req.shape,
-            keep: req.keep,
-        };
-        // Frames that aren't base64 are a garbled answer: the helper is replaced.
-        old_helper(
-            self.ask(&req, |r| match r {
-                Response::PapFrames { frames } => PapUpdate::from_base64(&frames),
-                _ => None,
-            })
-            .await,
-        )
+        old_helper(self.read_trees(req).await)
+    }
+    async fn pap_end(&self) -> Result<(), HelperError> {
+        // No helper runs: it watches nothing, and none is started for this.
+        if self.conn.lock().await.is_none() {
+            return Ok(());
+        }
+        match self.ask(&Request::PapEnd, done).await {
+            // A helper from before it watches nothing.
+            Err(HelperError::Failed(w)) if w == BAD_REQUEST => Ok(()),
+            other => other,
+        }
     }
     async fn pap_config(&self, config: PapConfig) -> Result<(), HelperError> {
         old_helper(self.ask(&Request::PapConfig { config }, done).await)
+    }
+    async fn pap_rights(
+        &self,
+        rights: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        match self.ask(&Request::PapRights { rights }, done).await {
+            // A helper from before it keeps input out by rights.
+            Err(HelperError::Failed(w)) if w == BAD_REQUEST => Ok(()),
+            other => other,
+        }
     }
     async fn pap_invoke(&self, invoke: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
         // The helper may wait for the app and then press: it starts no
@@ -521,9 +594,121 @@ impl InputHelper for RemoteHelper {
     async fn pap_files(&self, query: PapFilesQuery) -> Result<PapFiles, HelperError> {
         self.files(query).await
     }
+    async fn pap_wait(
+        &self,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        self.wait(cond, timeout).await
+    }
+    async fn pap_teach(&self, marks: Vec<Mark>) -> Result<(), HelperError> {
+        // No helper runs: nothing is drawn, and none is started to clear.
+        if marks.is_empty() && self.conn.lock().await.is_none() {
+            return Ok(());
+        }
+        match self.ask(&Request::PapTeach { marks }, done).await {
+            // A helper from before teaching marks.
+            Err(HelperError::Failed(w)) if w == BAD_REQUEST => {
+                Err(HelperError::Failed(CANT_TEACH.into()))
+            }
+            other => other,
+        }
+    }
 }
 
 impl RemoteHelper {
+    /// `pap_read`. The frames are in the answer itself, or on fd 4 when the
+    /// answer says so; then they must be exactly the ones it names. If they
+    /// aren't (one is missing, late, extra or out of order), the helper is
+    /// asked once more for a whole snapshot, which starts the stream's
+    /// strings again. A second failure gives the helper up, as any answer
+    /// that can't be trusted does: never a tree that may be wrong. A read
+    /// does nothing but read, so asking twice is safe.
+    async fn read_trees(&self, mut req: PapRead) -> Result<PapUpdate, HelperError> {
+        let mut slot = self.conn.lock().await;
+        let mut conn = match slot.take() {
+            Some(c) => c,
+            None => Conn::start(&*self.launcher)?,
+        };
+        for _ in 0..2 {
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let body = Request::PapRead {
+                since: req.since,
+                scope: req.scope.clone(),
+                shape: req.shape.clone(),
+                keep: req.keep,
+            };
+            let answer = tokio::time::timeout(self.timeout, conn.exchange(id, &body))
+                .await
+                .unwrap_or_else(|_| Err(HelperError::Failed(SLOW.into())))?;
+            let (first, count) = match answer {
+                Response::Error(e) => {
+                    *slot = Some(conn);
+                    return Err(e);
+                }
+                Response::PapFrames { frames } => {
+                    // Not base64: garbled, and the helper is replaced.
+                    let update = PapUpdate::from_base64(&frames).ok_or_else(unexpected)?;
+                    *slot = Some(conn);
+                    return Ok(update);
+                }
+                Response::PapStreamed { first, count } if req.keep => (first, count),
+                _ => return Err(unexpected()),
+            };
+            let stream = conn.pap.as_mut().ok_or_else(unexpected)?;
+            let frames = stream.answer(first, count, req.since);
+            match tokio::time::timeout(self.frames_within, frames).await {
+                Ok(Ok(frames)) => {
+                    *slot = Some(conn);
+                    return Ok(PapUpdate {
+                        frames,
+                        lasting: true,
+                    });
+                }
+                Ok(Err(NotTaken::Broken)) => return Err(HelperError::Unreachable),
+                Ok(Err(NotTaken::Mismatch)) | Err(_) => req.since = None,
+            }
+        }
+        Err(HelperError::Failed(LOST_FRAMES.into()))
+    }
+
+    /// `pap_wait` (Task 28): the helper answers when the wait is over, so
+    /// this waits as long as the wait and an ordinary answer's time on top.
+    /// A helper from before it can't wait.
+    async fn wait(
+        &self,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        let cap = if pap_tree::parse(cond).is_ok_and(|c| c.waits_for_the_student()) {
+            MAX_PRESS_WAIT_MS
+        } else {
+            MAX_WAIT_MS
+        };
+        let timeout_ms = u32::try_from(timeout.as_millis())
+            .unwrap_or(u32::MAX)
+            .min(cap);
+        let req = Request::PapWait {
+            cond: cond.to_string(),
+            timeout_ms,
+        };
+        let within = self.timeout + Duration::from_millis(u64::from(timeout_ms));
+        let r = self
+            .ask_within(&req, within, |r| match r {
+                Response::PapWaited { outcome } => Some(outcome),
+                _ => None,
+            })
+            .await;
+        match r {
+            Err(HelperError::Failed(w)) if w == BAD_REQUEST => {
+                Err(HelperError::Failed(CANT_WAIT_HERE.into()))
+            }
+            other => other,
+        }
+    }
+
     /// `pap_files` (Task 17a): a helper from before it can't name files.
     async fn files(&self, query: PapFilesQuery) -> Result<PapFiles, HelperError> {
         let r = self

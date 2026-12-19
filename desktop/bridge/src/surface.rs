@@ -30,6 +30,9 @@ pub enum Surface {
     /// screen. Its folder and test-hook name are `ccbar`.
     #[serde(rename = "ccbar")]
     ComputerControlBar,
+    /// The card when an alarm or a timer rings or was missed, at the top of
+    /// the main screen.
+    Ringing,
     /// The lock screen, one per output (SP3).
     Lock,
     /// The login greeter (SP3).
@@ -39,6 +42,11 @@ pub enum Surface {
     /// The conversation home: the thread, the jobs rail and the composer,
     /// below every window on the main display.
     Home,
+    /// The teach layer (PAP Task 31): the marks Plutos draws over the
+    /// screen to show a person where to click, one per screen, over
+    /// everything. It never takes a click or the keyboard, publishes no
+    /// tree and is never in a picture the assistant sees.
+    Teach,
     TestPage,
 }
 
@@ -80,6 +88,8 @@ pub enum Namespace {
     Background,
     /// Crash notices: "Send a report" (banners and the history panel).
     Crash,
+    /// Answers to an alarm or a timer that rings, and OK for missed ones.
+    Ringer,
     /// The conversation home: its thread, its jobs, its files.
     Home,
     /// PAP: the page's tree for the agent, see-only (`pap_open`,
@@ -149,9 +159,11 @@ pub fn allowed(s: Surface, ns: Namespace) -> bool {
         Surface::AppsGrid => matches!(ns, N::Surface | N::Apps | N::Agent),
         Surface::ScreenshotBar => matches!(ns, N::Surface | N::Capture),
         Surface::ComputerControlBar => matches!(ns, N::Surface | N::Cc),
+        Surface::Ringing => matches!(ns, N::Surface | N::Ringer),
         // The sign-in surfaces reach only their own namespace: the host, not
-        // the page, talks to PAM, greetd and agentd.
-        Surface::Lock => matches!(ns, N::Surface | N::Lock),
+        // the page, talks to PAM, greetd and agentd. An alarm rings on the
+        // lock screen too, and is stopped there.
+        Surface::Lock => matches!(ns, N::Surface | N::Lock | N::Ringer),
         Surface::Greeter => matches!(ns, N::Surface | N::Greeter),
         Surface::FirstRun => matches!(ns, N::Surface | N::FirstRun),
         // The conversation home asks the assistant (the dock's cards and
@@ -160,6 +172,9 @@ pub fn allowed(s: Surface, ns: Namespace) -> bool {
             ns,
             N::Surface | N::Shell | N::Agent | N::Apps | N::Windows | N::Home
         ),
+        // The teach layer only says it is ready: its marks come from the
+        // host, and it asks for nothing.
+        Surface::Teach => matches!(ns, N::Surface),
         Surface::TestPage => matches!(ns, N::Surface),
     }
 }

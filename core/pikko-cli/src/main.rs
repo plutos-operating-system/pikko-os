@@ -38,7 +38,12 @@ enum Cmd {
         text: Vec<String>,
     },
     /// Say yes to something that is waiting for your OK.
-    Approve { id: Uuid },
+    Approve {
+        id: Uuid,
+        /// Keep the yes (an app's first-use question: "Always").
+        #[arg(long)]
+        always: bool,
+    },
     /// Say no to something that is waiting for your OK.
     Decline { id: Uuid },
     /// Put back the last change.
@@ -319,9 +324,13 @@ fn show(resp: Response) -> u8 {
         | Response::Progress { .. }
         | Response::Question { .. }
         | Response::QuestionClosed { .. }
+        | Response::PapGrant { .. }
+        | Response::PapAsk { .. }
+        | Response::PapReading { .. }
         | Response::Snapshot { .. }
         | Response::Suggestion { .. }
         | Response::FileResults { .. }
+        | Response::ClockRows { .. }
         | Response::Prefs(_)
         | Response::Spend(_)
         | Response::WindowGroups(_) => {
@@ -476,7 +485,8 @@ fn main() -> ExitCode {
             stream: false,
             accept: vec![],
         },
-        Cmd::Approve { id } => Request::Approve { id },
+        Cmd::Approve { id, always: false } => Request::Approve { id },
+        Cmd::Approve { id, always: true } => Request::ApproveAlways { id },
         Cmd::Decline { id } => Request::Decline { id },
         Cmd::Undo => Request::Undo { change_id: None },
         Cmd::EmptyStaging => Request::EmptyStaging,

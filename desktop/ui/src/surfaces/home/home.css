@@ -1,5 +1,5 @@
 /* The conversation home (docs/design/2026-12-13-conversation-home.md; look:
-   docs/superpowers/specs/2026-12-17-blue-brand-design.md, "Home screen").
+   docs/design/2026-12-17-blue-brand-design.md, "Home screen").
    The page is see-through and the wallpaper is the window behind it. What
    floats on it is white: the side panel (apps, then jobs), each thing in the
    conversation, and the message box. Only the greeting and the line under it
@@ -563,6 +563,66 @@ kbd {
 .file-text {
   flex: 1;
   min-width: 160px;
+}
+
+/* Alarms and timers (clock.tsx): rows in the assistant's white card, a thin
+   line between them, and buttons that are only their words. */
+
+.clock {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  /* The card's body keeps its pieces to their own width; the rows reach across it. */
+  align-self: stretch;
+}
+
+.clock li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 48px;
+}
+
+.clock li + li {
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+  margin-top: 6px;
+}
+
+.clock-text {
+  flex: 1;
+  min-width: 160px;
+  font-variant-numeric: tabular-nums;
+}
+
+.clock-title {
+  font-size: var(--fs-headline);
+  font-weight: var(--fw-semibold);
+  line-height: 1.5;
+}
+
+.clock-text p {
+  overflow-wrap: anywhere;
+}
+
+.clock-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 44px;
+}
+
+.clock .btn {
+  height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  color: var(--quiet);
+}
+
+.clock .btn:hover {
+  color: var(--ink);
 }
 
 .card.progress.done,

@@ -14,6 +14,10 @@
 //! plugged in (or the setting is turned off). A profile the person chose
 //! themselves meanwhile is left alone.
 //!
+//! **Asleep when an alarm is due?** [`Lid::lid_sleeps`] and
+//! [`Lid::battery_sleeps`] say what would put this computer to sleep as
+//! things are now, for the Clock app's sentences (told by `host::ring`).
+//!
 //! Nothing here reads outside text: every value is a boolean, a number or one
 //! of a closed list, and every D-Bus call has fixed arguments.
 
@@ -32,6 +36,8 @@ use super::status::{self, Follow, changes, system_bus_loop};
 pub const SCHEMA: &str = "org.pikkoos.power";
 const LID_KEY: &str = "lid-close-action";
 const SAVER_KEY: &str = "battery-saver-auto";
+/// "Sleep after" on battery (`services::sleep_timer` does it); 0 is never.
+const SLEEP_KEY: &str = "sleep-battery-minutes";
 
 /// The inhibitor logind is given (what, who, why, mode).
 pub const INHIBIT: (&str, &str, &str, &str) = (
@@ -130,14 +136,19 @@ impl BatterySaver {
 trait Mains {
     #[zbus(property)]
     fn on_battery(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn lid_is_present(&self) -> zbus::Result<bool>;
 }
 
-/// The installed settings, only when both keys exist (an older schema would
+/// The installed settings, only when the keys exist (an older schema would
 /// abort the process on an unknown key).
 fn settings() -> Option<gio::Settings> {
     let source = gio::SettingsSchemaSource::default()?;
     let schema = source.lookup(SCHEMA, true)?;
-    (schema.has_key(LID_KEY) && schema.has_key(SAVER_KEY)).then(|| gio::Settings::new(SCHEMA))
+    [LID_KEY, SAVER_KEY, SLEEP_KEY]
+        .iter()
+        .all(|k| schema.has_key(k))
+        .then(|| gio::Settings::new(SCHEMA))
 }
 
 pub struct Lid {
@@ -146,6 +157,8 @@ pub struct Lid {
     fd: RefCell<Option<OwnedFd>>,
     on_ac: Cell<bool>,
     external: Cell<bool>,
+    /// The computer has a lid.
+    present: Cell<bool>,
     inhibit_working: Cell<bool>,
     inhibit_dirty: Cell<bool>,
     on_battery: Cell<bool>,
@@ -153,6 +166,9 @@ pub struct Lid {
     saver: RefCell<BatterySaver>,
     saver_working: Cell<bool>,
     saver_dirty: Cell<bool>,
+    /// Runs when the answers of `lid_sleeps` and `battery_sleeps` may be
+    /// others.
+    on_change: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Lid {
@@ -163,6 +179,7 @@ impl Lid {
             // Not known yet: treated as on battery, where the lid sleeps.
             on_ac: Cell::new(false),
             external: Cell::new(false),
+            present: Cell::new(false),
             inhibit_working: Cell::new(false),
             inhibit_dirty: Cell::new(false),
             on_battery: Cell::new(false),
@@ -170,7 +187,32 @@ impl Lid {
             saver: RefCell::new(BatterySaver::default()),
             saver_working: Cell::new(false),
             saver_dirty: Cell::new(false),
+            on_change: RefCell::new(None),
         })
+    }
+
+    /// Runs `f` whenever what puts this computer to sleep may have changed.
+    pub fn on_change(&self, f: impl Fn() + 'static) {
+        *self.on_change.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn changed(&self) {
+        let f = self.on_change.borrow().clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// Whether closing the lid puts this computer to sleep now.
+    pub fn lid_sleeps(&self) -> bool {
+        self.present.get() && !Policy::inhibit(self.action(), self.on_ac.get(), self.external.get())
+    }
+
+    /// Whether it runs on its battery and goes to sleep by itself there.
+    pub fn battery_sleeps(&self) -> bool {
+        self.on_battery.get()
+            && self.percent.get().is_some()
+            && self.settings.as_ref().is_some_and(|s| s.int(SLEEP_KEY) > 0)
     }
 
     fn action(&self) -> LidAction {
@@ -197,6 +239,7 @@ impl Lid {
                 SAVER_KEY => me.saver_kick(),
                 _ => {}
             }
+            me.changed();
         });
         self.refresh();
         let me = Rc::downgrade(self);
@@ -209,6 +252,7 @@ impl Lid {
     pub fn set_external_head(self: &Rc<Self>, external: bool) {
         if self.external.replace(external) != external {
             self.refresh();
+            self.changed();
         }
     }
 
@@ -330,15 +374,18 @@ async fn follow(conn: Connection, lid: &std::rc::Weak<Lid>) -> Follow {
         // Without UPower's answer the laptop counts as on battery.
         let on_battery = mains.on_battery().await.unwrap_or(true);
         let percent = status::battery(&conn).await.map(|b| b.percent);
+        let present = mains.lid_is_present().await.unwrap_or(false);
         let Some(lid) = lid.upgrade() else {
             return Follow::Stop;
         };
         lid.on_battery.set(on_battery);
         lid.percent.set(percent);
+        lid.present.set(present);
         if lid.on_ac.replace(!on_battery) == on_battery {
             lid.refresh();
         }
         lid.saver_kick();
+        lid.changed();
         drop(lid);
         if changed.next().await.is_none() {
             return Follow::Ended { started: true };

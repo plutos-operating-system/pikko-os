@@ -122,6 +122,7 @@ fn status(protocol: u32, cloud_in_use: bool) -> StatusInfo {
         cloud_in_use,
         features: vec![],
         cap_usd_per_month: None,
+        screen_session: false,
     }
 }
 
@@ -732,6 +733,8 @@ async fn pushed_needs_approval_is_an_approval_signal() {
             not_run: vec![],
             approve_label: "Go ahead".into(),
             place: Some(Where::Cloud),
+            always_label: None,
+            decline_label: None,
         })
     );
     let other = AgentSignal::Event(Response::CloudUse { active: true });

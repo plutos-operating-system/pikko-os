@@ -39,7 +39,7 @@ apt-get install -y -qq "$PIKKO_DEB" "$DESKTOP_DEB" "$DEB" >/tmp/install.log 2>&1
 for f in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts; do
   [ -x "$f" ] || fail "$f is missing or not executable"
 done
-ENTRIES="Calculator Camera Files Notes Office Terminal Viewer"
+ENTRIES="Calculator Camera Clock Files Notes Office Terminal Viewer"
 for a in $ENTRIES; do
   f="/usr/share/applications/org.pikkoos.$a.desktop"
   [ -f "$f" ] || fail "$f is missing"
@@ -176,7 +176,8 @@ nm -D --defined-only "$X/libpikko_browser_pages.so" | grep -qw webkit_web_proces
   fail "the extension has no WebKit entry point"
 echo "browser: binary and AppArmor profile OK"
 
-for b in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts /usr/bin/pikko-camera /usr/libexec/pikko/pikko-scan /usr/bin/pikko-browser; do
+for b in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts /usr/bin/pikko-camera /usr/libexec/pikko/pikko-scan \
+  /usr/libexec/pikko/pikko-ringer /usr/bin/pikko-browser; do
   out="$(ldd "$b" 2>&1)" || fail "ldd $b: $out"
   ! grep -q 'not found' <<<"$out" || fail "$b misses a library: $out"
 done
@@ -186,7 +187,7 @@ done
 # PIKKO_PAP_HELPER_EXE among them: a shipped app talks to the installed
 # helper only).
 HOOKS='AppTest1|TerminalTest1|PIKKO_APP_TEST|PIKKO_TERMINAL_DATA|PIKKO_NOTIFY_AFTER_S|PIKKO_TEST|PIKKO_TEST_APPS_DIR|PIKKO_HIDE_AFTER_S|PIKKO_UI_TESTPAGE|PIKKO_PAP_HELPER_EXE|Plutos test app'
-for b in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts /usr/bin/pikko-browser; do
+for b in /usr/bin/pikko-app /usr/bin/pikko-terminal /usr/bin/pikko-drafts /usr/libexec/pikko/pikko-ringer /usr/bin/pikko-browser; do
   n="$(strings "$b" | grep -cE -- "$HOOKS" || true)"
   [ "$n" = 0 ] || fail "$b contains $n test hook strings: $(strings "$b" | grep -oE -- "$HOOKS" | sort -u | tr '\n' ' ')"
 done
@@ -197,7 +198,7 @@ for b in /usr/bin/pikko-camera /usr/libexec/pikko/pikko-scan; do
   n="$(strings "$b" | grep -cE -- 'PIKKO_CAMERA_TEST_SOURCE|PIKKO_SCAN_BIN' || true)"
   [ "$n" = 0 ] || fail "$b contains camera test hook strings"
 done
-for s in AppTest1 TerminalTest1 PIKKO_APP_TEST_PAGE PIKKO_TERMINAL_DATA PIKKO_TEST_APPS_DIR PIKKO_HIDE_AFTER_S PIKKO_PAP_HELPER_EXE; do
+for s in AppTest1 TerminalTest1 PIKKO_APP_TEST_PAGE PIKKO_TERMINAL_DATA PIKKO_TEST_APPS_DIR PIKKO_HIDE_AFTER_S; do
   grep -qE -- "$HOOKS" <<<"$s" || fail "the hook pattern misses $s"
 done
 # The shell (pikko-desktop) never reads the hide wait from the environment.
@@ -228,7 +229,7 @@ done
 # after asking); flatpak is (the App Store's Flathub source).
 deps="$(dpkg-query -W -f='${Depends}\n' pikko-apps)"
 ! grep -Eq '(^|[ ,|])(snapd|snap)([ ,|(]|$)' <<<"$deps" || fail "pikko-apps depends on snapd: $deps"
-for want in pikko-desktop libwebkitgtk-6.0-4 libgtk4-layer-shell0 gvfs-backends udisks2 fonts-inter fonts-sora fonts-ibm-plex fonts-noto-core libvte-2.91-gtk4-0; do
+for want in pikko-desktop libwebkitgtk-6.0-4 libgtk4-layer-shell0 gvfs-backends udisks2 fonts-inter fonts-sora fonts-ibm-plex fonts-noto-core libvte-2.91-gtk4-0 pipewire-bin tzdata wireplumber; do
   grep -q "$want" <<<"$deps" || fail "pikko-apps does not depend on $want: $deps"
 done
 
@@ -287,6 +288,22 @@ grep -qx 'Wants=pikko-drafts.service' $U/pikko-session.target.d/pikko-drafts.con
 RUNTIME="$(mktemp -d)"
 chmod 700 "$RUNTIME"
 out="$(XDG_RUNTIME_DIR="$RUNTIME" systemd-analyze verify --user $U/pikko-drafts.service 2>&1)" || fail "systemd-analyze verify pikko-drafts.service: $out"
+
+# Alarms and timers: a small program without GTK, started with the session and
+# again by the bus when someone calls it.
+R=/usr/libexec/pikko/pikko-ringer
+! ldd $R | grep -qiE 'gtk|glib|gobject|webkit' || fail "pikko-ringer links GTK or GLib: $(ldd $R)"
+[ "$(head -c4 /usr/share/pikko/sounds/chime.wav)" = RIFF ] || fail "the chime is missing"
+grep -qx 'Wants=pikko-ringer.service' $U/pikko-session.target.d/pikko-ringer.conf || fail "pikko-ringer's drop-in"
+out="$(XDG_RUNTIME_DIR="$RUNTIME" systemd-analyze verify --user $U/pikko-ringer.service 2>&1)" || fail "systemd-analyze verify pikko-ringer.service: $out"
+out="$(XDG_DATA_HOME="$(mktemp -d)" dbus-run-session -- gdbus call --session --dest org.pikkoos.Ringer1 \
+  --object-path /org/pikkoos/Ringer1 --method org.pikkoos.Ringer1.Ringing 2>&1)" || fail "a call doesn't start pikko-ringer: $out"
+grep -q '"rings":\[\]' <<<"$out" || fail "pikko-ringer answered: $out"
+# What it makes the sound with, what the world clock goes by, and where its cities are from.
+grep -qx 'Exec=pikko-app clock' /usr/share/applications/org.pikkoos.Clock.desktop || fail "the Clock entry's Exec"
+for f in /usr/bin/pw-play /usr/bin/pw-dump /usr/bin/wpctl /usr/share/zoneinfo/Asia/Kolkata /usr/share/doc/pikko-apps/NOTICE-cities; do
+  [ -e "$f" ] || fail "$f is missing (Clock)"
+done
 
 # Purge: the package's files go, the home folder stays as it was.
 FILES="$(dpkg-query -L pikko-apps | while read -r f; do [ -f "$f" ] && echo "$f"; done)"

@@ -110,7 +110,7 @@ pub struct Snapshot {
 /// surface that is not of a protected kind.
 pub fn web_what(surface: &str) -> Option<&'static str> {
     match surface {
-        "dock" | "home" => Some("card"),
+        "dock" | "home" | "ringing" => Some("card"),
         "banners" => Some("banner"),
         // Exists in test-hooks builds only; the rig uses it as a surface
         // whose reports it can switch off.
@@ -352,6 +352,11 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_assistant_cant_press_the_card_of_what_rings() {
+        assert_eq!(web_what("ringing"), Some("card"));
     }
 
     #[test]

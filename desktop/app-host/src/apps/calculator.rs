@@ -10,8 +10,6 @@
 //! `CalculatorCore` has no toolkit in it, so its tests need no display.
 
 use std::cell::RefCell;
-use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -24,6 +22,7 @@ use pikko_apps_core::calc::{
     self, AngleMode, CalcError, CalcMode, Category, Grouping, History, convert_text, eval_text,
     grouping_for_locale,
 };
+use pikko_apps_core::private;
 use serde_json::Value;
 
 use crate::backend::{AppBackend, AppCtx};
@@ -59,14 +58,9 @@ pub fn numeric_locale() -> String {
         .unwrap_or_default()
 }
 
-/// `$XDG_STATE_HOME` (when it is an absolute path) or `$HOME/.local/state`,
-/// then `pikko/apps/calculator.json`.
+/// Where the state is kept (see [`private::state_file`]).
 pub fn state_file(xdg_state_home: Option<&str>, home: &Path) -> PathBuf {
-    let base = match xdg_state_home {
-        Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
-        _ => home.join(".local/state"),
-    };
-    base.join("pikko/apps/calculator.json")
+    private::state_file(xdg_state_home, home, "calculator.json")
 }
 
 pub struct CalculatorCore {
@@ -190,7 +184,7 @@ impl CalculatorCore {
             inner.history = History::from_rows(core_rows(&state.history));
             inner.last = Some(state);
         }
-        write_private(&self.file, text.as_bytes()).map_err(|_| SAVE_FAILED.to_owned())
+        private::write(&self.file, text.as_bytes()).map_err(|_| SAVE_FAILED.to_owned())
     }
 }
 
@@ -244,11 +238,8 @@ fn unit_groups() -> Vec<UnitGroup> {
 /// The saved state, if there is one we can trust: a regular file of sensible
 /// size that parses, with every limit `decode` holds a page to.
 fn read_state(file: &Path) -> Option<CalcState> {
-    let meta = fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let s: CalcState = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let text = private::read(file, MAX_FILE_BYTES).ok()??;
+    let s: CalcState = serde_json::from_slice(&text).ok()?;
     let long = |t: &str| t.chars().count() > MAX_CALC_EXPR_CHARS;
     if s.history.len() > MAX_CALC_HISTORY
         || s.history.iter().any(|r| long(&r.expr) || long(&r.result))
@@ -263,29 +254,6 @@ fn read_state(file: &Path) -> Option<CalcState> {
         return None;
     }
     Some(s)
-}
-
-/// Writes `bytes` to `file` through a temporary file in the same folder, so a
-/// cut at any moment leaves the old file or the new one. Folders 0700, file 0600.
-pub(crate) fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let dir = file
-        .parent()
-        .ok_or_else(|| std::io::Error::other("no folder"))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let tmp = file.with_extension("json.tmp");
-    let _ = fs::remove_file(&tmp);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, file)
 }
 
 /// The backend `pikko-app calculator` runs.
@@ -324,6 +292,7 @@ impl AppBackend for Calculator {
 mod tests {
     use super::*;
     use pikko_app_bridge::{CalcTab, ConvertState};
+    use std::fs;
 
     fn core(locale: &str) -> (tempfile::TempDir, CalculatorCore) {
         let dir = tempfile::tempdir().unwrap();
@@ -532,7 +501,11 @@ mod tests {
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(file.parent().unwrap()), 0o700);
-        assert!(!file.with_extension("json.tmp").exists());
+        assert_eq!(
+            fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1,
+            "nothing is left beside it"
+        );
         assert!(serde_json::from_str::<CalcState>(&fs::read_to_string(&file).unwrap()).is_ok());
     }
 

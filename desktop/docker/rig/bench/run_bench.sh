@@ -21,10 +21,15 @@
 #   --out DIR       where everything goes (default bench/out/<time>-<model>)
 #   --idle-s S      seconds of the idle sample after each path (0: none)
 #
-# Each run sets agentd's `[pap]` (text_loop for the path, interim, bench_log,
+# Each run sets agentd's `[pap]` (text_loop for the path, bench_log,
 # bench_task, bench_run) and keeps its other `[pap]` keys. The cloud run
-# puts the person's config back when it ends; `[pap] interim` is read when
-# agentd starts, so restart it once before a cloud run.
+# puts the person's config back when it ends.
+#
+# Plutos's own windows reach the helper over plutos_agent_v1, with the
+# rights the shell gives them (Task 24). The practice app is not one of
+# Plutos's apps: the rig allows it from the start (rig/pap-rights.toml); on
+# a laptop its first-use question ("Let Plutos see and use CcPractice?") is
+# answered Always the first time it comes, and that run says so.
 # shellcheck disable=SC2016
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
@@ -159,11 +164,17 @@ if [ "$model" = script ]; then
   # shellcheck source=../../session-tests/shell.sh
   . "$REPO/desktop/docker/session-tests/shell.sh"
   shell_build
-  cargo build --quiet --manifest-path core/Cargo.toml -p pikko-input-helper -p pikko-cli
+  cargo build --quiet --manifest-path core/Cargo.toml -p pikko-cli
+  # The test-hook helper reads the practice app's unit from the rig's
+  # cgroups folder (the rig has no systemd): a window in no unit is never
+  # read (Task 41 ruling).
+  cargo build --quiet --manifest-path core/Cargo.toml -p pikko-input-helper --features test-hooks --bins
   cargo build --quiet --manifest-path core/Cargo.toml -p agentd --features test-hooks
   PIKKO="$REPO/core/target/debug/pikko"
   AGENTD_BIN="$REPO/core/target/debug/agentd"
   export GTK_A11Y=atspi
+  # The helper logs each AT-SPI read's counts (never names) to agentd.log.
+  export PIKKO_ATSPI_STATS=1
   rig_up --trusted --outputs 1
   export XDG_SESSION_TYPE=wayland HOME="$TMP/home"
   mkdir -p "$HOME"
@@ -219,7 +230,7 @@ try:
             inside = bool(re.match(r"\[\s*pap\s*\]", s))
         elif inside and "=" in s and not s.startswith("#"):
             key = s.split("=", 1)[0].strip()
-            if key not in ("text_loop", "interim", "bench_log", "bench_task", "bench_run"):
+            if key not in ("text_loop", "bench_log", "bench_task", "bench_run"):
                 kept.append(s)
 except OSError:
     pass
@@ -239,7 +250,7 @@ set_pap() {
   python3 - "$CONFIG" "$text_loop" "$OUT/steps.jsonl" "$2" "$3" <<'PY'
 import json, os, re, sys
 path, text_loop, log, task, run = sys.argv[1:]
-ours = ("text_loop", "interim", "bench_log", "bench_task", "bench_run")
+ours = ("text_loop", "bench_log", "bench_task", "bench_run")
 try:
     lines = open(path).read().splitlines()
 except FileNotFoundError:
@@ -258,7 +269,7 @@ for line in lines:
         continue
     rest.append(line)
 body = "\n".join(rest).rstrip("\n")
-pap = ["[pap]", f"text_loop = {text_loop}", "interim = true", f"bench_log = {json.dumps(log)}",
+pap = ["[pap]", f"text_loop = {text_loop}", f"bench_log = {json.dumps(log)}",
        f"bench_task = {json.dumps(task)}", f"bench_run = {int(run)}"] + kept
 text = (body + "\n\n" if body else "") + "\n".join(pap) + "\n"
 tmp = path + ".bench-tmp"
@@ -339,6 +350,16 @@ start_agentd() { # SCRIPT DUMP: a fresh scripted agentd (the script mode)
 
 secs_now() { python3 -c 'import time; print(time.monotonic())'; }
 
+# The practice app's first-use question (Task 24), as `pikko pending` shows
+# it: the app has no desktop entry, so it is named by its id's last part.
+PRACTICE_QUESTION="Let Plutos see and use CcPractice?"
+practice_first_use() { # PENDING_TEXT: 0 when the first question is it
+  local first
+  first="$(printf '%s\n' "$1" | head -n 1)"
+  # `pikko pending` prints `<id>  <summary>`.
+  [ "${first#*  }" = "$PRACTICE_QUESTION" ]
+}
+
 run_one() { # TASK PAGE GOAL PATH RUN
   local task="$1" page="$2" goal="$3" path="$4" run="$5"
   local events="$TMP/events.jsonl" phase="" asked=0 rc=0 t0 id question
@@ -377,6 +398,15 @@ run_one() { # TASK PAGE GOAL PATH RUN
       id="$("$PIKKO" pending --ids 2>/dev/null | head -n 1 || true)"
       if [ -n "$id" ]; then
         question="$("$PIKKO" pending 2>/dev/null || true)"
+        if practice_first_use "$question"; then
+          # The practice app's first-use question (a laptop's first bench):
+          # allowed for good, so later runs read it as text. Not one of the
+          # task's questions.
+          echo "run_bench: $path $task run $run: answered Always to \"$PRACTICE_QUESTION\"; this run's first steps used pictures" >&2
+          "$PIKKO" approve --always "$id" >/dev/null 2>&1 || true
+          sleep 1
+          continue
+        fi
         asked=$((asked + 1))
         if wants_yes "$task" "$question"; then
           "$PIKKO" approve "$id" >/dev/null 2>&1 || true
@@ -421,4 +451,8 @@ for path in "${PATHS[@]}"; do
 done
 
 python3 "$HERE/report.py" "$OUT" --stage "$stage" | tee "$OUT/report.md"
-echo "run_bench: everything is in $OUT" >&2
+# One line per task and path, beside the table (not part of it).
+python3 "$HERE/report.py" "$OUT" --per-task >"$OUT/per-task.md"
+echo >&2
+cat "$OUT/per-task.md" >&2
+echo "run_bench: everything is in $OUT (per task: per-task.md)" >&2

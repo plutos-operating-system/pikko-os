@@ -18,6 +18,7 @@ pikko-auth = { path = "../auth" }
 pikko-bridge = { path = "../bridge" }
 pikko-ipc = { path = "../../core/pikko-ipc" }
 pikko-login = { path = "../login" }
+pikko-ringer = { path = "../ringer" }
 pikko-shell-core = { path = "../shell-core" }
 pikko-signin-core = { path = "../signin-core" }
 pikko-web-host = { path = "../web-host" }

@@ -1,7 +1,8 @@
 //! What agentd asks the helper for, and what it gets back (Task 4).
 //!
-//! Before stage 3 the frames travel inside the helper's JSON-lines channel
-//! (`Request::PapRead` → `Response::PapFrames`), each frame as base64 text.
+//! The frames travel inside the helper's JSON-lines channel
+//! (`Request::PapRead` → `Response::PapFrames`), each frame as base64 text,
+//! or, for a helper started with fd 4, on that stream (`stream`, Task 22).
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -59,16 +60,19 @@ pub enum PapScope {
 
 /// The helper's answer: frames of the merged desktop tree.
 ///
-/// Each answer is self-contained (F5): its string table starts empty, and
-/// its frames' `new_strings` carry every string it uses. So the reader
-/// clears its table (`pap_tree::Mirror::clear_strings`) before applying the
-/// first frame of each answer, and a second reader (`pikko pap dump`)
-/// never disturbs a session's reads.
+/// On fd 3 each answer is self-contained (F5): its string table starts
+/// empty, and its frames' `new_strings` carry every string it uses. So the
+/// reader clears its table (`pap_tree::Mirror::clear_strings`) before
+/// applying the first frame of each answer, and a second reader (`pikko pap
+/// dump`) never disturbs a session's reads. On fd 4 the table lasts until
+/// the next snapshot (`lasting`). `apply_to` does either.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PapUpdate {
     /// Whole frames (28-byte header plus body), in order: snapshot parts
     /// (base_seq 0 first), or one diff.
     pub frames: Vec<Vec<u8>>,
+    /// The frames go on from the strings of the answers before them (fd 4).
+    pub lasting: bool,
 }
 
 impl PapUpdate {
@@ -83,7 +87,10 @@ impl PapUpdate {
             .iter()
             .map(|f| STANDARD.decode(f).ok())
             .collect::<Option<Vec<_>>>()?;
-        Some(PapUpdate { frames })
+        Some(PapUpdate {
+            frames,
+            lasting: false,
+        })
     }
 }
 
@@ -118,6 +125,11 @@ pub const CANT_INVOKE: &str = "This helper can't use apps' named actions.";
 /// What the helper answers when the node, its verb or its risk is no
 /// longer what was judged in the tree `pap_seq` names.
 pub const CHANGED: &str = "It changed since you saw it, so I didn't do it.";
+
+/// What the helper answers when the app itself was asked and said no. Every
+/// other [`PapInvokeOutcome::Refused`] is the helper's (or the compositor's)
+/// own: the app never heard of it.
+pub const APP_REFUSED: &str = "The app didn't do it.";
 
 /// The longest an app may be given to answer an invoke (`timeout_ms`).
 pub const MAX_INVOKE_TIMEOUT_MS: u32 = 10_000;
@@ -210,6 +222,154 @@ pub struct PapFilesQuery {
 pub struct PapFiles {
     #[serde(default)]
     pub documents: Vec<String>,
+    /// The node is in one tab of a window with several (Office's): nothing
+    /// says which of `documents` that tab has open, or that it has any.
+    #[serde(default)]
+    pub shared: bool,
     #[serde(default)]
     pub tokens: Vec<Option<String>>,
+}
+
+/// What a helper that can't wait for a condition answers `pap_wait` with
+/// (an old helper, the Mac helper, a test stand-in) (Task 28).
+pub const CANT_WAIT_HERE: &str = "This helper can't wait for the screen.";
+
+/// The longest one `pap_wait` lasts: agentd asks for at most this, and the
+/// helper waits no longer whoever asks (Task 28). Config's `settle_max_ms`
+/// is at most this too.
+pub const MAX_WAIT_MS: u32 = 10_000;
+
+/// The longest a wait for the student's own press (`pressed …`) lasts: it
+/// waits for a person, not the screen (Task 29 fix round 1). Config's
+/// `press_wait_ms` is at most this.
+pub const MAX_PRESS_WAIT_MS: u32 = 300_000;
+
+/// What a helper without teaching marks answers `pap_teach` with (an old
+/// helper, the Mac helper, a test stand-in) (Task 32).
+pub const CANT_TEACH: &str = "This helper can't show teaching marks.";
+
+/// The most marks shown at once, counting each step of a `steps` mark and a
+/// canvas point's note (the shell draws at most this many).
+pub const MAX_MARKS: usize = 32;
+/// The most nodes one `steps` mark numbers (the shell numbers 1 to 99).
+pub const MAX_STEPS: usize = 99;
+/// The longest note, in characters.
+pub const MAX_NOTE_CHARS: usize = 200;
+
+/// One teaching mark, pinned to a node of the desktop tree (Task 32). The
+/// helper draws it where its node is now, on every frame, and not at all
+/// while the node is gone or offscreen, or its app doesn't allow teaching
+/// marks. `N` names the node: a desktop node id (`u64`, what the helper is
+/// sent), or a ref as the model gave it (`String`, `ComputerAction`).
+///
+/// - `Arrow`, `Highlight`: at the node.
+/// - `Note`: words near the node, shown only as text.
+/// - `Steps`: a numbered path, one mark per node, numbered from 1 in order.
+/// - `CanvasPoint`: a point inside a canvas node, `x` and `y` points from
+///   its top-left corner: an arrow there, and a note too when it has text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Mark<N = u64> {
+    Arrow {
+        node: N,
+    },
+    Highlight {
+        node: N,
+    },
+    Note {
+        node: N,
+        text: String,
+    },
+    Steps {
+        nodes: Vec<N>,
+    },
+    CanvasPoint {
+        node: N,
+        x: i32,
+        y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+impl<N> Mark<N> {
+    /// The same mark with each node named through `f`; the first node `f`
+    /// can't name stops it.
+    pub fn try_map<M, E>(self, mut f: impl FnMut(N) -> Result<M, E>) -> Result<Mark<M>, E> {
+        Ok(match self {
+            Mark::Arrow { node } => Mark::Arrow { node: f(node)? },
+            Mark::Highlight { node } => Mark::Highlight { node: f(node)? },
+            Mark::Note { node, text } => Mark::Note {
+                node: f(node)?,
+                text,
+            },
+            Mark::Steps { nodes } => Mark::Steps {
+                nodes: nodes
+                    .into_iter()
+                    .map(&mut f)
+                    .collect::<Result<Vec<M>, E>>()?,
+            },
+            Mark::CanvasPoint { node, x, y, text } => Mark::CanvasPoint {
+                node: f(node)?,
+                x,
+                y,
+                text,
+            },
+        })
+    }
+
+    /// The nodes it names, in order.
+    pub fn nodes(&self) -> Vec<&N> {
+        match self {
+            Mark::Arrow { node }
+            | Mark::Highlight { node }
+            | Mark::Note { node, .. }
+            | Mark::CanvasPoint { node, .. } => vec![node],
+            Mark::Steps { nodes } => nodes.iter().collect(),
+        }
+    }
+
+    /// How many marks the shell draws for it at most.
+    pub fn drawn(&self) -> usize {
+        match self {
+            Mark::Steps { nodes } => nodes.len(),
+            Mark::CanvasPoint { text: Some(_), .. } => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Whether a note's text has anything to show: the shell shows control
+/// characters as spaces, and a note of spaces only is refused.
+pub fn has_words(text: &str) -> bool {
+    text.chars().any(|c| !c.is_control() && !c.is_whitespace())
+}
+
+/// What is wrong with `marks` as one `pap_teach`, in plain words; None when
+/// nothing is. An empty list is fine: it takes the marks away.
+pub fn marks_problem<N>(marks: &[Mark<N>]) -> Option<String> {
+    if marks.iter().map(Mark::drawn).sum::<usize>() > MAX_MARKS {
+        return Some(format!(
+            "That's too many teaching marks at once ({MAX_MARKS} at most)."
+        ));
+    }
+    for (i, m) in marks.iter().enumerate() {
+        let n = i + 1;
+        let words = match m {
+            Mark::Note { text, .. } if !has_words(text) => "is a note with no words.",
+            Mark::Note { text, .. }
+            | Mark::CanvasPoint {
+                text: Some(text), ..
+            } if text.chars().count() > MAX_NOTE_CHARS => {
+                return Some(format!(
+                    "Mark {n} has too many words ({MAX_NOTE_CHARS} characters at most)."
+                ));
+            }
+            Mark::Steps { nodes } if nodes.is_empty() => "has no steps.",
+            Mark::Steps { nodes } if nodes.len() > MAX_STEPS => "has more than 99 steps.",
+            _ => continue,
+        };
+        return Some(format!("Mark {n} {words}"));
+    }
+    None
 }

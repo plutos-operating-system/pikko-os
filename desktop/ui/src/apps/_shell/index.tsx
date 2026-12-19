@@ -45,7 +45,11 @@ const api = (restored: string | null, launch: unknown): AppApi => ({
   },
 });
 
-function Frame({ body }: { body: (api: AppApi) => ComponentChildren }) {
+/** How an app is drawn: "dark" (the default until each app moves) or
+ * "light", the white apps of step two (app.css). */
+export type AppLook = "dark" | "light";
+
+function Frame({ body, look }: { body: (api: AppApi) => ComponentChildren; look: AppLook }) {
   const [ready, setReady] = useState<{ restored: string | null; launch: unknown } | null>(null);
   useEffect(() => {
     requestAnimationFrame(() =>
@@ -60,7 +64,7 @@ function Frame({ body }: { body: (api: AppApi) => ComponentChildren }) {
       }),
     );
   }, []);
-  return <div class="app-frame">{ready ? body(api(ready.restored, ready.launch)) : null}</div>;
+  return <div class="app-frame" data-look={look}>{ready ? body(api(ready.restored, ready.launch)) : null}</div>;
 }
 
 /** An editor inside an Office tab does not see the keys that switch and close
@@ -81,10 +85,10 @@ function forwardTabKeys(): void {
 }
 
 /** Draws the frame in the page's root and starts the handshake. */
-export function startApp(body: (api: AppApi) => ComponentChildren): void {
+export function startApp(body: (api: AppApi) => ComponentChildren, opts: { look?: AppLook } = {}): void {
   if (embedded) forwardTabKeys();
   const root = document.getElementById("root");
   if (root) {
-    render(<Frame body={body} />, root);
+    render(<Frame body={body} look={opts.look ?? "dark"} />, root);
   }
 }

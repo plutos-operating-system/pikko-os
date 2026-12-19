@@ -1,7 +1,7 @@
 # Agent mode
 
 Status: **approved by the founder 13 December 2026 (see section 10); build starting with PR 1.** · 13 December 2026
-Builds on: `2026-12-13-conversation-home.md` (the thread, the Review card in sections 3 and 11b, standing jobs, approvals), the computer-control plans (`docs/superpowers/plans/2026-11-29-computer-control-mac.md`, `2026-11-30-pikko-sp2-computer-control.md`), `2026-12-12-office-app.md`, `2026-12-12-terminal-blocks.md`, and on the phone-control branch (PR #38) `2026-12-13-phone-control.md` and `...-link-protocol.md`.
+Builds on: `2026-12-13-conversation-home.md` (the thread, the Review card in sections 3 and 11b, standing jobs, approvals), the computer-control plans (`docs/plans/2026-11-29-computer-control-mac.md`, `2026-11-30-pikko-sp2-computer-control.md`), `2026-12-12-office-app.md`, `2026-12-12-terminal-blocks.md`, and on the phone-control branch (PR #38) `2026-12-13-phone-control.md` and `...-link-protocol.md`.
 Look: the approved board `AgentOnboard.dc.html`, top half (review card, one change opened as a diff, the phone).
 
 The product is being renamed Plutos OS. Prose says Plutos; crate, socket and path names (`pikko-agent`, `agentd`, `pikko-ipc`) are unchanged until the rename lands.

@@ -14,6 +14,15 @@
   letter-spacing: var(--ls-body);
 }
 
+/* The white apps (step two of the blue look): a light page, ink text and the
+   focus ring in --brand. An app opts in with startApp(body, { look: "light" })
+   once its own stylesheet uses the light roles; until then it stays dark. */
+.app-frame[data-look="light"] {
+  background: var(--page);
+  color: var(--ink);
+  --focus-ring: 2px solid var(--brand);
+}
+
 /* Reduced motion: nothing in a built-in app moves or fades when the person
    asked for less (the Files "working" dot stays, steady). */
 @media (prefers-reduced-motion: reduce) {

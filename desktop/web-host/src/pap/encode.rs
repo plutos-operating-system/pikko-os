@@ -3,12 +3,23 @@
 //!
 //! A surface has one page ([`Layout::Single`]) or several sources merged into
 //! one tree ([`Layout::Tabs`], Office: the window's own page as source 0 and
-//! each tab's editor as source `tab + 1`). In the merged tree a source's node
-//! ids carry the source number in their top 16 bits and its app verbs carry it
-//! in bits 24-31, so no source can name, change or remove another's nodes or
-//! verbs: whatever id a page writes lands in its own space. The host's own
-//! nodes (the merged root and one `Tab` node per tab) use source 0xFFFF,
-//! which no page has.
+//! each tab's editor as source `tab + 1`). A source's node ids carry its
+//! number in their top 16 bits and its app verbs carry it in theirs, so no
+//! source can name, change or remove another's nodes or verbs: whatever id a
+//! page writes lands in its own space. The host's own nodes (the merged root
+//! and one `Tab` node per tab) use number 0xFFFF, which no page has.
+//!
+//! A page that starts over (it loads again, or a tab's slot is used again once
+//! its file is closed) counts from 1 again, but an id or a verb index is never
+//! reused for the life of a surface. So a source gets a new number each time
+//! its page starts over: `source + generation * sources`, which still says
+//! which source it is. A lone page's first number is 0, so its first ids go
+//! out as they are.
+//!
+//! A page lists its app verbs on its root. A tab's `Tab` node (key `tab.<n>`)
+//! lists them too, so a verb is chosen from the tab it runs in: with several
+//! workbooks open, the window's own root can't say which one's `sheet.…` is
+//! meant, and offers none of them.
 
 use pap_schema::{MAX_PART_BYTES, MAX_PART_NODES, MAX_STRING_BYTES, StringTable, pb, states};
 use pikko_app_bridge::{
@@ -17,15 +28,15 @@ use pikko_app_bridge::{
 };
 use prost::Message;
 
-/// The bits of a merged node id below the source number.
+/// The bits of a merged node id below its source's number.
 const SOURCE_SHIFT: u32 = 48;
-/// The host's own nodes' source number.
+/// The host's own nodes' number.
 const HOST_SOURCE: u64 = 0xFFFF;
 /// The merged tree's root (Office's window).
 pub const MERGED_ROOT: u64 = (HOST_SOURCE << SOURCE_SHIFT) | 1;
-/// App verb indices below this are a source's own; the source number goes
-/// above it (bits 24-31).
-const VERB_SHIFT: u32 = 24;
+/// App verb indices below this are a page's own; its source's number goes
+/// above it (bits 16-31).
+const VERB_SHIFT: u32 = 16;
 const VERB_LOCAL_MAX: u32 = (1 << VERB_SHIFT) - 1;
 /// App verbs start here; indices below are the standard verbs, shared by
 /// every source.
@@ -34,7 +45,7 @@ const FIRST_APP_VERB: u32 = 100;
 /// How a surface's sources share its tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
-    /// One page; its ids and verb indices go out as they are.
+    /// One page (source 0), its tree the surface's.
     Single,
     /// The window's page (source 0) and up to `tabs` tabs (sources 1..=tabs),
     /// each under its own `Tab` node.
@@ -54,99 +65,128 @@ impl Layout {
         matches!(self, Layout::Tabs { .. })
     }
 
-    /// A page's node id in the surface's space.
-    pub fn node_out(self, source: u16, local: u64) -> Result<u64, String> {
-        if !(1..=MAX_PAGE_ID).contains(&local) || source >= self.sources() {
+    /// The number source `source` has the `generation`th time its page starts
+    /// over (from 0). `None` when its numbers are used up.
+    pub fn number(self, source: u16, generation: u32) -> Option<u16> {
+        generation
+            .checked_mul(u32::from(self.sources()))
+            .and_then(|n| n.checked_add(u32::from(source)))
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&n| u64::from(n) != HOST_SOURCE)
+    }
+
+    /// The source that has, or had, `number`.
+    fn source_of(self, number: u16) -> u16 {
+        number % self.sources()
+    }
+
+    /// The node id `local` of the page numbered `number`, in the surface's
+    /// space.
+    pub fn node_out(self, number: u16, local: u64) -> Result<u64, String> {
+        if !(1..=MAX_PAGE_ID).contains(&local) {
             return Err(format!("node id {local}"));
         }
-        Ok(match self {
-            Layout::Single => local,
-            Layout::Tabs { .. } => (u64::from(source) << SOURCE_SHIFT) | local,
-        })
+        Ok((u64::from(number) << SOURCE_SHIFT) | local)
     }
 
     /// A focus id: 0 (nothing focused) stays 0.
-    pub fn focus_out(self, source: u16, local: u64) -> Result<u64, String> {
+    pub fn focus_out(self, number: u16, local: u64) -> Result<u64, String> {
         if local == 0 {
             Ok(0)
         } else {
-            self.node_out(source, local)
+            self.node_out(number, local)
         }
     }
 
-    /// A page's action index in the surface's space.
-    pub fn action_out(self, source: u16, index: u32) -> Result<u32, String> {
+    /// The action index `index` of the page numbered `number`, in the
+    /// surface's space.
+    pub fn action_out(self, number: u16, index: u32) -> Result<u32, String> {
         if index == 0 {
             return Err("action index 0".into());
         }
-        match self {
-            Layout::Single => Ok(index),
-            Layout::Tabs { .. } if index < FIRST_APP_VERB || source == 0 => {
-                if index > VERB_LOCAL_MAX {
-                    Err(format!("action index {index}"))
-                } else {
-                    Ok(index)
-                }
-            }
-            Layout::Tabs { .. } if index > VERB_LOCAL_MAX => Err(format!("action index {index}")),
-            Layout::Tabs { .. } => Ok((u32::from(source) << VERB_SHIFT) | index),
+        if index < FIRST_APP_VERB {
+            Ok(index)
+        } else if index > VERB_LOCAL_MAX {
+            Err(format!("action index {index}"))
+        } else {
+            Ok((u32::from(number) << VERB_SHIFT) | index)
         }
     }
 
-    /// The source a surface node belongs to; `None` for the host's own nodes
-    /// and for ids no source can have.
+    /// The number in a surface node's id; `None` for the host's own nodes and
+    /// for ids no page can have.
+    pub fn number_of_node(self, id: u64) -> Option<u16> {
+        let number = id >> SOURCE_SHIFT;
+        (number != HOST_SOURCE && id & MAX_PAGE_ID != 0)
+            .then(|| u16::try_from(number).ok())
+            .flatten()
+    }
+
+    /// The source a surface node belongs to (see
+    /// [`number_of_node`](Self::number_of_node)).
     pub fn source_of_node(self, id: u64) -> Option<u16> {
-        match self {
-            Layout::Single => (1..=MAX_PAGE_ID).contains(&id).then_some(0),
-            Layout::Tabs { .. } => {
-                let source = u16::try_from(id >> SOURCE_SHIFT).ok()?;
-                (source < self.sources() && id & MAX_PAGE_ID != 0).then_some(source)
-            }
-        }
+        self.number_of_node(id).map(|n| self.source_of(n))
     }
 
-    /// The source an action index belongs to; `None` for a standard verb,
-    /// which every source shares.
+    /// The number in an action index; `None` for a standard verb, which every
+    /// source shares.
+    fn number_of_action(self, index: u32) -> Option<u16> {
+        (index >= FIRST_APP_VERB).then_some((index >> VERB_SHIFT) as u16)
+    }
+
+    /// The source an action index belongs to; `None` for a standard verb.
     pub fn source_of_action(self, index: u32) -> Option<u16> {
-        match self {
-            Layout::Single => Some(0),
-            Layout::Tabs { .. } if index < FIRST_APP_VERB => None,
-            Layout::Tabs { .. } => Some((index >> VERB_SHIFT) as u16),
-        }
+        self.number_of_action(index).map(|n| self.source_of(n))
     }
 
-    /// Where an invoke goes: its source, the node in the page's own ids, and
-    /// the action in the page's own space. `None` when the node and the
-    /// action name different sources, or a source that can't exist.
-    pub fn route(self, node: Option<u64>, action: u32) -> Option<(u16, Option<u64>, u32)> {
-        let local_action = |source: u16| match self {
-            Layout::Tabs { .. } if action >= FIRST_APP_VERB && source != 0 => {
-                action & VERB_LOCAL_MAX
-            }
-            _ => action,
-        };
-        let node_source = match node {
+    /// The app verbs of the page numbered `number` among a node's `actions`
+    /// (both in the surface's space).
+    pub fn app_verbs(self, number: u16, actions: &[u32]) -> Vec<u32> {
+        let own = |a: &u32| *a >= FIRST_APP_VERB && self.number_of_action(*a) == Some(number);
+        actions.iter().copied().filter(own).collect()
+    }
+
+    /// Where an invoke goes. `None` when the node and the action name
+    /// different pages, or the node is no page's.
+    pub fn route(self, node: Option<u64>, action: u32) -> Option<Route> {
+        let node_number = match node {
             None => None,
-            Some(id) => Some(self.source_of_node(id)?),
+            Some(id) => Some(self.number_of_node(id)?),
         };
-        let action_source = match self.source_of_action(action) {
-            Some(s) if s >= self.sources() => return None,
-            Some(s) if self.merged() => Some(s),
-            _ => None,
-        };
-        let source = match (node_source, action_source) {
+        let action_number = self.number_of_action(action);
+        let number = match (node_number, action_number) {
             (Some(a), Some(b)) if a != b => return None,
-            (Some(s), _) | (None, Some(s)) => s,
-            (None, None) => 0,
+            (a, b) => a.or(b),
         };
-        let local_node = node.map(|id| id & MAX_PAGE_ID);
-        Some((source, local_node, local_action(source)))
+        Some(Route {
+            source: number.map_or(0, |n| self.source_of(n)),
+            number,
+            node: node.map(|id| id & MAX_PAGE_ID),
+            action: match action_number {
+                Some(_) => action & VERB_LOCAL_MAX,
+                None => action,
+            },
+        })
     }
 
-    /// The `Tab` node over source `source`'s tree (merged layout).
-    pub fn tab_node(self, source: u16) -> u64 {
-        (HOST_SOURCE << SOURCE_SHIFT) | (0x100 + u64::from(source))
+    /// The `Tab` node over the tree of the page numbered `number` (merged
+    /// layout).
+    pub fn tab_node(self, number: u16) -> u64 {
+        (HOST_SOURCE << SOURCE_SHIFT) | (0x100 + u64::from(number))
     }
+}
+
+/// Where an invoke goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub source: u16,
+    /// The number its node or action carries: an earlier page's when the one
+    /// there now has another. `None` when neither says (no node, and a
+    /// standard verb).
+    pub number: Option<u16>,
+    /// The node and the action in the page's own space.
+    pub node: Option<u64>,
+    pub action: u32,
 }
 
 /// `s` in the string table; "" is ref 0. A full table is an error: the
@@ -182,14 +222,14 @@ fn relation_kind(k: PapRelationKind) -> pb::RelationKind {
 pub(crate) fn node_pb(
     n: &PapPageNode,
     layout: Layout,
-    source: u16,
+    number: u16,
     strings: &mut StringTable,
 ) -> Result<pb::Node, String> {
     if n.role == Some(PapRole::Desktop) {
         return Err("role".into());
     }
     let ids = |list: &[u64]| -> Result<Vec<u64>, String> {
-        list.iter().map(|&c| layout.node_out(source, c)).collect()
+        list.iter().map(|&c| layout.node_out(number, c)).collect()
     };
     let value = match &n.value {
         None => None,
@@ -203,7 +243,7 @@ pub(crate) fn node_pb(
         }),
     };
     Ok(pb::Node {
-        id: layout.node_out(source, n.id)?,
+        id: layout.node_out(number, n.id)?,
         key_ref: opt_ref(strings, &n.key)?,
         role: n.role.map(PapRole::number),
         role_raw_ref: opt_ref(strings, &n.role_raw)?,
@@ -228,7 +268,7 @@ pub(crate) fn node_pb(
             .as_deref()
             .map(|a| {
                 a.iter()
-                    .map(|&i| layout.action_out(source, i))
+                    .map(|&i| layout.action_out(number, i))
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?
@@ -332,11 +372,11 @@ fn param_kind(k: PapParamKind) -> pb::ParamKind {
 pub(crate) fn action_pb(
     a: &VerbDescriptorView,
     layout: Layout,
-    source: u16,
+    number: u16,
     strings: &mut StringTable,
 ) -> Result<pb::ActionDescriptor, String> {
     Ok(pb::ActionDescriptor {
-        index: layout.action_out(source, a.index)?,
+        index: layout.action_out(number, a.index)?,
         id: a.id.clone(),
         label_ref: intern(strings, &a.label)?,
         params: a
@@ -350,7 +390,11 @@ pub(crate) fn action_pb(
             .collect(),
         risk: risk(a.risk) as i32,
         undo: undo(a.undo) as i32,
-        shortcut: a.shortcut.clone(),
+        // A key goes to the tab that shows, whichever tab the verb is of.
+        shortcut: a
+            .shortcut
+            .clone()
+            .filter(|_| !layout.merged() || layout.source_of(number) == 0),
     })
 }
 
@@ -453,25 +497,25 @@ pub(crate) struct DiffParts {
 pub(crate) fn diff_parts(
     d: &PapDiffFrame,
     layout: Layout,
-    source: u16,
+    number: u16,
     strings: &mut StringTable,
 ) -> Result<DiffParts, String> {
     Ok(DiffParts {
         upserts: d
             .upserts
             .iter()
-            .map(|n| node_pb(n, layout, source, strings))
+            .map(|n| node_pb(n, layout, number, strings))
             .collect::<Result<_, _>>()?,
         removed: d
             .removed
             .iter()
-            .map(|&id| layout.node_out(source, id))
+            .map(|&id| layout.node_out(number, id))
             .collect::<Result<_, _>>()?,
         actions: d
             .actions
             .iter()
             .flatten()
-            .map(|a| action_pb(a, layout, source, strings))
+            .map(|a| action_pb(a, layout, number, strings))
             .collect::<Result<_, _>>()?,
     })
 }
@@ -523,10 +567,11 @@ pub(crate) fn held_cost(d: &PapDiffFrame) -> usize {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::rc::Rc;
 
     use pap_schema::{Body, Frame, MAX_PART_BYTES, decode_frame, pb};
-    use pap_tree::{Mirror, Role};
+    use pap_tree::{Mirror, Role, States};
     use pikko_app_bridge::{
         AppCall, AppError, AppId, PapInvokeStatus, PapPageFrame, PapPageResult, decode,
     };
@@ -548,6 +593,7 @@ mod tests {
         taken: RefCell<usize>,
         invoke: Hook<pb::Invoke>,
         observed: Hook<bool>,
+        lost: Hook<()>,
     }
 
     impl Carrier for Rec {
@@ -560,9 +606,18 @@ mod tests {
         fn on_observed(&self, f: Box<dyn Fn(bool)>) {
             *self.observed.borrow_mut() = Some(f);
         }
+        fn on_lost(&self, f: Box<dyn Fn(())>) {
+            *self.lost.borrow_mut() = Some(f);
+        }
     }
 
     impl Rec {
+        /// The last frame sent never reached the helper.
+        fn lose(&self) {
+            self.sent.borrow_mut().pop();
+            self.take();
+            (self.lost.borrow().as_ref().unwrap())(());
+        }
         fn frames(&self) -> Vec<Frame> {
             self.sent
                 .borrow()
@@ -865,8 +920,8 @@ mod tests {
         // Verb 100 of each tab is its own.
         let mut verbs: Vec<u32> = m.actions().iter().map(|a| a.index).collect();
         verbs.sort_unstable();
-        assert_eq!(verbs, [(1 << 24) | 100, (6 << 24) | 100]);
-        assert_eq!(m.node((6 << 48) | 2).unwrap().actions, [1, (6 << 24) | 100]);
+        assert_eq!(verbs, [(1 << 16) | 100, (6 << 16) | 100]);
+        assert_eq!(m.node((6 << 48) | 2).unwrap().actions, [1, (6 << 16) | 100]);
 
         // A tab's diff naming id 2 changes its own node 2, nobody else's, and
         // removing its node 3 removes only its own.
@@ -886,7 +941,7 @@ mod tests {
         // Invokes go to the source that owns the node or verb, in its own ids.
         let routes: [Route; 3] = [
             (1, (Some((6 << 48) | 2), 1), (6, Some(2), 1)),
-            (2, (None, (6 << 24) | 100), (6, None, 100)),
+            (2, (None, (6 << 16) | 100), (6, None, 100)),
             (3, (Some(2), 1), (0, Some(2), 1)),
         ];
         for (n, (node, action), want) in routes {
@@ -914,7 +969,7 @@ mod tests {
         rec.invoke(pb::Invoke {
             request_id: 9,
             node: Some((1 << 48) | 2),
-            action: (6 << 24) | 100,
+            action: (6 << 16) | 100,
             deadline_unix_ms: 5,
             ..pb::Invoke::default()
         });
@@ -1053,6 +1108,178 @@ mod tests {
         );
         assert!(s.source_open(1).unwrap());
         assert!(s.source_open(5).is_err());
+    }
+
+    #[test]
+    fn a_new_observer_never_gets_a_tabs_old_tree() {
+        let (mut s, rec, _) = surface(Layout::Tabs { tabs: 4 });
+        // Office's page (its root `root`) and a workbook's, with a Save key
+        // in focus; a page gives its nodes new ids each time it is observed.
+        let office = |seq: u64, root: u64| {
+            page(
+                json!({"kind": "snapshot", "seq": seq, "root": root, "more": false,
+                "nodes": [{"id": root, "role": "Main", "name": "Office"}]}),
+            )
+        };
+        let book = |seq: u64, root: u64| {
+            page(
+                json!({"kind": "snapshot", "seq": seq, "root": root, "more": false,
+                "focus": root + 1, "nodes": [
+                {"id": root, "role": "Document", "name": "Marks", "children": [root + 1],
+                 "actions": [100]},
+                {"id": root + 1, "key": "save", "role": "Button", "name": "Save",
+                 "actions": [1]},
+            ], "actions": [{"index": 100, "id": "sheet.insert_row", "label": "Insert row",
+                "params": [], "risk": "change", "undo": "app"}]}),
+            )
+        };
+        let observe = |on: bool| (rec.observed.borrow().as_ref().unwrap())(on);
+        observe(true);
+        s.source_frame(0, office(1, 1)).unwrap();
+        s.source_frame(1, book(1, 1)).unwrap();
+        s.source_frame(1, page(json!({"kind": "settle", "seq": 2, "busy": true})))
+            .unwrap();
+        rec.take();
+
+        // The helper goes and another comes: Office's page is the first to
+        // send its tree again. The workbook's old one is not sent with it:
+        // nothing has its ids any more.
+        observe(false);
+        observe(true);
+        s.source_frame(0, office(2, 7)).unwrap();
+        let m = consumer(&rec.take());
+        let keys: Vec<&str> = m.iter().filter_map(|n| n.key.as_deref()).collect();
+        assert_eq!(keys, [""; 0]);
+        assert!(m.actions().is_empty());
+        assert_eq!(m.focus(), None);
+
+        // The workbook's own new tree brings it back.
+        s.source_frame(1, book(3, 7)).unwrap();
+        let m = consumer(&rec.take());
+        let save = m.iter().find(|n| n.key.as_deref() == Some("save")).unwrap();
+        assert_eq!(save.id, (1 << 48) | 8);
+        assert_eq!(m.action((1 << 16) | 100).unwrap().id, "sheet.insert_row");
+        // It is as busy as it says it is now.
+        s.source_frame(1, page(json!({"kind": "settle", "seq": 4, "busy": true})))
+            .unwrap();
+        assert!(matches!(
+            rec.take()[..],
+            [Frame {
+                body: Body::Settle(pb::Settle { busy: true }),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_reused_tab_slot_never_repeats_an_id() {
+        let (mut s, rec, events) = surface(Layout::Tabs { tabs: 4 });
+        s.page_frame(page(
+            json!({"kind": "snapshot", "seq": 1, "root": 1, "more": false,
+            "nodes": [{"id": 1, "role": "Main", "name": "Office"}]}),
+        ))
+        .unwrap();
+        let mut ids = BTreeSet::new();
+        let mut verbs = BTreeSet::new();
+        let mut last = None;
+        // One slot, four pages one after the other, each numbering its nodes
+        // and verbs from the start: files opened and closed, and a page that
+        // loads again in its tab (it opens with no close before).
+        for closed in [true, true, false, true] {
+            s.source_open(1).unwrap();
+            s.source_frame(
+                1,
+                page(verb_snapshot("Marks", &[(100, "sheet.insert_row")])),
+            )
+            .unwrap();
+            let m = consumer(&rec.frames());
+            let tab = m
+                .iter()
+                .find(|n| n.key.as_deref() == Some("tab.0"))
+                .unwrap();
+            assert!(ids.insert(tab.id), "the Tab node's id is new");
+            assert!(ids.insert(tab.children[0]), "the page root's id is new");
+            assert!(verbs.insert(tab.actions[0]), "the verb's index is new");
+            let ask = |id: u64, action: u32| {
+                rec.invoke(pb::Invoke {
+                    request_id: id,
+                    node: None,
+                    action,
+                    deadline_unix_ms: 5,
+                    ..pb::Invoke::default()
+                });
+                events.borrow().len()
+            };
+            // The closed file's verb never runs in the new one.
+            let before = events.borrow().len();
+            if let Some(old) = last {
+                assert_eq!(ask(1, old), before);
+            }
+            assert_eq!(ask(2, tab.actions[0]), before + 1);
+            last = Some(tab.actions[0]);
+            if closed {
+                s.source_close(1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_names_one_source_and_is_never_the_hosts() {
+        let l = Layout::Tabs { tabs: 24 };
+        let mut seen = BTreeSet::new();
+        for source in 0..l.sources() {
+            let mut generation = 0;
+            while let Some(n) = l.number(source, generation) {
+                assert!(seen.insert(n), "{n} twice");
+                let id = l.node_out(n, MAX_PAGE_ID).unwrap();
+                assert_eq!(l.source_of_node(id), Some(source));
+                let verb = l.action_out(n, 100).unwrap();
+                assert_eq!(l.source_of_action(verb), Some(source));
+                assert_ne!(u64::from(n), HOST_SOURCE);
+                generation += 1;
+            }
+            // Thousands of files in one tab slot before they run out; then a
+            // page there is refused, never given an old one.
+            assert!(generation > 2_600);
+            assert_eq!(l.number(source, u32::MAX), None);
+        }
+    }
+
+    #[test]
+    fn the_tab_that_shows_is_selected() {
+        let (mut s, rec, _) = surface(Layout::Tabs { tabs: 4 });
+        let offscreen = States::OFFSCREEN.bits();
+        let enabled = States::ENABLED.bits();
+        for (source, states) in [(1, enabled | offscreen), (2, enabled)] {
+            s.source_frame(
+                source,
+                page(
+                    json!({"kind": "snapshot", "seq": 1, "root": 1, "more": false,
+                    "nodes": [{"id": 1, "role": "Document", "name": "Marks", "states": states}]}),
+                ),
+            )
+            .unwrap();
+        }
+        let selected = || -> Vec<String> {
+            let m = consumer(&rec.frames());
+            m.iter()
+                .filter(|n| n.role == Role::Tab && n.states.contains(States::SELECTED))
+                .filter_map(|n| n.key.clone())
+                .collect()
+        };
+        assert_eq!(selected(), ["tab.1"]);
+        // The other one is shown: each page says so on its root.
+        for (source, states) in [(2, enabled | offscreen), (1, enabled)] {
+            s.source_frame(
+                source,
+                page(
+                    json!({"kind": "diff", "seq": 2, "more": false, "removed": [],
+                    "upserts": [{"id": 1, "states": states}]}),
+                ),
+            )
+            .unwrap();
+        }
+        assert_eq!(selected(), ["tab.0"]);
     }
 
     #[test]
@@ -1196,7 +1423,7 @@ mod tests {
         );
         assert!(rec.frames().len() > before);
         let m = consumer(&rec.frames());
-        assert_eq!(name_of(&m, 2), "Save");
+        assert_eq!(buttons(&m), 0, "a refused page's tree goes");
         // A split change that never ends is cut off, not held forever.
         s.page_open();
         s.page_frame(page(save_snapshot(20))).unwrap();
@@ -1212,8 +1439,7 @@ mod tests {
             }
         }
         assert!(refused);
-        let m = consumer(&rec.frames());
-        assert_eq!(name_of(&m, 2), "Save");
+        assert_eq!(buttons(&consumer(&rec.frames())), 0);
         // A snapshot whose root is not among its nodes.
         s.page_open();
         assert!(
@@ -1223,8 +1449,176 @@ mod tests {
             ))
             .is_err()
         );
+        assert_eq!(buttons(&consumer(&rec.frames())), 0);
+        // And the page's next good snapshot brings it back.
+        s.page_open();
+        s.page_frame(page(save_snapshot(30))).unwrap();
         let m = consumer(&rec.frames());
-        assert_eq!(name_of(&m, 2), "Save");
+        let save = m.iter().find(|n| n.key.as_deref() == Some("save"));
+        assert_eq!(save.map(|n| n.name.as_str()), Some("Save"));
+    }
+
+    fn buttons(m: &Mirror) -> usize {
+        m.iter().filter(|n| n.role == Role::Button).count()
+    }
+
+    /// A page that can't go on leaves nothing to click, and takes no other
+    /// page's tree with it.
+    #[test]
+    fn a_source_that_cant_go_on_loses_its_tree() {
+        // Alone in its window: what is left is an empty page with no place.
+        let (mut s, rec, _) = surface(Layout::Single);
+        s.page_frame(page(
+            json!({"kind": "snapshot", "seq": 1, "root": 1, "more": false, "focus": 2,
+            "actions": [{"index": 100, "id": "a.b", "label": "B", "params": [],
+                         "risk": "change", "undo": "app"}],
+            "nodes": [
+            {"id": 1, "role": "Window", "name": "Notes", "children": [2], "actions": [100],
+             "bounds": {"x": 0, "y": 0, "w": 500, "h": 400}},
+            {"id": 2, "role": "Button", "name": "Save", "actions": [1],
+             "bounds": {"x": 10, "y": 10, "w": 50, "h": 20}}]}),
+        ))
+        .unwrap();
+        assert!(
+            s.page_frame(page(json!({"kind": "diff", "seq": 9, "more": false,
+                "removed": [], "upserts": []})))
+                .is_err()
+        );
+        let m = consumer(&rec.frames());
+        assert_eq!(m.iter().count(), 1);
+        assert!(m.iter().all(|n| n.bounds.is_none() && n.actions.is_empty()));
+        assert!(m.actions().is_empty());
+        assert_eq!(m.focus(), None);
+
+        // One of Office's: the others stay as they were.
+        let (mut s, rec, _) = surface(Layout::Tabs { tabs: 4 });
+        s.source_frame(1, page(tab_snapshot("Essay", 100))).unwrap();
+        s.source_frame(2, page(tab_snapshot("Marks", 100))).unwrap();
+        assert!(
+            s.source_frame(
+                1,
+                page(json!({"kind": "text_delta", "seq": 2, "node": 99,
+                "start": 0, "deleteLen": 0, "insert": "x"}))
+            )
+            .is_err()
+        );
+        let m = consumer(&rec.frames());
+        let tabs: Vec<&str> = m
+            .iter()
+            .filter_map(|n| n.key.as_deref())
+            .filter(|k| k.starts_with("tab."))
+            .collect();
+        assert_eq!(tabs, ["tab.1"]);
+        assert_eq!(buttons(&m), 1);
+        // The one that stayed goes on.
+        s.source_frame(
+            2,
+            page(json!({"kind": "diff", "seq": 2, "more": false,
+            "removed": [], "upserts": [{"id": 2, "name": "Save all"}]})),
+        )
+        .unwrap();
+        let m = consumer(&rec.frames());
+        assert_eq!(
+            m.iter().find(|n| n.role == Role::Button).unwrap().name,
+            "Save all"
+        );
+    }
+
+    #[test]
+    fn a_change_never_finished_takes_its_pages_tree_along() {
+        let (s, rec, events) = surface(Layout::Single);
+        let (mut s, now) = clocked(s, 1_000);
+        s.page_frame(page(save_snapshot(1))).unwrap();
+        s.page_frame(page(
+            json!({"kind": "diff", "seq": 2, "more": true, "removed": [],
+            "upserts": [{"id": 2, "name": "Saving"}]}),
+        ))
+        .unwrap();
+        now.set(T0 + 1_000);
+        s.tick();
+        assert_eq!(buttons(&consumer(&rec.frames())), 0);
+        assert_eq!(
+            events.borrow().last().unwrap().1,
+            json!({"event": "pap_resync"})
+        );
+    }
+
+    /// The last page a tab slot has a number for: the next one is refused,
+    /// and what the slot showed goes.
+    #[test]
+    fn a_slot_with_no_number_left_loses_its_tree() {
+        let tabs = u8::MAX;
+        let (mut s, rec, _) = surface(Layout::Tabs { tabs });
+        s.source_frame(2, page(tab_snapshot("Marks", 100))).unwrap();
+        let mut opened = 0;
+        // Each a new page there (its seqs from 1 again).
+        while s.source_open(1).is_ok()
+            && s.source_frame(1, page(tab_snapshot("Essay", 100))).is_ok()
+        {
+            opened += 1;
+            assert!(opened < 1_000);
+        }
+        assert!(opened > 100);
+        let m = consumer(&rec.take());
+        let tabs: Vec<&str> = m
+            .iter()
+            .filter_map(|n| n.key.as_deref())
+            .filter(|k| k.starts_with("tab."))
+            .collect();
+        assert_eq!(tabs, ["tab.1"]);
+        // It stays refused, and quiet.
+        assert!(s.source_open(1).is_err());
+        s.source_frame(1, page(tab_snapshot("Essay", 100))).unwrap();
+        assert!(rec.take().is_empty());
+    }
+
+    /// The ring had no room for a frame: the helper gets the whole tree
+    /// again, and whether the app is busy.
+    #[test]
+    fn a_lost_frame_brings_the_whole_tree_again() {
+        for layout in [Layout::Single, Layout::Tabs { tabs: 4 }] {
+            let (mut s, rec, events) = surface(layout);
+            s.page_frame(page(save_snapshot(1))).unwrap();
+            s.page_frame(page(json!({"kind": "settle", "seq": 2, "busy": true})))
+                .unwrap();
+            s.page_frame(page(json!({"kind": "diff", "seq": 3, "more": false,
+                "removed": [], "upserts": [{"id": 2, "name": "Save 3"}]})))
+                .unwrap();
+            let asked = events.borrow().len();
+            rec.lose();
+            let again = rec.take();
+            assert_eq!(again[0].header.base_seq, 0);
+            let m = consumer(&again);
+            assert_eq!(
+                m.iter().find(|n| n.role == Role::Button).unwrap().name,
+                "Save 3"
+            );
+            assert!(m.busy());
+            // The page isn't asked: the surface has its tree.
+            assert_eq!(events.borrow().len(), asked);
+            // It goes on from there.
+            s.page_frame(page(json!({"kind": "diff", "seq": 4, "more": false,
+                "removed": [], "upserts": [{"id": 2, "name": "Save 4"}]})))
+                .unwrap();
+            let m = consumer(&[again, rec.take()].concat());
+            assert_eq!(
+                m.iter().find(|n| n.role == Role::Button).unwrap().name,
+                "Save 4"
+            );
+        }
+    }
+
+    /// A new helper's pages are still to send their trees: a frame lost then
+    /// never brings the old ones back.
+    #[test]
+    fn a_lost_frame_never_brings_an_old_tree() {
+        let (mut s, rec, _) = surface(Layout::Single);
+        s.page_frame(page(save_snapshot(1))).unwrap();
+        (rec.observed.borrow().as_ref().unwrap())(false);
+        (rec.observed.borrow().as_ref().unwrap())(true);
+        rec.take();
+        (rec.lost.borrow().as_ref().unwrap())(());
+        assert!(rec.take().is_empty());
     }
 
     #[test]
@@ -1429,8 +1823,7 @@ mod tests {
         ))
         .unwrap();
         assert!(rec.take().is_empty());
-        let m = consumer(&rec.frames());
-        assert_eq!(name_of(&m, 2), "Save");
+        assert_eq!(buttons(&consumer(&rec.frames())), 0);
         s.page_open();
         s.page_frame(page(save_snapshot(1))).unwrap();
         assert_eq!(rec.take().len(), 1);
@@ -1581,6 +1974,25 @@ mod tests {
     }
 
     #[test]
+    fn a_late_invoke_is_refused_late_and_never_reaches_the_page() {
+        let (s, rec, events) = surface(Layout::Single);
+        let (mut s, _clock) = clocked(s, 10_000);
+        s.page_frame(page(save_snapshot(1))).unwrap();
+        rec.take();
+        invoke_at(&rec, 1, T0 - 1);
+        assert!(events.borrow().is_empty(), "the page never hears of it");
+        let refused = pb::InvokeStatus::Refused as i32;
+        assert_eq!(
+            statuses(&rec.take()),
+            [(1, refused, 0, Some("late".to_owned()))]
+        );
+        // At its deadline it is still in time.
+        invoke_at(&rec, 2, T0);
+        assert_eq!(events.borrow().len(), 1);
+        assert!(rec.take().is_empty());
+    }
+
+    #[test]
     fn undo_token_with_control_characters_fails() {
         let (mut s, rec, _) = surface(Layout::Single);
         s.page_frame(page(save_snapshot(1))).unwrap();
@@ -1640,6 +2052,8 @@ mod tests {
     fn invokes_wait_for_the_snapshot_after_open() {
         let (mut s, rec, events) = surface(Layout::Single);
         s.page_frame(page(save_snapshot(1))).unwrap();
+        // The same page opens again (it was refused, or observed again): its
+        // seqs go on, and so do its ids.
         s.page_open();
         rec.take();
         let inv = |id: u64| pb::Invoke {
@@ -1657,18 +2071,164 @@ mod tests {
         assert_eq!(r.status, pb::InvokeStatus::Refused as i32);
         // Parts arriving: still not.
         s.page_frame(page(
-            json!({"kind": "snapshot", "seq": 1, "root": 1, "more": true,
+            json!({"kind": "snapshot", "seq": 2, "root": 1, "more": true,
             "nodes": [{"id": 1, "role": "Window", "children": [2]}]}),
         ))
         .unwrap();
         rec.invoke(inv(2));
         assert!(events.borrow().is_empty());
         s.page_frame(page(
-            json!({"kind": "snapshot", "seq": 2, "root": 1, "more": false,
+            json!({"kind": "snapshot", "seq": 3, "root": 1, "more": false,
             "nodes": [{"id": 2, "role": "Button", "name": "Save"}]}),
         ))
         .unwrap();
         rec.invoke(inv(3));
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    /// A lone page that loads again (or its web process dies and it comes
+    /// back) counts its seqs, nodes and verbs from the start again. Nothing
+    /// it had before is named by an id or verb index of the new one: an
+    /// invoke from before it reloaded reaches nothing, even once the new
+    /// tree is out. The same page observed again keeps its ids.
+    #[test]
+    fn a_reloaded_page_never_reuses_an_id() {
+        let (mut s, rec, events) = surface(Layout::Single);
+        let snapshot = |seq: u64| {
+            page(
+                json!({"kind": "snapshot", "seq": seq, "root": 1, "more": false, "nodes": [
+                {"id": 1, "role": "Window", "name": "Notes", "children": [2], "actions": [100]},
+                {"id": 2, "key": "save", "role": "Button", "name": "Save", "actions": [1]},
+            ], "actions": [{"index": 100, "id": "notes.append", "label": "Append",
+                "params": [], "risk": "change", "undo": "app"}]}),
+            )
+        };
+        let ask = |id: u64, node: Option<u64>, action: u32| {
+            let before = events.borrow().len();
+            rec.invoke(pb::Invoke {
+                request_id: id,
+                node,
+                action,
+                deadline_unix_ms: 9,
+                ..pb::Invoke::default()
+            });
+            events.borrow().len() > before
+        };
+        let save = |m: &Mirror| {
+            m.iter()
+                .find(|n| n.key.as_deref() == Some("save"))
+                .map(|n| n.id)
+                .unwrap()
+        };
+        let verb = |m: &Mirror| m.actions()[0].index;
+        s.page_open();
+        s.page_frame(page(save_snapshot(1))).unwrap();
+        s.page_frame(snapshot(2)).unwrap();
+        let m = consumer(&rec.frames());
+        let mut ids: BTreeSet<u64> = m.iter().map(|n| n.id).collect();
+        let mut verbs = BTreeSet::from([verb(&m)]);
+        let (mut old_save, mut old_verb) = (save(&m), verb(&m));
+
+        // Observed again: the page opens again and goes on counting. Its ids
+        // stay, and an invoke from before still reaches its node.
+        s.page_open();
+        s.page_frame(snapshot(3)).unwrap();
+        let m = consumer(&rec.frames());
+        assert_eq!(save(&m), old_save);
+        assert_eq!(verb(&m), old_verb);
+        assert!(ask(1, Some(old_save), 1));
+
+        // Reloads: with pap_open, and once without (a snapshot from seq 1).
+        let mut request = 10;
+        for open in [true, true, false] {
+            if open {
+                s.page_open();
+            }
+            s.page_frame(snapshot(1)).unwrap();
+            let m = consumer(&rec.frames());
+            for n in m.iter() {
+                assert!(ids.insert(n.id), "id {} came back after a reload", n.id);
+            }
+            assert!(verbs.insert(verb(&m)), "verb {} came back", verb(&m));
+            // What the page before had names nothing in this one.
+            request += 1;
+            assert!(
+                !ask(request, Some(old_save), 1),
+                "an old id reached the page"
+            );
+            request += 1;
+            assert!(
+                !ask(request, None, old_verb),
+                "an old verb reached the page"
+            );
+            request += 1;
+            assert!(!ask(request, Some(old_save), old_verb));
+            // Its own do.
+            request += 1;
+            assert!(ask(request, Some(save(&m)), 1));
+            request += 1;
+            assert!(ask(request, None, verb(&m)));
+            (old_save, old_verb) = (save(&m), verb(&m));
+            // The new page's own seqs: its next frame follows its snapshot.
+            s.page_frame(page(json!({"kind": "settle", "seq": 2, "busy": false})))
+                .unwrap();
+            s.page_frame(snapshot(3)).unwrap();
+            assert_eq!(save(&consumer(&rec.frames())), old_save);
+        }
+    }
+
+    /// A window that draws its own top has the page below it, and the helper
+    /// reads (and clicks) places from the window's corner.
+    #[test]
+    fn places_are_the_windows_below_its_own_top() {
+        let at = |x: i32, y: i32, w: i32, h: i32| json!({"x": x, "y": y, "w": w, "h": h});
+        let snapshot = |seq: u64| {
+            json!({"kind": "snapshot", "seq": seq, "root": 1, "more": false, "nodes": [
+                {"id": 1, "role": "Window", "name": "Clock", "bounds": at(0, 0, 560, 663),
+                 "children": [2, 3, 4, 5]},
+                {"id": 2, "role": "Button", "name": "Add", "bounds": at(10, 20, 80, 30)},
+                {"id": 3, "role": "Button", "name": "Nowhere", "bounds": at(0, 0, 0, 0)},
+                {"id": 4, "role": "Button", "name": "Half out", "bounds": at(10, -10, 80, 30)},
+                {"id": 5, "role": "Button", "name": "Out", "bounds": at(10, -40, 80, 30)},
+            ]})
+        };
+        let (mut s, rec, events) = surface(Layout::Single);
+        s.set_origin((0, 41));
+        s.page_frame(page(snapshot(1))).unwrap();
+        s.page_frame(page(
+            json!({"kind": "diff", "seq": 2, "more": false, "removed": [],
+                   "upserts": [{"id": 2, "bounds": at(10, 60, 80, 30)}]}),
+        ))
+        .unwrap();
+        let place = |id: u64| {
+            let m = consumer(&rec.frames());
+            m.node(id).unwrap().bounds.map(|b| (b.x, b.y, b.w, b.h))
+        };
+        assert_eq!(place(1), Some((0, 41, 560, 663)));
+        assert_eq!(place(2), Some((10, 101, 80, 30)));
+        assert_eq!(place(3), None);
+        assert_eq!(place(4), Some((10, 41, 80, 20)), "cut at the page's edge");
+        assert_eq!(place(5), Some((10, -40, 80, 30)), "outside the window too");
+        assert!(events.borrow().is_empty());
+
+        // The top grew with its text: the page is asked for a fresh tree, and
+        // what it still sends of the old one changes nothing.
+        s.set_origin((0, 41));
+        assert!(events.borrow().is_empty(), "the same place is no change");
+        s.set_origin((0, 52));
+        assert_eq!(
+            events.borrow().as_slice(),
+            [(0, json!({"event": "pap_resync"}))]
+        );
+        s.page_frame(page(
+            json!({"kind": "diff", "seq": 3, "more": false, "removed": [],
+                   "upserts": [{"id": 2, "bounds": at(0, 0, 1, 1)}]}),
+        ))
+        .unwrap();
+        assert_eq!(place(2), Some((10, 101, 80, 30)));
+        s.page_open();
+        s.page_frame(page(snapshot(4))).unwrap();
+        assert_eq!(place(2), Some((10, 72, 80, 30)));
         assert_eq!(events.borrow().len(), 1);
     }
 
@@ -1696,6 +2256,84 @@ mod tests {
             .map(|n| n.name.clone());
         assert_eq!(tab.as_deref(), Some("Essay (final)"));
         assert_eq!(name_of(&m, (3 << 48) | 1), "Essay (final)");
+    }
+
+    /// A tab's page whose root offers the app verbs `verbs` (as the provider
+    /// sends them: on its root, with their descriptors).
+    fn verb_snapshot(name: &str, verbs: &[(u32, &str)]) -> Value {
+        let indices: Vec<u32> = std::iter::once(8)
+            .chain(verbs.iter().map(|(i, _)| *i))
+            .collect();
+        let table: Vec<Value> = verbs
+            .iter()
+            .map(|(i, id)| {
+                json!({"index": i, "id": id, "label": id, "params": [],
+                       "risk": "change", "undo": "app", "shortcut": "Ctrl+I"})
+            })
+            .collect();
+        json!({"kind": "snapshot", "seq": 1, "root": 1, "more": false, "nodes": [
+            {"id": 1, "role": "Document", "name": name, "actions": indices},
+        ], "actions": table})
+    }
+
+    #[test]
+    fn a_tabs_app_verbs_are_on_its_tab_node() {
+        let (mut s, rec, events) = surface(Layout::Tabs { tabs: 4 });
+        s.page_frame(page(
+            json!({"kind": "snapshot", "seq": 1, "root": 1, "more": false,
+            "nodes": [{"id": 1, "role": "Main", "name": "Home"}]}),
+        ))
+        .unwrap();
+        // Two workbooks: the same verb, at the same index of each page.
+        for source in [1, 2] {
+            let snapshot = verb_snapshot("Marks", &[(100, "sheet.insert_row")]);
+            s.source_frame(source, page(snapshot)).unwrap();
+        }
+        let offers = |m: &Mirror, key: &str| -> Vec<u32> {
+            m.iter()
+                .find(|n| n.key.as_deref() == Some(key))
+                .map(|n| n.actions.clone())
+                .unwrap_or_default()
+        };
+        let m = consumer(&rec.frames());
+        // Each Tab node offers its own page's verb and none of the standard
+        // verbs (those are the page root's).
+        assert_eq!(offers(&m, "tab.0"), [(1 << 16) | 100]);
+        assert_eq!(offers(&m, "tab.1"), [(2 << 16) | 100]);
+        // Nor a shortcut: a key would go to the tab that shows.
+        assert_eq!(m.action(offers(&m, "tab.1")[0]).unwrap().shortcut, None);
+        // The window as a whole offers none: it can't say which tab's.
+        assert!(m.root().unwrap().actions.is_empty());
+
+        // A verb registered later follows its page's root.
+        s.source_frame(
+            2,
+            page(
+                json!({"kind": "diff", "seq": 2, "more": false, "removed": [],
+            "upserts": [{"id": 1, "actions": [8, 100, 101]}],
+            "actions": [{"index": 101, "id": "sheet.undo", "label": "Undo",
+                         "params": [], "risk": "change", "undo": "none"}]}),
+            ),
+        )
+        .unwrap();
+        let m = consumer(&rec.frames());
+        assert_eq!(offers(&m, "tab.0"), [(1 << 16) | 100]);
+        assert_eq!(offers(&m, "tab.1"), [(2 << 16) | 100, (2 << 16) | 101]);
+        assert_eq!(m.action((2 << 16) | 101).unwrap().id, "sheet.undo");
+
+        // What a tab's node offers runs in that tab.
+        for source in [1u16, 2] {
+            let key = format!("tab.{}", source - 1);
+            rec.invoke(pb::Invoke {
+                request_id: u64::from(source),
+                node: None,
+                action: offers(&m, &key)[0],
+                deadline_unix_ms: 5,
+                ..pb::Invoke::default()
+            });
+            let (to, ev) = events.borrow().last().cloned().unwrap();
+            assert_eq!((to, &ev["data"]["action"]), (source, &json!(100)));
+        }
     }
 
     #[test]

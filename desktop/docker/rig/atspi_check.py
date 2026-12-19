@@ -42,6 +42,7 @@ ALLOWED = {
     R.ALERT: "alert",
     R.CHECK_BOX: "check box",
     R.RADIO_BUTTON: "radio button",
+    R.PAGE_TAB: "page tab",
     R.FILLER: "filler",
     R.SECTION: "section",
     R.LANDMARK: "landmark",
@@ -120,7 +121,8 @@ def main():
                 continue
             if role == R.SCROLL_PANE and toolkit(acc) == "WebKitGTK":
                 continue
-            if args.allow_webkit_input and role == R.TEXT and not name and acc.get_child_count() == 0 and path.count("/") == 3:
+            # One level deeper in a window that draws its own top.
+            if args.allow_webkit_input and role == R.TEXT and not name and acc.get_child_count() == 0 and path.count("/") in (3, 4):
                 continue
             focusable += 1
             where = f"{role_key(role)} {name!r} at {path}"

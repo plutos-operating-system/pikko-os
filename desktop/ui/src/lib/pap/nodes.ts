@@ -8,7 +8,11 @@
 // - not: hidden, aria-hidden, display:none, and decorative images and SVGs.
 //   Plain wrappers pass their children up to the nearest node.
 //
-// Controls (buttons, fields, images…) are leaves. A list, grid or table with
+// Controls (buttons, fields, images…) are leaves, and so are canvases: a
+// <canvas>, a <video>, and any element marked data-pap-canvas (a slide, a
+// game board) is one Canvas node whose pixels are its content, so nothing
+// inside it is read (Task 34), apart from its secure parts: each is still a
+// node (no value), so its bounds can be blacked out. A list, grid or table with
 // more than `viewportRows` rows sends only the rows that show, plus the total
 // in rowCount. A secure element (a password field, or anything marked
 // data-pap-secure) never carries its value or caret, its text is never read
@@ -21,8 +25,16 @@
 // as a label. Inside data-pap-no-title, title attributes (hover text) are
 // never read; a data-pap-no-value field's value and caret are never read.
 //
+// The root also offers the page's app verbs (verbs.ts): the node a verb is
+// chosen from. A see-only root offers none.
+//
 // Bounds are layout points (CSS px), relative to the surface's top-left
 // corner, whatever the screen's scale: the host's own rects are points too.
+// A page in a frame (an Office tab) adds where its frame is in the window.
+// While its frame isn't shown (another tab is), nothing in it is anywhere on
+// screen: every node is offscreen, has no bounds and no focus, whatever the
+// page's own layout says. Its root and verbs stay, so it can still be asked to
+// do things by name.
 import {
   LEAF,
   NAME_FROM_CONTENT,
@@ -35,6 +47,7 @@ import {
   type RoleInfo,
 } from "./roles";
 import { cpToUtf16, editableText, isBlock, utf16ToCp } from "./text";
+import { verbDescriptors } from "./verbs";
 import {
   STANDARD_VERBS as V,
   STATE,
@@ -159,12 +172,6 @@ export class TreeBuilder {
     this.ids.delete(el);
   }
 
-  /** The consumer lost the tree (not observed): every element gets a new id
-   * when next seen. */
-  forgetAll() {
-    this.ids = new WeakMap();
-  }
-
   build(root: Element, limits: Limits): Tree {
     return new Walk(this, root, limits).run();
   }
@@ -179,6 +186,8 @@ class Walk {
   private readonly active: Element | null;
   private readonly sel: Selection | null;
   private readonly pending: [FullNode, RelationKind, Element[]][] = [];
+  /** Where the page is in the surface; null while its frame isn't shown. */
+  private readonly origin = frameOrigin();
 
   constructor(
     private b: TreeBuilder,
@@ -186,7 +195,7 @@ class Walk {
     private limits: Limits,
   ) {
     this.tree = { root: 0, order: [], byId: new Map(), parent: new Map(), els: new Map(), focus: 0 };
-    this.active = document.activeElement;
+    this.active = this.origin ? document.activeElement : null;
     this.sel = document.getSelection();
   }
 
@@ -242,7 +251,15 @@ class Walk {
     }
 
     const node = this.node(el, info, ownText, rect, clip, sb === "scroll", inert, isRoot);
+    if (isRoot && !(node.states & STATE.SEE_ONLY)) node.actions.push(...verbDescriptors().map((d) => d.index));
     out.push(node.id);
+    if (node.role === "Canvas" && !isSecure(el) && depth < this.limits.maxDepth) {
+      // A canvas is its pixels, but a secure part inside it is still a node,
+      // so its bounds can be blacked out (Task 34). Nothing else is read.
+      this.securesIn(el, inner, { ...ctx, inert, rows: undefined, rowClip: undefined }, depth + 1, node.children);
+      for (const c of node.children) this.tree.parent.set(c, node.id);
+      return;
+    }
     if (LEAF.has(node.role) || isSecure(el) || depth >= this.limits.maxDepth) return;
 
     const kidCtx: Ctx = { named: ctx.named || NAME_FROM_CONTENT.has(node.role), inert, rows: ctx.rows, rowClip: ctx.rowClip };
@@ -271,6 +288,16 @@ class Walk {
     }
   }
 
+  /** The outermost secure elements inside `canvas`, each as its one node. */
+  private securesIn(canvas: Element, clip: Box, ctx: Ctx, depth: number, out: number[]) {
+    for (const s of canvas.querySelectorAll("[data-pap-secure], input")) {
+      if (!isSecure(s)) continue;
+      let p = s.parentElement;
+      while (p && p !== canvas && !isSecure(p)) p = p.parentElement;
+      if (p === canvas) this.visit(s, clip, ctx, depth, out);
+    }
+  }
+
   private kids(el: Element, clip: Box, ctx: Ctx, depth: number, out: number[]) {
     for (let c = el.firstElementChild; c; c = c.nextElementSibling) this.visit(c, clip, ctx, depth, out);
   }
@@ -290,6 +317,9 @@ class Walk {
     const role = nodeRole(info, ownText, secure);
     const focused = el === this.active;
     const name = nameOf(el, role, isRoot, secure);
+    // A framed page's root shows exactly when its frame does: that is how the
+    // host knows which tab is in front.
+    const shows = this.origin !== null && ((isRoot && window.frameElement !== null) || meets(rect, clip));
     const node: FullNode = {
       id,
       key: clean(el.getAttribute("data-pap-key") ?? ""),
@@ -297,8 +327,8 @@ class Walk {
       roleRaw: info.raw ?? "",
       name,
       description: descriptionOf(el, name),
-      states: statesOf(el, focused, secure, inert, meets(rect, clip)),
-      bounds: toRect(rect),
+      states: statesOf(el, focused, secure, inert, shows),
+      bounds: this.origin ? toRect(rect, this.origin) : { x: 0, y: 0, w: 0, h: 0 },
       children: [],
       actions: actionsOf(el, role, secure, scrollable),
       relations: [],
@@ -693,9 +723,22 @@ function actionsOf(el: Element, role: PapRole, secure: boolean, scrollable: bool
 const I32 = 2 ** 31 - 1;
 const i32 = (n: number) => Math.max(-I32, Math.min(I32, Math.round(n)));
 
-/** Layout points (CSS px), relative to the viewport (the surface). */
-function toRect(r: DOMRect): PapRect {
-  return { x: i32(r.left), y: i32(r.top), w: Math.max(0, i32(r.width)), h: Math.max(0, i32(r.height)) };
+/** Where this page's viewport is in the surface: 0,0 unless the page is in a
+ * frame, whose content box it then fills. Null while that frame has no box (a
+ * tab that isn't shown): inside it, the page's own rectangles and
+ * checkVisibility() still read as if it were. */
+function frameOrigin(): { x: number; y: number } | null {
+  const frame = window.frameElement;
+  if (!frame) return { x: 0, y: 0 };
+  if (frame.getClientRects().length === 0) return null;
+  const r = frame.getBoundingClientRect();
+  return { x: r.left + frame.clientLeft, y: r.top + frame.clientTop };
+}
+
+/** Layout points (CSS px), relative to the surface, whose `origin` the
+ * viewport is at. */
+function toRect(r: DOMRect, origin: { x: number; y: number }): PapRect {
+  return { x: i32(r.left + origin.x), y: i32(r.top + origin.y), w: Math.max(0, i32(r.width)), h: Math.max(0, i32(r.height)) };
 }
 
 function meets(r: DOMRect | Box, clip: Box): boolean {

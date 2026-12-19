@@ -169,7 +169,7 @@ impl FakePhone {
         keys: &KeyPair,
     ) -> Result<(FakePhone, String), PhoneError> {
         let payload =
-            |k: &KeyPair| json!({"v": 2, "name": name, "approval_key": approval_key_b64(k)});
+            |k: &KeyPair| json!({"v": 3, "name": name, "approval_key": approval_key_b64(k)});
         Self::pair_with_payload(qr, secret, keys, payload).await
     }
 

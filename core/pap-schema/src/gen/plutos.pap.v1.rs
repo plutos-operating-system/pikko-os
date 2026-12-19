@@ -10,7 +10,9 @@
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Node {
     /// Set by the producer. Unique per surface for the node's lifetime and never
-    /// reused within a session. Ids start at 1; 0 means "no node".
+    /// reused for the life of the surface: a node keeps its id while it is
+    /// observed, unobserved and observed again, and an id that named one node
+    /// never names another. Ids start at 1; 0 means "no node".
     #[prost(uint64, tag = "1")]
     pub id: u64,
     /// Stable meaning set by the app, such as "save" or "export.pdf"; the same
@@ -47,7 +49,9 @@ pub struct Node {
     /// the helper clears it in anything a provider sends. See only is set by
     /// the provider on a node the agent may read but never act on, and covers
     /// everything under it: no verb but scrolling is invoked there, and no
-    /// input fallback, click or typing lands inside it. Bits 12-31 are
+    /// input fallback, click or typing lands inside it. Bit 12 unproven is set
+    /// only by the helper, on a window whose own app id differs from the one
+    /// its unit names; that window counts as unanswered. Bits 13-31 are
     /// unassigned and ignored by consumers.
     #[prost(uint32, optional, tag = "8")]
     pub states: ::core::option::Option<u32>,
@@ -260,8 +264,8 @@ pub struct Settle {
     #[prost(bool, tag = "1")]
     pub busy: bool,
 }
-/// Frame kind 1, the stage 2 interim carrier only. Feature names the sender
-/// supports: "text_delta", "wait_for", "teach", "canvas", "snapshot_parts".
+/// Frame kind 1, for a carrier with no hello of its own (plutos_agent_v1 has
+/// one, so nothing sends this today). Feature names the sender supports: "text_delta", "wait_for", "teach", "canvas", "snapshot_parts".
 /// Each side uses only what both list; unknown names are ignored.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -328,8 +332,7 @@ pub struct ParamSpec {
     #[prost(string, repeated, tag = "3")]
     pub choices: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
-/// Consumer -> provider (through the compositor or the interim carrier): run
-/// an action.
+/// Consumer -> provider (through the compositor): run an action.
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Invoke {

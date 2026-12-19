@@ -4,33 +4,39 @@
 //! Screenshots never touch disk: a capture lives in memory from the helper's
 //! answer until it has been redacted and sent, and is then dropped.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use pap_tree::{Mirror, Risk, Role};
 use tokio::sync::{Notify, mpsc, watch};
 use uuid::Uuid;
 
 use super::consent::{PendingStore, QUESTION_TTL, ScreenAccess};
 pub use super::helper::HELPER_STOPPED;
 use super::helper::{BarState, Capture, HelperError, HelperEvent, InputHelper, Permission};
-use super::pap::undo::{AppUndo, ScreenChanges};
+use super::pap::rights::{ALWAYS, NO, THIS_TIME, app_name, question_details, question_summary};
+use super::pap::undo::{AppUndo, ScreenChanges, ScreenToken};
 use super::pap::{
-    CANT_READ_TREES, PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead,
-    PapScope, PapSettings, PapUpdate,
+    APP_REFUSED, CANT_READ_TREES, CHANGED, Mark, PapConfig, PapFiles, PapFilesQuery, PapInvoke,
+    PapInvokeOutcome, PapRead, PapRights, PapScope, PapSettings, PapUpdate,
 };
 use super::redact::{redact, redact_image, to_snapshot_jpeg};
 use super::remote::{ChildLauncher, RemoteHelper, trusted_launcher};
-use super::rules::NeverShow;
+use super::rules::{NeverShow, path_to, plutos_risk, risk_name, tab_key, undo_verb};
 use super::session::{
     CANT_HIDE, Clock, Session, SessionDeps, SessionState, StepLog, outline, start_preview,
 };
-use super::session::{CANT_READ_SCREEN, look_mirror};
+use super::session::{CANT_READ_ON_DEVICE, CANT_READ_SCREEN, look_mirror};
 use super::{ComputerAction, Element, Point, Rect};
 use crate::events::EventHub;
-use crate::ipc::{PendingQuestion, Response, SessionPhase, SessionView, Settled, Where};
+use crate::ipc::pap_rights::{FIRST_USE_NO, FIRST_USE_YES, valid_app_id};
+use crate::ipc::{
+    GrantUntil, PapReadingApp, PendingQuestion, Response, SessionPhase, SessionView, Settled, Where,
+};
 use crate::lock::{LOCKED_REFUSAL, LockWatch};
 use crate::model::{Used, VisionHandle, VisionRoute, VisionSetupError};
 use crate::tier::Policy;
@@ -49,8 +55,21 @@ pub const BUSY_WORDS: &str = "I'm already using your computer for another job.";
 /// What `do` is told while the screen is shared, unless the person allowed it.
 pub const SHARED_WORDS: &str = "Your screen is being shared with someone else, so I stopped.";
 const NOTHING_RUNNING: &str = "I'm not using your computer right now.";
+/// An Always while the saved list of apps can't be read.
+pub const NOT_KEPT: &str =
+    "Your saved list of apps can't be read, so I couldn't keep this for next time.";
+/// An answer that came after its job ended.
+pub const JOB_ENDED: &str = "That job has ended, so nothing changed.";
+/// What `approve_always` says to a question that has no Always.
+pub const NO_ALWAYS: &str =
+    "Only a question about letting Plutos see and use an app can be answered with Always.";
 const STOPPED_WORDS: &str = "Stopped. I won't do anything more.";
+/// "Stop reading" with no session reading anything (Task 25).
+pub const NOT_READING: &str = "I'm not reading any app right now.";
 const SWITCHED_OFF: &str = "You turned off screen access, so I stopped.";
+/// What a cloud session says when "This device only" goes on while it runs.
+pub const DEVICE_ONLY_STOPPED: &str =
+    "You turned on \"This device only\", so I stopped. Nothing more goes to the cloud.";
 /// How long a finished session's step log is kept in memory.
 pub const LOG_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The driver reads the bar's Pause and Stop this often, even mid model call.
@@ -87,6 +106,11 @@ pub trait VisionSource: Send + Sync {
     fn device_only(&self) -> bool;
     /// The cloud model with its spending check.
     async fn cloud_route(&self) -> Result<VisionRoute, VisionSetupError>;
+    /// The on-device text model for the text loop (`local_agent_model`,
+    /// Task 38), with no spending check. A source without one says so.
+    async fn local_route(&self) -> Result<VisionRoute, VisionSetupError> {
+        Err(VisionSetupError(DEVICE_ONLY_WORDS.into()))
+    }
 }
 
 /// The real source: the chooser and its `models.toml`.
@@ -99,6 +123,17 @@ impl VisionSource for ChooserVision {
     }
     async fn cloud_route(&self) -> Result<VisionRoute, VisionSetupError> {
         self.0.route(false).await
+    }
+    async fn local_route(&self) -> Result<VisionRoute, VisionSetupError> {
+        self.0.route_local_text().await
+    }
+}
+
+/// Where a route's model runs, as questions and session views say it.
+fn place_of(route: &VisionRoute) -> Where {
+    match route.used {
+        Used::Local => Where::Device,
+        Used::Cloud => Where::Cloud,
     }
 }
 
@@ -144,6 +179,14 @@ enum Question {
         sid: u64,
         answers: mpsc::UnboundedSender<Answer>,
     },
+    /// An app's first-use question in session `sid` (Task 24). The session
+    /// carries on meanwhile, the app on today's screenshot step.
+    Rights {
+        sid: u64,
+        app_id: String,
+        name: String,
+        rights: Arc<Mutex<PapRights>>,
+    },
 }
 
 enum Answer {
@@ -156,6 +199,8 @@ struct Active {
     sid: u64,
     stop: Arc<Notify>,
     finished: watch::Receiver<bool>,
+    /// Its apps' rights (the looking dot's "Stop reading" changes them).
+    rights: Arc<Mutex<PapRights>>,
 }
 
 #[derive(Default)]
@@ -193,6 +238,9 @@ pub struct ComputerService {
     /// Where sessions keep their changes (the executor's, Task 17a);
     /// none: nowhere, so nothing a session does can be put back.
     changes: Mutex<Option<Arc<dyn ScreenChanges>>>,
+    /// `pap-rights.toml` (the shell writes it), read at each session's
+    /// start; none: no rights gate (Task 24).
+    pap_rights: Mutex<Option<PathBuf>>,
 }
 
 impl ComputerService {
@@ -225,7 +273,21 @@ impl ComputerService {
             pap_config: Mutex::new(None),
             policy: Mutex::new(None),
             changes: Mutex::new(None),
+            pap_rights: Mutex::new(None),
         })
+    }
+
+    /// Sessions go by the apps' rights saved here (`pap-rights.toml`), read
+    /// at each session's start, with the answers given during it (Task 24).
+    pub fn set_pap_rights(&self, path: PathBuf) {
+        *self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn session_rights(&self) -> PapRights {
+        match &*self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(path) => PapRights::load(path, self.never_show.clone()),
+            None => PapRights::open(),
+        }
     }
 
     /// Sessions keep the task's file copy and their changes here (Task
@@ -246,13 +308,19 @@ impl ComputerService {
         *self.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(policy);
     }
 
+    /// The `[pap]` values of agentd's config file (a missing file or key
+    /// is the default: the text loop on). A service given no config file
+    /// (tests of other things) keeps today's loop.
     fn session_pap(&self) -> PapSettings {
         self.pap_config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             .map(PapSettings::load)
-            .unwrap_or_default()
+            .unwrap_or_else(|| PapSettings {
+                text_loop: false,
+                ..PapSettings::default()
+            })
     }
 
     fn session_policy(&self) -> Policy {
@@ -304,25 +372,48 @@ impl ComputerService {
         None
     }
 
+    /// The model a look or a session uses: the cloud's, or with "This
+    /// device only" on the on-device text model (Task 38), which reads the
+    /// apps' trees and never a picture. So the device's needs `[pap]
+    /// text_loop` on (else today's refusal) and `local_agent_model` set on
+    /// this computer (else the route's own words, which say how).
+    async fn route(&self) -> Result<VisionRoute, Response> {
+        if self.vision.device_only() {
+            if !self.session_pap().text_loop {
+                return Err(Self::refused(DEVICE_ONLY_WORDS));
+            }
+            return self
+                .vision
+                .local_route()
+                .await
+                .map_err(|e| Self::refused(e.to_string()));
+        }
+        self.vision
+            .cloud_route()
+            .await
+            .map_err(|e| Self::refused(e.to_string()))
+    }
+
     pub async fn look(&self, window: Option<String>) -> Response {
         if let Some(refusal) = self.gate() {
             return refusal;
         }
-        if self.vision.device_only() {
-            return Self::refused(DEVICE_ONLY_WORDS);
-        }
-        let route = match self.vision.cloud_route().await {
+        let route = match self.route().await {
             Ok(r) => r,
-            Err(e) => return Self::refused(e.to_string()),
+            Err(refusal) => return refusal,
         };
-        // Cloud only (R11): every look asks first.
+        // Every look asks first (R11); on the cloud, with the sentence.
         let id = Uuid::new_v4();
+        let cloud = route.used == Used::Cloud;
         let question = PendingQuestion {
             id,
             summary: "Look at your screen".into(),
-            details: vec![CLOUD_LOOK_SENTENCE.into()],
+            details: cloud
+                .then(|| CLOUD_LOOK_SENTENCE.to_string())
+                .into_iter()
+                .collect(),
             approve_label: Some("Look".into()),
-            place: Some(Where::Cloud),
+            place: Some(place_of(&route)),
         };
         self.questions.add(
             question.clone(),
@@ -341,12 +432,9 @@ impl ComputerService {
         if self.session_active() {
             return Self::refused(BUSY_WORDS);
         }
-        if self.vision.device_only() {
-            return Self::refused(DEVICE_ONLY_WORDS);
-        }
-        let route = match self.vision.cloud_route().await {
+        let route = match self.route().await {
             Ok(r) => r,
-            Err(e) => return Self::refused(e.to_string()),
+            Err(refusal) => return refusal,
         };
         if !allow_while_shared {
             let helper = match self.helper() {
@@ -377,7 +465,7 @@ impl ComputerService {
             summary: format!("Use your computer to: {}", goal.trim()),
             details,
             approve_label: Some("Start".into()),
-            place: Some(Where::Cloud),
+            place: Some(place_of(&route)),
         };
         self.questions.add(
             question.clone(),
@@ -418,6 +506,8 @@ impl ComputerService {
         };
         let stop = Arc::new(Notify::new());
         let (done_tx, done_rx) = watch::channel(false);
+        // The apps' rights: the saved ones, and this session's answers.
+        let rights = Arc::new(Mutex::new(self.session_rights()));
         let sid = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if active.is_some() {
@@ -428,6 +518,7 @@ impl ComputerService {
                 sid,
                 stop: stop.clone(),
                 finished: done_rx,
+                rights: rights.clone(),
             });
             sid
         };
@@ -435,12 +526,21 @@ impl ComputerService {
             phase: SessionPhase::Starting,
             text: "Starting.".into(),
             step: 0,
-            place: Some(Where::Cloud),
+            place: Some(place_of(&route)),
             estimate: estimate.clone(),
         };
         tokio::spawn(async move {
-            me.drive(sid, goal, route, helper, estimate, allow_shared, stop)
-                .await;
+            me.drive(
+                sid,
+                goal,
+                route,
+                helper,
+                estimate,
+                allow_shared,
+                stop,
+                rights,
+            )
+            .await;
             let _ = done_tx.send(true);
         });
         Response::Session(started)
@@ -501,12 +601,14 @@ impl ComputerService {
         estimate: Option<String>,
         allow_shared: bool,
         stop: Arc<Notify>,
+        rights: Arc<Mutex<PapRights>>,
     ) {
         let tee = Arc::new(Tee::new(helper.clone()));
         if allow_shared {
             // `--even-while-sharing`: the helper's own check lets this session through.
             let _ = tee.allow_shared(true).await;
         }
+        let place = place_of(&route);
         let mut deps = SessionDeps::from_route(tee.clone(), route);
         deps.never_show = self.never_show.clone();
         deps.clock = self.clock.clone();
@@ -514,6 +616,7 @@ impl ComputerService {
         // `[pap] bench_log`: each step's timings go there (Task 7).
         deps.bench = super::bench::sink_for(&deps.pap);
         deps.policy = self.session_policy();
+        deps.rights = rights.clone();
         if let Some(c) = self
             .changes
             .lock()
@@ -522,18 +625,29 @@ impl ComputerService {
         {
             deps.changes = c;
         }
-        // The cloud indicator is on for as long as the session can send a picture.
-        let _cloud = self.events.cloud_use();
+        // The cloud indicator is on for as long as the session can send a
+        // picture; on the device's route nothing leaves it.
+        let cloud = (place == Where::Cloud).then(|| self.events.cloud_use());
         let mut session = Session::new(&goal);
         session.approve(1);
         let mut last: Option<SessionView> = None;
-        self.publish_view(&mut last, &session, &estimate);
+        self.publish_view(&mut last, &session, &estimate, place);
         let mut final_note: Option<&str> = None;
         let mut stopped = false;
+        // "This device only" switched on while a cloud session runs: it
+        // stops before its next model call, and sends nothing more.
+        let device_only_now = || place == Where::Cloud && self.vision.device_only();
         while !stopped && !session.is_over() {
+            // Apps the last step saw with no answer yet: asked, once each.
+            self.ask_rights(sid, &rights);
             if !self.access.allowed() {
                 session.stop();
                 final_note = Some(SWITCHED_OFF);
+                break;
+            }
+            if device_only_now() {
+                session.stop();
+                final_note = Some(DEVICE_ONLY_STOPPED);
                 break;
             }
             if let SessionState::WaitingApproval { id, preview } = session.state().clone() {
@@ -543,7 +657,7 @@ impl ComputerService {
                     summary: preview,
                     details: Vec::new(),
                     approve_label: Some("Click".into()),
-                    place: Some(Where::Cloud),
+                    place: Some(place),
                 };
                 self.questions.add(
                     question.clone(),
@@ -551,7 +665,7 @@ impl ComputerService {
                     self.clock.now(),
                 );
                 self.publish_question(&question);
-                self.publish_view(&mut last, &session, &estimate);
+                self.publish_view(&mut last, &session, &estimate, place);
                 loop {
                     tokio::select! {
                         answer = rx.recv() => {
@@ -580,6 +694,12 @@ impl ComputerService {
                             _ = &mut step => break,
                             _ = stop.notified() => { stopped = true; break; }
                             _ = tokio::time::sleep(POLL) => {
+                                if device_only_now() {
+                                    // Drops the step, and a model call in flight with it.
+                                    final_note = Some(DEVICE_ONLY_STOPPED);
+                                    stopped = true;
+                                    break;
+                                }
                                 if tee.poll_stop().await || tee.gone() { stopped = true; break; }
                             }
                         }
@@ -590,11 +710,18 @@ impl ComputerService {
                     tokio::time::sleep(POLL).await;
                 }
             }
-            self.publish_view(&mut last, &session, &estimate);
+            self.publish_view(&mut last, &session, &estimate, place);
+            // The looking dot: the apps this step read.
+            self.publish_reading(&rights);
         }
         if stopped {
             session.stop();
         }
+        // From here an answer to its first-use questions changes nothing:
+        // the shell is about to end the session's grants. Nothing is read
+        // any more, and the looking dot is told so.
+        rights.lock().unwrap_or_else(|e| e.into_inner()).close();
+        self.publish_reading(&rights);
         if tee.gone() {
             // The helper died: there is no one to hide the bar (the shell's
             // watchdog does it) and no new helper is started just for that.
@@ -605,10 +732,14 @@ impl ComputerService {
             if allow_shared {
                 let _ = helper.allow_shared(false).await;
             }
-            // The bar goes away on every path.
+            // The bar goes away on every path, and the apps' trees aren't
+            // watched with no session to read them.
             let _ = helper.bar(BarState::Hidden).await;
+            if session.read_trees() {
+                let _ = helper.pap_end().await;
+            }
         }
-        let mut view = view_of(&session, &estimate);
+        let mut view = view_of(&session, &estimate, place);
         if let Some(note) = final_note {
             view.text = note.into();
         }
@@ -617,11 +748,23 @@ impl ComputerService {
         }
         self.questions
             .remove_where(|q| matches!(q, Question::Click { sid: s, .. } if *s == sid));
+        // An unanswered first-use question goes with its session.
+        for id in self
+            .questions
+            .drain_where(|q| matches!(q, Question::Rights { sid: s, .. } if *s == sid))
+        {
+            self.events.publish(Response::QuestionClosed {
+                id,
+                how: Settled::Expired,
+            });
+        }
         *self.log.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((self.clock.now(), session.steps().to_vec()));
         drop(deps);
         drop(tee);
         drop(helper);
+        // The indicator goes off before the session is seen to be over.
+        drop(cloud);
         {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if active.as_ref().is_some_and(|a| a.sid == sid) {
@@ -631,6 +774,59 @@ impl ComputerService {
         // The helper is dropped after its idle time, like after a look.
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).uses += 1;
         self.schedule_idle_close();
+    }
+
+    /// The apps the session reads, when that changed since the shell was
+    /// last told (`PapReading`, for the looking dot).
+    fn publish_reading(&self, rights: &Arc<Mutex<PapRights>>) {
+        let news = rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reading_news();
+        if let Some(ids) = news {
+            let apps = ids
+                .into_iter()
+                .map(|app_id| PapReadingApp {
+                    name: app_name(&app_id),
+                    app_id,
+                })
+                .collect();
+            self.events.publish(Response::PapReading { apps });
+        }
+    }
+
+    /// The looking dot's "Stop reading <App>": the running session reads
+    /// and uses that app no more (as a no), from its next step to its end.
+    /// Nothing is saved; the shell takes the app's rights away in the
+    /// compositor for the session too.
+    pub fn stop_reading(&self, app_id: &str) -> Response {
+        let done = |message: String| Response::Done {
+            message,
+            place: None,
+            change_id: None,
+            result: None,
+        };
+        if !valid_app_id(app_id) {
+            return done(NOT_READING.into());
+        }
+        let rights = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.rights.clone());
+        let Some(rights) = rights else {
+            return done(NOT_READING.into());
+        };
+        if !rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_reading(app_id)
+        {
+            return done(NOT_READING.into());
+        }
+        self.publish_reading(&rights);
+        done(format!("Okay, I've stopped reading {}.", app_name(app_id)))
     }
 
     /// A session view, and the same step as a plain `Progress` event.
@@ -649,8 +845,9 @@ impl ComputerService {
         last: &mut Option<SessionView>,
         session: &Session,
         estimate: &Option<String>,
+        place: Where,
     ) {
-        let view = view_of(session, estimate);
+        let view = view_of(session, estimate, place);
         if last.as_ref() != Some(&view) {
             *last = Some(view.clone());
             self.publish_session(view);
@@ -709,12 +906,32 @@ impl ComputerService {
                 result: None,
             });
         }
+        // "This time": the app is read and used for the rest of the session.
+        if let Question::Rights {
+            app_id,
+            name,
+            rights,
+            ..
+        } = &what
+        {
+            return Some(self.grant(app_id, name, rights, GrantUntil::Session));
+        }
         // The switch, the lock and "This device only" are read again: they may have changed while it waited.
         if let Some(refusal) = self.gate() {
             return Some(refusal);
         }
-        // "This device only" may have been switched on while it waited (R11).
-        if self.vision.device_only() {
+        // "This device only" may have been switched on while it waited
+        // (R11): a question for the cloud is then refused. One for the
+        // device's model stands either way.
+        let cloud = match &what {
+            Question::Look { route, .. } | Question::Start { route, .. } => {
+                route.used == Used::Cloud
+            }
+            // A first-use question (Task 24) is answered above; neither
+            // it nor a click asks a model anything.
+            Question::Click { .. } | Question::Rights { .. } => false,
+        };
+        if cloud && self.vision.device_only() {
             return Some(Self::refused(DEVICE_ONLY_WORDS));
         }
         Some(match what {
@@ -725,8 +942,124 @@ impl ComputerService {
                 estimate,
                 allow_shared,
             } => self.begin(goal, route, estimate, allow_shared).await,
-            Question::Click { .. } => unreachable!("answered above"),
+            Question::Click { .. } | Question::Rights { .. } => unreachable!("answered above"),
         })
+    }
+
+    /// "Always" to an app's first-use question: the yes of "This time", and
+    /// the shell saves it. Any other question is refused and keeps waiting.
+    pub async fn approve_always(&self, id: Uuid) -> Response {
+        let now = self.clock.now();
+        let rights_question = self
+            .questions
+            .peek(id, now, |q| matches!(q, Question::Rights { .. }));
+        if rights_question != Some(true) {
+            return Response::Error {
+                message: NO_ALWAYS.into(),
+            };
+        }
+        let Some((
+            _,
+            Question::Rights {
+                app_id,
+                name,
+                rights,
+                ..
+            },
+        )) = self.questions.take(id, now)
+        else {
+            return Response::Error {
+                message: NO_ALWAYS.into(),
+            };
+        };
+        self.events.publish(Response::QuestionClosed {
+            id,
+            how: Settled::Approved,
+        });
+        self.grant(&app_id, &name, &rights, GrantUntil::Always)
+    }
+
+    /// A yes to an app's first-use question: the session reads and uses it
+    /// from its next step, and the shell is told (`PapGrant`), which gives
+    /// the app its rights in the compositor (and, for always, saves them).
+    fn grant(
+        &self,
+        app_id: &str,
+        name: &str,
+        rights: &Arc<Mutex<PapRights>>,
+        until: GrantUntil,
+    ) -> Response {
+        let until = {
+            // Held until the grant is published: the session's end (which
+            // closes these rights first) can't come between the two, so the
+            // shell never hears of a grant after it ended the session's.
+            let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
+            // The job ended while the answer was on its way: nothing to give.
+            if !r.grant(app_id, FIRST_USE_YES) {
+                return Response::Done {
+                    message: JOB_ENDED.into(),
+                    place: None,
+                    change_id: None,
+                    result: None,
+                };
+            }
+            // A saved list that can't be read is never written over: this
+            // job only, and said so.
+            let until = match until {
+                GrantUntil::Always if r.is_damaged() => None,
+                u => Some(u),
+            };
+            self.events.publish(Response::PapGrant {
+                app_id: app_id.to_string(),
+                rights: FIRST_USE_YES.bits(),
+                until: until.unwrap_or(GrantUntil::Session),
+            });
+            until
+        };
+        let message = match until {
+            Some(GrantUntil::Session) => format!("Okay, I'll read and use {name} for this job."),
+            Some(GrantUntil::Always) => format!("Okay, I'll read and use {name} from now on."),
+            None => format!("Okay, I'll read and use {name} for this job. {NOT_KEPT}"),
+        };
+        Response::Done {
+            message,
+            place: None,
+            change_id: None,
+            result: None,
+        }
+    }
+
+    /// Asks about each app the session saw with no answer yet (once each).
+    fn ask_rights(&self, sid: u64, rights: &Arc<Mutex<PapRights>>) {
+        let asks = rights.lock().unwrap_or_else(|e| e.into_inner()).take_asks();
+        for app_id in asks {
+            let name = app_name(&app_id);
+            let question = PendingQuestion {
+                id: Uuid::new_v4(),
+                summary: question_summary(&name),
+                details: vec![question_details(&name)],
+                approve_label: Some(THIS_TIME.into()),
+                place: None,
+            };
+            self.questions.add(
+                question.clone(),
+                Question::Rights {
+                    sid,
+                    app_id,
+                    name,
+                    rights: rights.clone(),
+                },
+                self.clock.now(),
+            );
+            // Before the question itself: the dock then offers the three
+            // answers ("This time", "Always", "No").
+            self.events.publish(Response::PapAsk {
+                id: question.id,
+                always_label: ALWAYS.into(),
+                decline_label: NO.into(),
+            });
+            self.publish_question(&question);
+        }
     }
 
     pub fn decline(&self, id: Uuid) -> Option<Response> {
@@ -739,6 +1072,30 @@ impl ComputerService {
             let _ = answers.send(Answer::No);
             return Some(Response::Done {
                 message: "Okay, I'll skip that.".into(),
+                place: None,
+                change_id: None,
+                result: None,
+            });
+        }
+        // "No": the app is hidden whole for the rest of the session.
+        if let Question::Rights {
+            app_id,
+            name,
+            rights,
+            ..
+        } = &what
+        {
+            let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
+            if !r.grant(app_id, FIRST_USE_NO) {
+                return Some(Response::Done {
+                    message: JOB_ENDED.into(),
+                    place: None,
+                    change_id: None,
+                    result: None,
+                });
+            }
+            return Some(Response::Done {
+                message: format!("Okay, I won't read or use {name}."),
                 place: None,
                 change_id: None,
                 result: None,
@@ -849,10 +1206,19 @@ impl ComputerService {
         if !session {
             let _ = helper.bar(BarState::Hidden).await;
         }
+        self.trees_done(&*helper).await;
         drop(helper);
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).uses += 1;
         self.schedule_idle_close();
         result
+    }
+
+    /// A read outside a session is over: the helper stops watching the
+    /// apps' trees, unless a session needs them now.
+    async fn trees_done(&self, helper: &dyn InputHelper) {
+        if !self.session_active() {
+            let _ = helper.pap_end().await;
+        }
     }
 
     async fn dump_with(
@@ -890,13 +1256,67 @@ impl ComputerService {
             Ok(h) => h,
             Err(words) => return Self::refused(words),
         };
-        let result = self.look_with(&*helper, window.as_deref(), &route).await;
+        let result = match route.used {
+            Used::Cloud => self.look_with(&*helper, window.as_deref(), &route).await,
+            Used::Local => {
+                let r = self
+                    .look_on_device(&*helper, window.as_deref(), &route)
+                    .await;
+                self.trees_done(&*helper).await;
+                r
+            }
+        };
         // The dot goes away on every path.
         let _ = helper.bar(BarState::Hidden).await;
         drop(helper);
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).uses += 1;
         self.schedule_idle_close();
         result
+    }
+
+    /// A look with "This device only" on (Task 38): the apps' trees, read
+    /// as the text loop reads them, described by the on-device model. No
+    /// picture is taken; `window` keeps only windows with that title.
+    async fn look_on_device(
+        &self,
+        helper: &dyn InputHelper,
+        window: Option<&str>,
+        route: &VisionRoute,
+    ) -> Response {
+        if let Err(e) = helper.bar(BarState::Looking).await {
+            return helper_failure(e);
+        }
+        let shape = self.session_pap().shape();
+        let read = PapRead {
+            keep: false,
+            since: None,
+            scope: PapScope::All,
+            shape: shape.clone(),
+        };
+        let update = match helper.pap_read(read).await {
+            Ok(u) => u,
+            Err(HelperError::Failed(w)) if w == CANT_READ_TREES => {
+                return Self::refused(CANT_READ_ON_DEVICE);
+            }
+            Err(e) => return helper_failure(e),
+        };
+        let Some(m) = look_mirror(&update) else {
+            return Self::refused(CANT_READ_SCREEN);
+        };
+        let m = match window {
+            Some(title) => only_window(&m, title),
+            None => m,
+        };
+        let outline = pap_tree::compact_outline(&m, &shape, &pap_tree::Refs::new(&m));
+        match route.model.describe_outline(&outline).await {
+            Ok(description) => Response::Looked {
+                description,
+                place: Some(Where::Device),
+            },
+            Err(e) => Response::Error {
+                message: e.to_string(),
+            },
+        }
     }
 
     async fn look_with(
@@ -938,6 +1358,23 @@ impl ComputerService {
     }
 }
 
+/// `m` with only the windows titled `title` under the desktop (other
+/// children of the desktop, such as Plutos's own panes, stay), as
+/// [`dump_tree`] keeps them.
+fn only_window(m: &Mirror, title: &str) -> Mirror {
+    let root_id = m.root_id();
+    let mut nodes: Vec<pap_tree::Node> = m.iter().cloned().collect();
+    for n in nodes.iter_mut().filter(|n| n.id == root_id) {
+        n.children.retain(|c| {
+            m.node(*c)
+                .is_none_or(|w| w.role != Role::Window || w.name == title)
+        });
+    }
+    let mut out = Mirror::from_tree(m.seq(), root_id, nodes, m.focus());
+    out.set_actions(m.actions().to_vec());
+    out
+}
+
 /// The most a dump may be (the JSON text, in bytes).
 pub const MAX_DUMP_BYTES: usize = 3 * 1024 * 1024;
 /// What a dump over [`MAX_DUMP_BYTES`] says.
@@ -954,9 +1391,8 @@ pub enum DumpError {
 }
 
 /// The app's own undo through the helper (Task 17a): `<namespace>.undo`
-/// with the token, in a window of the app keyed `window_key`. The helper
-/// is started if it is closed. Each such window is asked in turn (a token
-/// names one page, so any other refuses it) until one says it is done.
+/// with the token, where the change was made ([`ComputerService::app_undo`]).
+/// The helper is started if it is closed.
 ///
 /// Not while a screen session runs ([`UndoError::NotNow`]): the invoke
 /// names its window in a tree the helper keeps (the helper finds the node
@@ -964,13 +1400,7 @@ pub enum DumpError {
 /// keeping read can push out the tree a session's step was judged in.
 #[async_trait]
 impl AppUndo for ComputerService {
-    async fn undo(
-        &self,
-        app: &str,
-        namespace: &str,
-        window_key: &str,
-        token: &[u8],
-    ) -> Result<(), UndoError> {
+    async fn undo(&self, to: &ScreenToken) -> Result<(), UndoError> {
         if self.session_active() {
             return Err(UndoError::NotNow(APP_UNDO_BUSY.into()));
         }
@@ -981,19 +1411,11 @@ impl AppUndo for ComputerService {
             };
             return Err(UndoError::Unavailable(words));
         }
-        let token = std::str::from_utf8(token)
-            .map_err(|_| UndoError::Unrecoverable(APP_UNDO_DAMAGED.into()))?
-            .to_string();
+        let token = std::str::from_utf8(&to.token)
+            .map_err(|_| UndoError::Unrecoverable(APP_UNDO_DAMAGED.into()))?;
         let helper = self.helper().map_err(UndoError::Unavailable)?;
-        let answer = app_undo(
-            &*helper,
-            app,
-            namespace,
-            window_key,
-            &token,
-            &self.session_pap(),
-        )
-        .await;
+        let answer = self.app_undo(&*helper, to, token).await;
+        self.trees_done(&*helper).await;
         drop(helper);
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).uses += 1;
         self.schedule_idle_close();
@@ -1007,74 +1429,175 @@ pub const APP_UNDO_BUSY: &str =
     "I'm using the screen for a task right now. Undo this once the task is over.";
 const APP_UNDO_DAMAGED: &str = "The app's undo note is damaged.";
 const APP_UNDO_CLOSED: &str = "That app's window isn't open any more";
+/// What an undo says when the app's window is open and offers no undo.
+const APP_UNDO_NOT_OFFERED: &str = "That app's window can't take it back any more.";
+/// What an undo says once the tab its change was made in is gone.
+const APP_UNDO_TAB_CLOSED: &str = "That document isn't open any more.";
+/// Added when every open document said no to a change made in a tab.
+const APP_UNDO_NOT_THERE: &str = "The document may have been closed, or changed since.";
+/// How long an undo looks for the page that made the change, and how often.
+/// An app sends its tree a moment after a new helper starts, an Office
+/// window one tab at a time.
+const APP_UNDO_WAIT: Duration = Duration::from_secs(5);
+const APP_UNDO_POLL: Duration = Duration::from_millis(200);
 
-/// Asks each window of `app` keyed `window_key` that offers
-/// `<namespace>.undo` to take back `token`'s change, until one does.
-async fn app_undo(
-    helper: &dyn InputHelper,
-    app: &str,
-    namespace: &str,
-    window_key: &str,
-    token: &str,
-    pap: &PapSettings,
-) -> Result<(), UndoError> {
-    let read = PapRead {
-        since: None,
-        scope: PapScope::App(app.to_string()),
-        keep: true,
-        shape: pap.shape(),
-    };
-    let update = helper
-        .pap_read(read)
-        .await
-        .map_err(|e| UndoError::Unavailable(format!("{APP_UNDO_CLOSED} ({e}).")))?;
-    let Some(m) = look_mirror(&update) else {
-        return Err(UndoError::Unavailable(format!("{APP_UNDO_CLOSED}.")));
-    };
-    let verb = format!("{namespace}.undo");
-    let Some(desc) = m.actions().iter().find(|a| a.id == verb).cloned() else {
-        return Err(UndoError::Unavailable(format!("{APP_UNDO_CLOSED}.")));
-    };
-    let risk = desc
-        .risk
-        .max(pap_tree::plutos_risk(&desc.id, &desc.label, ""));
-    let windows: Vec<u64> = m
+/// A place that offers `<namespace>.undo`: a window, or a tab of one.
+struct UndoPlace {
+    node: u64,
+    /// The verb's index there: each page has its own, so it names the page.
+    index: u32,
+    risk: Risk,
+    tab: Option<String>,
+}
+
+/// Every page in `m` that offers the undo `to` needs, in windows keyed
+/// `to.window_key`: those in the tab the change was made in first, then front
+/// to back. None when no such window is open.
+fn undo_places(m: &Mirror, to: &ScreenToken) -> Option<Vec<UndoPlace>> {
+    let verb = undo_verb(&to.namespace);
+    let mut windows = m
+        .root()?
+        .children
         .iter()
-        .filter(|n| n.role == pap_tree::Role::Window && n.key.as_deref() == Some(window_key))
-        .filter(|n| n.actions.contains(&desc.index))
+        .filter_map(|c| m.node(*c))
+        .filter(|n| n.role == Role::Window && n.key.as_ref() == Some(&to.window_key))
         .map(|n| n.id)
-        .collect();
-    if windows.is_empty() {
-        return Err(UndoError::Unavailable(format!("{APP_UNDO_CLOSED}.")));
-    }
-    let mut said = Vec::new();
-    for node in windows {
-        let inv = PapInvoke {
-            node: Some(node),
-            action: verb.clone(),
-            params: serde_json::json!({ "token": token }),
-            change_id: Uuid::new_v4(),
-            pap_seq: m.seq(),
-            risk,
-            wait_for: None,
-            timeout_ms: pap.invoke_timeout_ms,
-        };
-        match helper.pap_invoke(inv).await {
-            Ok(PapInvokeOutcome::Done { .. }) => return Ok(()),
-            Ok(PapInvokeOutcome::Refused(w) | PapInvokeOutcome::Failed(w)) => said.push(w),
-            // Input can't carry a token: it wasn't taken back.
-            Ok(PapInvokeOutcome::FellBack(_)) => said.push(APP_UNDO_NO_ANSWER.into()),
-            Ok(PapInvokeOutcome::HandOver(w)) => said.push(w),
-            Ok(PapInvokeOutcome::Paused) => said.push(APP_UNDO_PAUSED.into()),
-            Ok(PapInvokeOutcome::Gone) => said.push(format!("{APP_UNDO_CLOSED}.")),
-            Err(e) => said.push(e.to_string()),
+        .peekable();
+    windows.peek()?;
+    let mut places: Vec<UndoPlace> = Vec::new();
+    let mut seen = HashSet::new();
+    for window in windows {
+        // Parents before children: a tab and the page in it offer the same
+        // verb, and the page is asked once, at its tab.
+        let mut stack = vec![window];
+        while let Some(id) = stack.pop() {
+            let Some(n) = m.node(id).filter(|_| seen.insert(id)) else {
+                continue;
+            };
+            let offered = n.actions.iter().filter_map(|i| m.action(*i));
+            for a in offered.filter(|a| a.id == verb) {
+                if places.iter().any(|p| p.index == a.index) {
+                    continue;
+                }
+                let path = path_to(m, id);
+                places.push(UndoPlace {
+                    node: id,
+                    index: a.index,
+                    risk: a.risk.max(plutos_risk(&a.id, &a.label, risk_name(&path))),
+                    tab: tab_key(&path).map(str::to_string),
+                });
+            }
+            stack.extend(n.children.iter().rev());
         }
     }
-    said.dedup();
-    Err(UndoError::Failed(format!(
-        "The app couldn't take it back: {}",
-        said.join(" ")
-    )))
+    places.sort_by_key(|p| to.tab.is_some() && p.tab != to.tab);
+    Some(places)
+}
+
+impl ComputerService {
+    /// Asks the pages that offer `<namespace>.undo` to take back `token`'s
+    /// change, one at a time, until one says it did.
+    ///
+    /// - Only the page that issued a token has it, so every other says no
+    ///   (refused: nothing happened) and the next is asked. Any other answer
+    ///   may mean it happened, so it is the last: never a second try.
+    /// - A change made in a tab is asked for only while a tab of that number
+    ///   is open: a page keeps its number for as long as it is open, so
+    ///   without it the page is gone.
+    /// - That tab (or, with none kept, the first page to offer the undo) is
+    ///   looked for until [`APP_UNDO_WAIT`].
+    /// - A page that wasn't asked at all is asked again with a new read,
+    ///   until then too: its ids changed since the read (`Gone`), or the
+    ///   helper refused before it sent anything (a busy app, a tab with
+    ///   another name by now). Only [`APP_REFUSED`] is the page's own no.
+    async fn app_undo(
+        &self,
+        helper: &dyn InputHelper,
+        to: &ScreenToken,
+        token: &str,
+    ) -> Result<(), UndoError> {
+        let pap = self.session_pap();
+        let until = tokio::time::Instant::now() + APP_UNDO_WAIT;
+        let mut asked = HashSet::new();
+        loop {
+            // A session may have started while this waited.
+            if self.session_active() {
+                return Err(UndoError::NotNow(APP_UNDO_BUSY.into()));
+            }
+            let read = PapRead {
+                since: None,
+                scope: PapScope::App(to.app.clone()),
+                keep: true,
+                shape: pap.shape(),
+            };
+            let update = helper
+                .pap_read(read)
+                .await
+                .map_err(|e| UndoError::Unavailable(format!("{APP_UNDO_CLOSED} ({e}).")))?;
+            let closed = || UndoError::Unavailable(format!("{APP_UNDO_CLOSED}."));
+            let m = look_mirror(&update).ok_or_else(closed)?;
+            let places = undo_places(&m, to).ok_or_else(closed)?;
+            let there = match &to.tab {
+                Some(_) => places.iter().any(|p| p.tab == to.tab),
+                None => !places.is_empty(),
+            };
+            let mut not_asked: Option<String> = None;
+            for p in places.iter().filter(|_| there) {
+                if asked.contains(&p.index) {
+                    continue;
+                }
+                let inv = PapInvoke {
+                    node: Some(p.node),
+                    action: undo_verb(&to.namespace),
+                    params: serde_json::json!({ "token": token }),
+                    change_id: Uuid::new_v4(),
+                    pap_seq: m.seq(),
+                    risk: p.risk,
+                    wait_for: None,
+                    timeout_ms: pap.invoke_timeout_ms,
+                };
+                let maybe = match helper.pap_invoke(inv).await {
+                    Ok(PapInvokeOutcome::Done { .. }) => return Ok(()),
+                    Ok(PapInvokeOutcome::Refused(w)) if w == APP_REFUSED => {
+                        asked.insert(p.index);
+                        continue;
+                    }
+                    Ok(PapInvokeOutcome::Refused(w)) => {
+                        not_asked.get_or_insert(w);
+                        continue;
+                    }
+                    Ok(PapInvokeOutcome::Gone) => {
+                        not_asked.get_or_insert_with(|| CHANGED.into());
+                        break;
+                    }
+                    Ok(PapInvokeOutcome::Failed(w) | PapInvokeOutcome::HandOver(w)) => w,
+                    // Input can't carry a token: it wasn't taken back.
+                    Ok(PapInvokeOutcome::FellBack(_)) => APP_UNDO_NO_ANSWER.into(),
+                    Ok(PapInvokeOutcome::Paused) => APP_UNDO_PAUSED.into(),
+                    Err(e) => e.to_string(),
+                };
+                return Err(cant_take_back(&maybe));
+            }
+            if there && not_asked.is_none() {
+                return Err(cant_take_back(&match to.tab {
+                    Some(_) => format!("{APP_REFUSED} {APP_UNDO_NOT_THERE}"),
+                    None => APP_REFUSED.into(),
+                }));
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err(match (not_asked, &to.tab) {
+                    (Some(why), _) => cant_take_back(&why),
+                    (None, Some(_)) => UndoError::Unavailable(APP_UNDO_TAB_CLOSED.into()),
+                    (None, None) => UndoError::Unavailable(APP_UNDO_NOT_OFFERED.into()),
+                });
+            }
+            tokio::time::sleep(APP_UNDO_POLL).await;
+        }
+    }
+}
+
+fn cant_take_back(why: &str) -> UndoError {
+    UndoError::Failed(format!("The app couldn't take it back: {why}"))
 }
 
 const APP_UNDO_NO_ANSWER: &str = "The app didn't answer.";
@@ -1167,7 +1690,7 @@ fn helper_failure(e: HelperError) -> Response {
 }
 
 /// A session's state in words for clients.
-fn view_of(session: &Session, estimate: &Option<String>) -> SessionView {
+fn view_of(session: &Session, estimate: &Option<String>, place: Where) -> SessionView {
     let (phase, text) = match session.state() {
         SessionState::Running => (SessionPhase::Running, session.report()),
         // A question is open: the bar and the pending list ask; the phase stays Running.
@@ -1186,7 +1709,7 @@ fn view_of(session: &Session, estimate: &Option<String>) -> SessionView {
         phase,
         text,
         step: session.step_count(),
-        place: Some(Where::Cloud),
+        place: Some(place),
         estimate: estimate.clone(),
     }
 }
@@ -1332,9 +1855,28 @@ impl InputHelper for Tee {
         let _call = self.call();
         self.note(self.inner.pap_read(req).await)
     }
+    async fn pap_read_lasting(
+        &self,
+        req: PapRead,
+        strings: pap_schema::StringTable,
+    ) -> Result<(PapUpdate, pap_schema::StringTable), HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_read_lasting(req, strings).await)
+    }
+    async fn pap_end(&self) -> Result<(), HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_end().await)
+    }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {
         let _call = self.call();
         self.note(self.inner.pap_config(c).await)
+    }
+    async fn pap_rights(
+        &self,
+        rights: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_rights(rights).await)
     }
     async fn pap_invoke(&self, inv: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
         let _call = self.call();
@@ -1343,5 +1885,17 @@ impl InputHelper for Tee {
     async fn pap_files(&self, q: PapFilesQuery) -> Result<PapFiles, HelperError> {
         let _call = self.call();
         self.note(self.inner.pap_files(q).await)
+    }
+    async fn pap_wait(
+        &self,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<pap_tree::WaitOutcome, HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_wait(cond, timeout).await)
+    }
+    async fn pap_teach(&self, marks: Vec<Mark>) -> Result<(), HelperError> {
+        let _call = self.call();
+        self.note(self.inner.pap_teach(marks).await)
     }
 }

@@ -6,6 +6,8 @@
 # Needs the prebuilt UI (desktop/docker/ui-run.sh npm run build).
 # - `play music` gives Done "Playing."; `free up space` gives "I can do that
 #   after you unlock."; neither shows a cloud tag.
+# - A timer can be set (the real pikko-ringer keeps it), without its name in
+#   the answer. The list of alarms, which has the names, waits for the unlock.
 # - The page shows the count sentence and none of a planted notification body.
 # - The lock's web process opens no TCP socket.
 # rig_wait takes its command in single quotes on purpose; it is eval'd later.
@@ -15,6 +17,8 @@ set -uo pipefail
 cd "$(dirname "$0")/../../.." || exit 2
 # shellcheck source=../rig/rig.sh
 . desktop/docker/rig/rig.sh
+# shellcheck source=../rig/ringer.sh
+. desktop/docker/rig/ringer.sh
 # shellcheck source=shell.sh
 . desktop/docker/session-tests/shell.sh
 # shellcheck source=lock.sh
@@ -24,6 +28,7 @@ trap rig_down EXIT
 PLANTED="TOPSECRET-notification-body-4417"
 
 lock_build || exit 1
+ringer_build || exit 1
 cargo build -q --manifest-path core/Cargo.toml -p agentd || exit 1
 AGENTD_BIN="$PWD/core/target/debug/agentd"
 lock_passphrase
@@ -37,7 +42,8 @@ gdbus call --session -d org.pikkoos.Shell -o /org/pikkoos/ShellLock1 \
   -m org.freedesktop.DBus.Mock.AddMethods org.pikkoos.ShellLock1 \
   "[('HeldCount', '', 'u', 'ret = 2'), ('HeldBody', '', 's', 'ret = \"$PLANTED\"')]" >/dev/null
 
-rig_spawn "$AGENTD_BIN" --fake-system >"$RIG_OUT/agentd.log" 2>&1
+ringer_start
+rig_spawn "$AGENTD_BIN" --fake-system --ringer >"$RIG_OUT/agentd.log" 2>&1
 rig_wait '[ -S "$RIG_RUNTIME/pikko/agentd.sock" ]' 30 || {
   cat "$RIG_OUT/agentd.log" >&2
   rig_assert_eq "no socket" "agentd's socket" "agentd starts"
@@ -72,7 +78,7 @@ if ! rig_wait 'dom_has "2 notifications are waiting."' 30; then
   rig_assert_eq "missing" "2 notifications are waiting." "the lock page shows the held count"
 fi
 rig_assert_eq "$(dom_has "$PLANTED" && echo yes || echo no)" no "the lock DOM holds no notification body"
-rig_assert_eq "$(dom_has "Locked: you can ask for music here" && echo yes || echo no)" yes "the status line is shown"
+rig_assert_eq "$(dom_has "Locked: you can ask for music, alarms and timers here." && echo yes || echo no)" yes "the status line is shown"
 
 # --- play music: allowed while locked
 lock_ask "play music"
@@ -89,6 +95,16 @@ lock_ask "free up space"
 rig_wait 'reply_is refused "I can do that after you unlock."' 30 ||
   { lock_state >&2; rig_assert_eq "other" "I can do that after you unlock." "free up space is refused while locked"; }
 rig_wait 'dom_has "I can do that after you unlock."' 10 || rig_assert_eq "not shown" "the refusal" "the page shows the refusal"
+
+# --- a timer: set, and its name stays with the ringer
+lock_ask "set a timer for 10 minutes for Biryani"
+rig_wait 'dom_has "10 minute timer. Ready at "' 30 ||
+  { lock_state >&2; rig_assert_eq "no timer" "10 minute timer. Ready at …" "a timer is set while locked"; }
+rig_assert_eq "$(ringer State | json '[(t["label"], t["name"]) for t in v["timers"]]')" "[('10 minute timer', 'Biryani')]" "the ringer has it"
+lock_ask "what alarms do I have"
+rig_wait 'reply_is refused "I can do that after you unlock."' 30 ||
+  { lock_state >&2; rig_assert_eq "other" "I can do that after you unlock." "nothing is listed while locked"; }
+rig_assert_eq "$(lock_json '"Biryani" in str(s)')" False "no name on the lock screen"
 
 # --- no cloud tag, no approval card, no notification body, never unlocked
 rig_assert_eq "$(dom_has "cloud" && echo yes || echo no)" no "an ask never shows a cloud tag"

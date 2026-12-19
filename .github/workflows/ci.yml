@@ -226,8 +226,8 @@ jobs:
           workspaces: desktop
       # The pure crates: the shell's logic, the apps' and the Office editors'
       # files (no GTK, WebKit or Wayland, so they build on macOS too).
-      - run: cargo test --manifest-path desktop/Cargo.toml --locked -p pikko-shell-core -p pikko-apps-core -p pikko-app-bridge -p pikko-office -p pikko-browser-core
-      - run: cargo clippy --manifest-path desktop/Cargo.toml --locked -p pikko-shell-core -p pikko-apps-core -p pikko-app-bridge -p pikko-office -p pikko-browser-core --all-targets -- -D warnings
+      - run: cargo test --manifest-path desktop/Cargo.toml --locked -p pikko-shell-core -p pikko-apps-core -p pikko-app-bridge -p pikko-office -p pikko-ringer -p pikko-signin-core -p pikko-browser-core
+      - run: cargo clippy --manifest-path desktop/Cargo.toml --locked -p pikko-shell-core -p pikko-apps-core -p pikko-app-bridge -p pikko-office -p pikko-ringer -p pikko-signin-core -p pikko-browser-core --all-targets -- -D warnings
       # Every workspace is rustfmt-clean (formatting only; once, on Linux).
       - if: matrix.os == 'ubuntu-24.04'
         run: for w in core desktop os; do cargo fmt --manifest-path "$w/Cargo.toml" --all --check; done
@@ -678,6 +678,9 @@ jobs:
       - run: desktop/docker/ui-run.sh npm run build:test
       # Every cc-test, on the test-hook build.
       - run: RIG_OUT=/src/test-artifacts/rig desktop/docker/rig-run.sh desktop/docker/cc-tests/run.sh
+      # The offline test with no network at all: the run above built it (and
+      # skipped it, having a network).
+      - run: RIG_NETWORK=none RIG_OUT=/src/test-artifacts/rig desktop/docker/rig-run.sh desktop/docker/cc-tests/run.sh pap_offline
       # What is kept for the next run: downloaded crates and compiled
       # dependencies, not the incremental state or this repository's own crates
       # (they are rebuilt from the changed source anyway).

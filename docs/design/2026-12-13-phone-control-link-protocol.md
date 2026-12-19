@@ -46,6 +46,9 @@ Phone to computer:
 - **Pairing message 3** (phone to computer, inside the Noise handshake) carries `{"v": 2, "name": "<name>", "approval_key": "<base64 of the 65-byte uncompressed P-256 point>"}`. The key is the phone's hardware approval key. If `v` is below 2, or the key is missing or is not a valid point, the computer stores nothing, sends `{"n":1,"refused":"Update the Plutos app"}` and ends the pairing.
 - **Answers** are `{"type": "approve" | "decline", "id": "<question uuid>", "sig": "<base64>"}`. `sig` is required (at most 200 characters). It is an ECDSA P-256 signature over SHA-256 of the UTF-8 text `plutos-answer:v2:<room hex>:<question uuid>:<approve|decline>`, DER-encoded then base64 (standard alphabet, padded). `<room hex>` is the phone's own room as lowercase hex and `<question uuid>` is hyphenated lowercase. The computer checks it against the phone's stored approval key before anything reaches agentd, and refuses with "That answer couldn't be checked. Try again." if it is missing or wrong. Each question is answered once, so a recorded answer cannot be replayed.
 - `req` has the same shape as agentd's `Request`, and **only these ten types are accepted**: `ask`, `do`, `stop`, `status`, `pending`, `approve`, `decline`, `history`, `subscribe`, `snapshot`.
+- **The link's own messages** (protocol 3) also travel as `req`, but the link keeps what they say and they never reach agentd. Any level may send them. With an `id` the answer is `{"n":k,"id":12,"ok":true}`; without one there is no answer.
+  - `{"type": "push_token", "platform": "apns" | "fcm", "token": "<opaque>"}`: the phone's push address, sent whenever it changes (the app fetches it at every launch). The token is checked the way the push service checks it, so a kept token can always be sent: Apple's are 64 to 200 hex digits (an even count), Google's 32 to 512 of `A-Z a-z 0-9 - _ :`; anything else is refused with "That notification address isn't one I can use." `"token": null` forgets it. It is kept in that phone's record in `link.state` (the secret store), never logged, and deleted with the phone (Remove, Remove all). See `2026-12-17-phone-notifications-design.md`.
+  - `{"type": "presence", "visible": true | false}`: the app came to the front or went to the back; sent then, and every 30 seconds while it is in front. Kept in memory only, to decide whether a push is needed. A missing or non-boolean `visible` is refused.
 
 Computer to phone:
 
@@ -58,7 +61,7 @@ Computer to phone:
 - `res` is agentd's `Response` in its own shape, passed on after the filtering in section 5.
 - `ev` is an event, sent only after the phone has sent `subscribe`.
 - `refused` is the link service's own refusal, a plain sentence, never an internal message.
-- Welcome message, sent right after any handshake: `{"n":1,"hello":{"protocol":2,"name":"<computer's name>","level":"view_and_approve"}}`.
+- Welcome message, sent right after any handshake: `{"n":1,"hello":{"protocol":3,"name":"<computer's name>","level":"view_and_approve","push":"on"}}`. `push` (protocol 3) says whether this computer sends notifications: `on`, `off` (the person turned them off) or `unavailable` (no push service is set up).
 - Sent once when the phone is removed, just before the connection closes: `{"n":k,"ev":{"type":"revoked"}}`.
 
 ## 4. The allow-list
@@ -81,8 +84,9 @@ Replies pass through a second filter: `done` text and `needs_approval` and `sess
 
 ## 5. Versioning
 
-- The link protocol has its own number, **2**, carried in the `hello` and in the pairing handshake. A phone that is newer than the computer sees a lower `protocol` in `hello` and must hide what it cannot use. Messages gain optional fields only; an unknown field is ignored; an unknown `type` is refused, never guessed at.
+- The link protocol has its own number, **3**, carried in the `hello` and in the pairing handshake. A phone that is newer than the computer sees a lower `protocol` in `hello` and must hide what it cannot use. Messages gain optional fields only; an unknown field is ignored; an unknown `type` is refused, never guessed at.
 - Version 2 (over 1): pairing message 3 carries `approval_key`, and every `approve` and `decline` carries `sig` (section 3). A computer at 2 refuses to pair a phone that speaks 1.
+- Version 3 (over 2), additive only: the `push_token` and `presence` messages and `hello.push` (section 3). A phone at 2 pairs and works as before (pairing message 3 with `v` 2 or 3 is accepted); it simply gets no notifications.
 - agentd's own `PROTOCOL_VERSION` is separate. This work moves it from 3 to 4: new, optional, additive things only (`progress`, `question` and `question_closed` events, the `snapshot` request and reply, and `by` on History items). An agentd at 3 or less answers a `snapshot` request with `Error` (unknown type), which the link passes on as "not supported on this computer".
 
 ## 6. Time and size limits at a glance

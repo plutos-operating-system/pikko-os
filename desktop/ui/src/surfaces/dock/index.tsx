@@ -1,6 +1,6 @@
 // The dock, on the main screen: the ask bar (with suggestion chips while it
 // is empty), the microphone, pinned apps, running apps and All apps (which
-// opens the command bar), and above it the
+// slides the apps in from the side: the Apps grid's side panel), and above it the
 // assistant's card: Working, Done (with Undo), Needs your OK (agentd's exact
 // lists, its approve label and Not now), Refused, an error (Try again), or
 // the assistant being off (Start it) or in safe mode (Check my settings).
@@ -623,6 +623,19 @@ function Dock() {
     fromCard(key, call({ call: "agent_approve", args: { id } }), true);
   };
 
+  // "Always" on a card that offers it (an app's first-use question): one
+  // answer per id, as Approve.
+  const approveAlways = (key: number, id: string) => {
+    if (isBusy(key)) return;
+    if (sent.current.has(id)) {
+      setNote({ key, text: ALREADY_ANSWERED });
+      return;
+    }
+    sent.current.add(id);
+    setBusyNow({ key, what: "approve" });
+    fromCard(key, call({ call: "agent_approve_always", args: { id } }), true);
+  };
+
   const notNow = (key: number, id: string) => {
     if (isBusy(key)) return;
     decline(id);
@@ -657,10 +670,11 @@ function Dock() {
     }, START_MS);
   };
 
-  /** All apps: the Apps grid opens (and takes the keyboard). */
+  /** All apps: the apps slide in from the side (the Apps grid's side panel,
+   * whose own All apps opens the whole grid), and take the keyboard. */
   const openAppsGrid = () => {
     release();
-    call({ call: "shell_open", args: { target: "apps_grid" } }).catch((e: unknown) => say(message(e)));
+    call({ call: "shell_open", args: { target: "apps_side" } }).catch((e: unknown) => say(message(e)));
   };
 
   /** Overview: the spaces and "Go back in time" open (and take the keyboard). */
@@ -807,6 +821,7 @@ function Dock() {
               act={act}
               on={{
                 approve,
+                approveAlways,
                 notNow,
                 undo,
                 close,
@@ -928,6 +943,7 @@ function Dock() {
 
 type Handlers = {
   approve(key: number, id: string): void;
+  approveAlways(key: number, id: string): void;
   notNow(key: number, id: string): void;
   undo(key: number, changeId: string): void;
   close(key: number): void;
@@ -1036,7 +1052,8 @@ function CardView({ card, cardKey, armed, busy, note, headingRef, canRetry, aske
         </>,
         <>
           {btn(card.approve_label, () => on.approve(k, card.id), { primary: true, working: answering })}
-          {btn("Not now", () => on.notNow(k, card.id), { working: answering })}
+          {card.always_label && btn(card.always_label, () => on.approveAlways(k, card.id), { working: answering })}
+          {btn(card.decline_label ?? "Not now", () => on.notNow(k, card.id), { working: answering })}
         </>,
         card.place,
       );

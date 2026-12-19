@@ -200,7 +200,15 @@ async fn locked_allows_play_music() {
     }
     assert_eq!(
         LOCKED_SAFE_TOOLS,
-        ["media.play", "media.pause", "media.next"]
+        [
+            "media.play",
+            "media.pause",
+            "media.next",
+            "clock.set",
+            "clock.stop",
+            "clock.snooze",
+            "clock.turn_off"
+        ]
     );
 }
 
@@ -363,6 +371,7 @@ fn allowed_while_locked(req: &Request) -> bool {
         // Only the safe music tools; see the tests above.
         Request::Ask { .. } => false,
         Request::Approve { .. }
+        | Request::ApproveAlways { .. }
         | Request::Decline { .. }
         | Request::Undo { .. }
         | Request::History
@@ -387,6 +396,7 @@ fn allowed_while_locked(req: &Request) -> bool {
         | Request::Pending
         | Request::Snapshot
         | Request::PapDump { .. }
+        | Request::PapStopReading { .. }
         | Request::QuestionDetails { .. }
         | Request::OnBehalf { .. }
         | Request::JobCreate { .. }
@@ -406,6 +416,7 @@ fn every_request() -> Vec<Request> {
     vec![
         ask("why is my laptop slow"),
         Request::Approve { id: Uuid::new_v4() },
+        Request::ApproveAlways { id: Uuid::new_v4() },
         Request::Decline { id: Uuid::new_v4() },
         Request::Undo { change_id: None },
         Request::Undo {
@@ -474,11 +485,15 @@ fn every_request() -> Vec<Request> {
         Request::StopAll,
         Request::Snapshot,
         Request::PapDump { window: None },
+        Request::PapStopReading {
+            app_id: "org.example.Mail".into(),
+        },
         Request::QuestionDetails { id: Uuid::new_v4() },
         Request::OnBehalf {
             from: "Pixel 8".into(),
             // Wrapped, the request is judged as itself.
             request: Box::new(Request::History),
+            phone: None,
         },
     ]
 }

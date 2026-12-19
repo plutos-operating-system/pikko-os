@@ -1,0 +1,452 @@
+/* The side panel (board LaunchSide, section "App list") and its app card (the
+   card under each "with a preview" board). The surface covers its screen's
+   free area, between the menu bar and the dock; the panel sits 16 px in from
+   the left and 16 px under the menu bar, over the windows, and the rest of
+   the screen is a click catcher with nothing laid over it: no tint.
+
+   As drawn: a white panel 246 px wide (padding 16 px 12 px), the window
+   border (#D9DEE8), 18 px corners and the drawing's shadow; a 40 px "Find an
+   app" pill on --soft-fill; quiet group labels; 42 px rows with 10 px
+   corners, a 28 px icon and the name in ink, --chosen-fill on the row
+   pointed at or with the keyboard; at the foot, above a hairline, "All apps"
+   in --brand and "Get more" quiet, both 600. The card: white, the same edge,
+   corners and shadow, a 56 px icon, the name, one quiet line, the "In the
+   dock" switch (off in the switch grey Settings draws) and a --brand Open
+   with white text.
+
+   When the panel is taller than the free area (every group on a small
+   screen) its list scrolls; the pill and the foot stay.
+
+   Text sizes are the scale's steps (tokens.css): the board's 22 px name is
+   --fs-title (20 px), its 15 px rows, line and pill --fs-body (14 px), its
+   12.5 px labels and 13.5 px Open --fs-footnote (13 px). */
+
+.side-page {
+  /* The edge of anything that lies over a window, as drawn: no token. */
+  --side-edge: #D9DEE8;
+  /* A switch that is off, as Settings draws it (3.2:1 on white). */
+  --switch-off: #8A91A0;
+  --switch-knob-off: var(--page);
+  --switch-edge: transparent;
+  --side-lift: 0 24px 60px rgba(9, 20, 55, 0.32);
+  --focus-ring: 2px solid var(--brand);
+  position: fixed;
+  inset: 0;
+  color: var(--ink);
+}
+/* High contrast: ink edges; an off switch is an ink outline with an ink
+   knob (as in Settings); the row pointed at keeps its fill and gets an ink
+   edge too. */
+[data-hc] .side-page {
+  --side-edge: var(--ink);
+  --switch-off: var(--page);
+  --switch-knob-off: var(--ink);
+  --switch-edge: var(--ink);
+}
+
+.side-catcher {
+  position: fixed;
+  inset: 0;
+  background: transparent;
+}
+
+.side {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 246px;
+  max-height: calc(100% - 32px);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 12px;
+  border: 1px solid var(--side-edge);
+  border-radius: 18px;
+  background: var(--page);
+  color: var(--ink);
+  box-shadow: var(--side-lift);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+  transform-origin: 0 0;
+}
+/* Slides in from its top left corner, and goes the way it came. */
+[data-motion="enter"] .side {
+  animation: var(--anim-panel-in);
+}
+[data-motion="exit"] .side {
+  animation: var(--anim-panel-out);
+}
+
+/* ------------------------------------------------------------- the pill */
+
+.side-find {
+  flex: none;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 0 14px;
+  border-radius: 20px;
+  background: var(--soft-fill);
+  color: var(--quiet);
+}
+[data-hc] .side-find {
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.side-find:focus-within {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+.side-glyph {
+  flex: none;
+  display: block;
+}
+.side-field {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  caret-color: var(--brand);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+}
+.side-field::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+/* The pill shows its own ring, around the whole pill. */
+.side-field:focus-visible {
+  outline: none;
+}
+
+/* ------------------------------------------------------ groups and rows */
+
+.side-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  /* Room for a row's focus ring inside the scroller. */
+  margin: -2px;
+  padding: 2px;
+}
+.side-label {
+  margin: 0;
+  padding: 12px 12px 4px;
+  font-family: var(--font-ui);
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+  color: var(--quiet);
+}
+.side-group:first-child .side-label {
+  padding-top: 0;
+}
+.side-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.side-row {
+  width: 100%;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+  cursor: pointer;
+}
+.side-row:hover,
+.side-row.chosen {
+  background: var(--chosen-fill);
+}
+[data-hc] .side-row:hover,
+[data-hc] .side-row.chosen {
+  box-shadow: inset 0 0 0 1px var(--ink);
+}
+.side-row:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+.side-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.side-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  unicode-bidi: plaintext;
+}
+
+/* An app without a drawn icon: its letter on a tile the shape of the drawn
+   ones (18 of 64 corners): white on --brand, or ink on --soft-fill with a
+   hairline, so a tile never melts into the white panel. */
+:is(.side-icon, .card-icon):not(.art) {
+  box-sizing: border-box;
+  border-radius: 28%;
+  font-family: var(--font-ui);
+  font-weight: var(--fw-semibold);
+}
+.side-icon:not(.art) {
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+}
+:is(.side-icon, .card-icon):is(.sky, .coral) {
+  background: var(--brand);
+  color: var(--page);
+}
+:is(.side-icon, .card-icon):is(.peach, .mist) {
+  background: var(--soft-fill);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+
+/* The line that says how many were found (and what Return opens). */
+.side-count {
+  margin: 0;
+  padding: 0 12px;
+  color: var(--quiet);
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+}
+.side-count:not(:empty) {
+  padding-top: 10px;
+}
+
+.side-notice {
+  margin: 0;
+  padding: 0 12px;
+  font-size: var(--fs-footnote);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+}
+.side-notice:not(:empty) {
+  padding-top: 10px;
+}
+
+/* ------------------------------------------------------------- the foot */
+
+.side-foot {
+  flex: none;
+  display: flex;
+  justify-content: space-between;
+  margin: 12px 12px 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.side-all,
+.side-more {
+  /* The board's links are words alone; the press area reaches 24 px. */
+  min-height: 24px;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+  cursor: pointer;
+}
+.side-all {
+  color: var(--brand);
+}
+.side-more {
+  color: var(--quiet);
+}
+:is(.side-all, .side-more):hover {
+  text-decoration: underline;
+}
+
+/* ------------------------------------------------------------- the card */
+
+.side-card {
+  position: absolute;
+  /* 12 px from the panel's outer edge (its padding box ends 1 px inside). */
+  left: calc(100% + 13px);
+  width: min(600px, calc(100vw - 16px - 246px - 12px - 16px));
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 20px 24px;
+  border: 1px solid var(--side-edge);
+  border-radius: 18px;
+  background: var(--page);
+  color: var(--ink);
+  box-shadow: var(--side-lift);
+  animation: var(--anim-pop-in);
+}
+.card-icon {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.card-icon:not(.art) {
+  font-size: var(--fs-large-title);
+  line-height: var(--lh-large-title);
+  letter-spacing: var(--ls-large-title);
+}
+.card-words {
+  flex: 1;
+  min-width: 0;
+}
+.card-name {
+  margin: 0;
+  font-family: var(--font-heading);
+  font-size: var(--fs-title);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-title);
+  letter-spacing: var(--ls-title);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+.card-line {
+  margin: 0;
+  color: var(--quiet);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+}
+
+/* "In the dock": the words, quiet, and a 40 by 24 switch, --brand when on. */
+.card-dock {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--quiet);
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-body);
+  letter-spacing: var(--ls-body);
+  cursor: pointer;
+}
+.card-dock:hover {
+  background: var(--soft-fill);
+}
+.card-track {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  border-radius: 12px;
+  background: var(--switch-off);
+  box-shadow: inset 0 0 0 1px var(--switch-edge);
+}
+.card-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--switch-knob-off);
+  transition: transform var(--dur-fast) var(--ease-standard);
+}
+.card-dock[aria-checked="true"] .card-track {
+  background: var(--brand);
+  box-shadow: none;
+}
+.card-dock[aria-checked="true"] .card-knob {
+  background: var(--page);
+  transform: translateX(16px);
+}
+
+.card-open {
+  flex: none;
+  height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--brand);
+  color: var(--page);
+  white-space: nowrap;
+  font-family: var(--font-ui);
+  font-size: var(--fs-footnote);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-footnote);
+  letter-spacing: var(--ls-footnote);
+  cursor: pointer;
+}
+.card-open:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Forced colours: the system's own colours, edges where the panel and card
+   end, the row pointed at outlined, and the switch as in Settings. */
+@media (forced-colors: active) {
+  .side,
+  .side-card {
+    border-color: CanvasText;
+  }
+  .side-row:hover,
+  .side-row.chosen {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+  .card-dock {
+    forced-color-adjust: none;
+    color: CanvasText;
+    background: Canvas;
+  }
+  .card-track {
+    background: Canvas;
+    box-shadow: inset 0 0 0 1px CanvasText;
+  }
+  .card-knob {
+    background: CanvasText;
+  }
+  .card-dock[aria-checked="true"] .card-track {
+    background: Highlight;
+    box-shadow: none;
+  }
+  .card-dock[aria-checked="true"] .card-knob {
+    background: HighlightText;
+  }
+  .card-open {
+    border: 1px solid ButtonText;
+  }
+}

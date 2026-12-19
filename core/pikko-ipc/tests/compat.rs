@@ -282,6 +282,7 @@ fn status_round_trips() {
         cloud_in_use: true,
         features: vec!["suggest".into(), "file_results".into()],
         cap_usd_per_month: None,
+        screen_session: false,
     });
     let back: Response = serde_json::from_str(&json(&s)).unwrap();
     assert_eq!(back, s);
@@ -743,6 +744,39 @@ fn file_results_round_trips() {
 }
 
 #[test]
+fn clock_rows_round_trip_and_leave_out_a_missing_name() {
+    let row = ClockRow {
+        id: 3,
+        kind: ClockKind::Alarm,
+        title: "7:00".into(),
+        when: "Weekdays".into(),
+        on: true,
+        name: None,
+    };
+    let r = Response::ClockRows {
+        message: "Next alarm in 9 hours 12 minutes.".into(),
+        rows: vec![row.clone()],
+        place: Some(Where::Device),
+    };
+    assert_eq!(
+        json(&r),
+        r#"{"type":"clock_rows","data":{"message":"Next alarm in 9 hours 12 minutes.","rows":[{"id":3,"kind":"alarm","title":"7:00","when":"Weekdays","on":true}],"where":"device"}}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&json(&r)).unwrap(), r);
+    let named = ClockRow {
+        kind: ClockKind::Timer,
+        name: Some("Rice".into()),
+        ..row
+    };
+    assert!(json(&named).ends_with(r#""on":true,"name":"Rice"}"#));
+    assert!(json(&named).contains(r#""kind":"timer""#));
+    assert_eq!(
+        serde_json::from_str::<ClockRow>(&json(&named)).unwrap(),
+        named
+    );
+}
+
+#[test]
 fn features_list_left_out_when_empty() {
     let s = StatusInfo {
         protocol: PROTOCOL_VERSION,
@@ -754,6 +788,7 @@ fn features_list_left_out_when_empty() {
         cloud_in_use: false,
         features: vec![],
         cap_usd_per_month: None,
+        screen_session: false,
     };
     assert!(!json(&s).contains("features"), "{}", json(&s));
     let with = StatusInfo {
@@ -766,10 +801,10 @@ fn features_list_left_out_when_empty() {
 }
 
 /// The version is bumped when the protocol gains something a client may want
-/// to detect (5: `pap_dump`). A stray bump shows up here.
+/// to detect (6: `approve_always` and `pap_grant`). A stray bump shows up here.
 #[test]
 fn protocol_version_is_the_one_this_branch_set() {
-    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(PROTOCOL_VERSION, 6);
 }
 
 // ------------------------------------------------------------ protocol 3
@@ -1168,20 +1203,34 @@ fn every_old_line_is_still_byte_identical_with_agent_mode_in_the_protocol() {
 #[test]
 fn v4_requests_round_trip_and_defaults_stay_out() {
     assert_eq!(json(&Request::Snapshot), r#"{"type":"snapshot"}"#);
-    let wrapped = Request::OnBehalf {
-        from: "Pixel 8".into(),
-        request: Box::new(Request::Ask {
+    let hi = || {
+        Box::new(Request::Ask {
             text: "hi".into(),
             stream: false,
             accept: vec![],
-        }),
+        })
+    };
+    let wrapped = Request::OnBehalf {
+        from: "Pixel 8".into(),
+        request: hi(),
+        phone: None,
     };
     assert_eq!(
         json(&wrapped),
         r#"{"type":"on_behalf","from":"Pixel 8","request":{"type":"ask","text":"hi"}}"#
     );
+    // A newer link also says which phone it is. An older agentd doesn't read it.
+    let with_id = Request::OnBehalf {
+        from: "Pixel 8".into(),
+        request: hi(),
+        phone: Some("0a1b2c3d4e5f6071".into()),
+    };
+    assert_eq!(
+        json(&with_id),
+        r#"{"type":"on_behalf","from":"Pixel 8","request":{"type":"ask","text":"hi"},"phone":"0a1b2c3d4e5f6071"}"#
+    );
     let q = Request::QuestionDetails { id: Uuid::new_v4() };
-    for r in [Request::Snapshot, q, wrapped] {
+    for r in [Request::Snapshot, q, wrapped, with_id] {
         assert_eq!(serde_json::from_str::<Request>(&json(&r)).unwrap(), r);
     }
 }
@@ -1301,7 +1350,6 @@ fn stop_all_round_trips_and_an_old_agentd_rejects_it() {
 
 #[test]
 fn protocol_is_5_and_old_lines_are_byte_identical() {
-    assert_eq!(PROTOCOL_VERSION, 5);
     // Every request and reply from before protocol 5 serialises as it did.
     for (value, line) in [
         (json(&Request::Status), r#"{"type":"status"}"#),
@@ -1361,4 +1409,111 @@ fn pap_dump_round_trips() {
     assert!(
         serde_json::from_str::<v030::Request>(&json(&Request::PapDump { window: None })).is_err()
     );
+}
+
+// ------------------------------------------------------------ protocol 6
+
+#[test]
+fn approve_always_and_pap_grant_round_trip_and_old_lines_stay() {
+    assert_eq!(PROTOCOL_VERSION, 6);
+    let id = Uuid::nil();
+    // The old answers are byte-identical.
+    assert_eq!(
+        json(&Request::Approve { id }),
+        r#"{"type":"approve","id":"00000000-0000-0000-0000-000000000000"}"#
+    );
+    let always = Request::ApproveAlways { id };
+    assert_eq!(
+        json(&always),
+        r#"{"type":"approve_always","id":"00000000-0000-0000-0000-000000000000"}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<Request>(&json(&always)).unwrap(),
+        always
+    );
+    // An older agentd doesn't know it, so it answers Error and nothing is kept.
+    assert!(serde_json::from_str::<v030::Request>(&json(&always)).is_err());
+    let grant = Response::PapGrant {
+        app_id: "org.example.Mail".into(),
+        rights: 23,
+        until: GrantUntil::Always,
+    };
+    assert_eq!(
+        json(&grant),
+        r#"{"type":"pap_grant","data":{"app_id":"org.example.Mail","rights":23,"until":"always"}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<Response>(&json(&grant)).unwrap(),
+        grant
+    );
+    let session = Response::PapGrant {
+        app_id: "org.example.Mail".into(),
+        rights: 23,
+        until: GrantUntil::Session,
+    };
+    assert!(json(&session).contains(r#""until":"session""#));
+}
+
+#[test]
+fn pap_ask_round_trips() {
+    let ask = Response::PapAsk {
+        id: Uuid::nil(),
+        always_label: "Always".into(),
+        decline_label: "No".into(),
+    };
+    assert_eq!(
+        json(&ask),
+        r#"{"type":"pap_ask","data":{"id":"00000000-0000-0000-0000-000000000000","always_label":"Always","decline_label":"No"}}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&json(&ask)).unwrap(), ask);
+    // An older client doesn't know it, and shows the question as before.
+    assert!(serde_json::from_str::<v030::Response>(&json(&ask)).is_err());
+}
+
+/// The looking dot (Task 25): what a session reads, and "Stop reading".
+#[test]
+fn pap_reading_and_stop_reading_round_trip() {
+    let reading = Response::PapReading {
+        apps: vec![PapReadingApp {
+            app_id: "org.example.Mail".into(),
+            name: "Mail".into(),
+        }],
+    };
+    assert_eq!(
+        json(&reading),
+        r#"{"type":"pap_reading","data":{"apps":[{"app_id":"org.example.Mail","name":"Mail"}]}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<Response>(&json(&reading)).unwrap(),
+        reading
+    );
+    let none = Response::PapReading { apps: vec![] };
+    assert_eq!(json(&none), r#"{"type":"pap_reading","data":{"apps":[]}}"#);
+    // An older client doesn't know it, and shows nothing.
+    assert!(serde_json::from_str::<v030::Response>(&json(&reading)).is_err());
+
+    let stop = Request::PapStopReading {
+        app_id: "org.example.Mail".into(),
+    };
+    assert_eq!(
+        json(&stop),
+        r#"{"type":"pap_stop_reading","app_id":"org.example.Mail"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&json(&stop)).unwrap(), stop);
+    // An older agentd answers Error: nothing is read differently.
+    assert!(serde_json::from_str::<v030::Request>(&json(&stop)).is_err());
+}
+
+/// A client that connects mid-session learns it from the status (Task 25);
+/// left out when false, so an old status line stays as it was.
+#[test]
+fn status_says_a_screen_session_runs() {
+    let mut s: StatusInfo = serde_json::from_str(
+        r#"{"protocol":6,"version":"0.4.1","device_only":false,"cloud_configured":false,"safe_mode":null,"locked":false}"#,
+    )
+    .unwrap();
+    assert!(!s.screen_session);
+    assert!(!json(&s).contains("screen_session"));
+    s.screen_session = true;
+    assert!(json(&s).contains(r#""screen_session":true"#));
 }

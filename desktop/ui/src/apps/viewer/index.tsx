@@ -1,4 +1,5 @@
-// The Viewer (board: AppViewer): a read-only look at one file as text.
+// The Viewer (board: AppViewer; white, as drawn in PvViewer): a read-only
+// look at one file as text, a white page on a grey desk.
 //
 // The file came to the host as a launch argument; the page never names a path
 // and has no call that takes one. `viewer_info` says what the window's file is
@@ -12,7 +13,8 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ViewerChunk } from "../../gen/apps/ViewerChunk";
 import type { ViewerInfoReply } from "../../gen/apps/ViewerInfoReply";
-import { appCall, onAppMenu } from "../../lib/appbridge";
+import { followContrast } from "../../lib/a11y";
+import { appCall, onAppMenu, onHostEvent } from "../../lib/appbridge";
 import { type AppApi, startApp } from "../_shell";
 import "./viewer.css";
 
@@ -31,6 +33,17 @@ const words = (e: unknown): string => (e instanceof Error ? e.message : String(e
 
 function report(what: string, e: unknown): void {
   console.log(`viewer: ${what} failed: ${words(e)}`);
+}
+
+/** Files read as prose: drawn in the interface font, as the board draws a page
+ * of text (PvViewer). Code, data and everything else keep the code font, where
+ * columns and indents line up. */
+const PROSE = new Set(["txt", "text", "md", "markdown"]);
+
+/** Whether a file's name says it is prose: its last extension, any case. */
+export function isProse(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && PROSE.has(name.slice(dot + 1).toLowerCase());
 }
 
 /** The window title: the name and the encoding, at most 120 characters. */
@@ -105,6 +118,7 @@ function Viewer({ app }: { app: AppApi }) {
   const [lossy, setLossy] = useState(false);
   const [more, setMore] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null });
   const [zoom, setZoom] = useState(() => restoredZoom(app.restored));
+  const [prose, setProse] = useState(false);
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState("");
   const [at, setAt] = useState(0);
@@ -121,6 +135,7 @@ function Viewer({ app }: { app: AppApi }) {
       (r) => {
         const info = r as ViewerInfoReply;
         app.setTitle(titleFor(info));
+        setProse(isProse(info.name));
         if (info.binary) {
           if (live) setPhase({ kind: "binary" });
           return;
@@ -303,7 +318,7 @@ function Viewer({ app }: { app: AppApi }) {
             {EMPTY}
           </p>
         ) : (
-          <pre class="text" ref={pre} data-part="text">
+          <pre class="text" ref={pre} data-part="text" data-kind={prose ? "prose" : "code"}>
             {text}
           </pre>
         )}
@@ -330,4 +345,12 @@ function Viewer({ app }: { app: AppApi }) {
   );
 }
 
-startApp((app) => <Viewer app={app} />);
+// High contrast (hc.css) when the system asks for it, or when the host says
+// {"event":"contrast","data":{"high":true}}, as Clock does: the white page's
+// lines turn ink and its quiet words deepen.
+const contrast = followContrast();
+onHostEvent((e) => {
+  const event = e as { event?: unknown; data?: { high?: unknown } } | null;
+  if (event?.event === "contrast") contrast(event.data?.high === true);
+});
+startApp((app) => <Viewer app={app} />, { look: "light" });

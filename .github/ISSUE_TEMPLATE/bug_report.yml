@@ -1,0 +1,49 @@
+name: Something isn't working
+description: Plutos did something wrong, crashed, or didn't do what you asked.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. If this is a security problem, please don't file it here. [SECURITY.md](https://github.com/plutos-operating-system/plutos-os/blob/main/SECURITY.md) says how to report it privately.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+      placeholder: I asked "free up space" and it said it couldn't find my Downloads folder, but the folder is there.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen again
+      placeholder: |
+        1. Open the home screen
+        2. Ask "..."
+        3. Press Yes
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `pikko updates status`.
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where are you running it?
+      options:
+        - Ubuntu 26.04
+        - The Plutos disk image
+        - The Mac app
+        - A virtual machine
+        - Somewhere else (say below)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: If the assistant is involved, `journalctl --user -u pikko-agentd -n 200` usually shows why. Remove anything private first.
+      render: text

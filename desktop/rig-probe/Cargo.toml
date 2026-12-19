@@ -1,6 +1,6 @@
 [package]
 name = "rig-probe"
-description = "Test-rig probes: a layer-shell WebKit view that echoes typed text, and rig-click (a virtual pointer). Never packaged."
+description = "Test-rig probes: a layer-shell WebKit view that echoes typed text, and rig-click and rig-pointer (a virtual pointer). Never packaged."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,6 @@ publish = false
 gtk4 = { version = "0.11", features = ["v4_18"] }
 gtk4-layer-shell = "0.9"
 webkit6 = "0.6"
-# rig-click: a virtual pointer (zwlr_virtual_pointer_v1) for session tests.
+# rig-click, rig-pointer: a virtual pointer (zwlr_virtual_pointer_v1) for session tests.
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

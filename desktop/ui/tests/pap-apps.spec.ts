@@ -1,4 +1,4 @@
-// The PAP side of Notes, Files, the Calculator and Settings (Task 14): stable
+// The PAP side of Notes, Files, the Calculator, Clock and Settings (Task 14): stable
 // keys on their main controls and the app verbs the agent calls by name
 // (notes.*, files.*, calc.evaluate), run through the host's `pap_invoke`
 // events and answered with `pap_result` calls. Settings publishes keys on
@@ -6,6 +6,7 @@
 // set_pref tiers, never through the tree. The host is
 // src/lib/mock-appbridge.ts (notes, a small folder tree, the calculator).
 import { expect, test, type Page } from "@playwright/test";
+import { clockWith } from "./clock-view";
 import { appCalls, emitApp, mountApp, type MockFs, type MockNote } from "./harness";
 import type { ActionDescriptorJson, PapPageFrame, PapPageNode, PapPageResult } from "../src/lib/pap/types";
 import { FIRST_APP_VERB, STANDARD_VERBS } from "../src/lib/pap/types";
@@ -702,4 +703,63 @@ test("settings_ai_switches_are_keyed_and_the_agent_cannot_raise_its_rights", asy
   expect(await invoke(page, STANDARD_VERBS.focus, {}, screen.id)).toMatchObject({ status: "refused" });
   await expect(page.getByRole("switch", { name: /see my screen and use apps/ })).not.toBeChecked();
   expect((await appCalls(page)).filter((c) => c.call === "prefs_set" || c.call.startsWith("ai_set") || c.call === "phone_set_on")).toEqual([]);
+});
+
+// ---- Clock ------------------------------------------------------------------
+
+test("clock_sets_an_alarm_starts_a_timer_and_switches_one", async ({ page }) => {
+  await mountApp(page, "clock", { clock: clockWith(), replies: ON });
+  const keys = await waitKeys(page, ["clock.alarm.4", "clock.switch.4", "clock.timer.5.pause", "clock.new_alarm", "clock.line"]);
+  expect(keys.get("clock.switch.4")!.name).toBe("17:00 Water the plants");
+  const line = page.getByPlaceholder("Wake me at 8 tomorrow");
+  await line.fill("10 min");
+
+  expect(await call(page, "clock.set_alarm", { time: "6:15 pm", days: "mon, thu", name: "Gym" })).toMatchObject({ status: "done" });
+  await expect(page.getByRole("button", { name: "18:15 Gym Monday and Thursday" })).toBeVisible();
+  expect(await call(page, "clock.start_timer", { minutes: 1.5, name: "Tea" })).toMatchObject({ status: "done" });
+  // The person can take back what was done last, and goes on typing meanwhile.
+  await expect(page.getByRole("listitem").filter({ hasText: "Tea" }).getByRole("button", { name: "Undo" })).toBeVisible();
+  expect(await call(page, "clock.switch_alarm", { alarm: 4, on: true })).toMatchObject({ status: "done" });
+  await expect(page.getByRole("switch", { name: "17:00 Water the plants" })).toBeChecked();
+  await expect(line).toBeFocused();
+  await expect(line).toHaveValue("10 min");
+  const made = (await appCalls(page)).filter((c) => /^clock_(set|start|switch)/.test(c.call));
+  expect(made).toEqual([
+    { call: "clock_set_alarm", args: { id: null, hour: 18, minute: 15, days: 0b000_1001, name: "Gym", on: true } },
+    { call: "clock_start_timer", args: { seconds: 90, name: "Tea" } },
+    { call: "clock_switch_alarm", args: { id: 4, on: true } },
+  ]);
+
+  const d = await descriptors(page);
+  for (const id of ["clock.set_alarm", "clock.start_timer", "clock.switch_alarm"]) {
+    expect(d.get(id)).toMatchObject({ risk: "change", undo: "none" });
+  }
+  const no = { status: "refused" };
+  expect(await call(page, "clock.set_alarm", { time: "soon", days: "once", name: "" })).toMatchObject(no);
+  expect(await call(page, "clock.set_alarm", { time: "7:00", days: "someday", name: "" })).toMatchObject(no);
+  expect(await call(page, "clock.start_timer", { minutes: 0, name: "" })).toMatchObject(no);
+  expect(await call(page, "clock.start_timer", { minutes: 1441, name: "" })).toMatchObject(no);
+  expect(await call(page, "clock.switch_alarm", { alarm: 77, on: true })).toMatchObject(no);
+});
+
+test("clock_never_lets_the_assistant_delete_an_alarm", async ({ page }) => {
+  await mountApp(page, "clock", { clock: clockWith(), replies: ON });
+  await page.getByRole("button", { name: "8:30 Yoga Saturday and Sunday" }).click();
+  const n = (await waitKeys(page, ["clock.alarm.delete"])).get("clock.alarm.delete")!;
+  expect(n.actions ?? []).not.toContain(STANDARD_VERBS.press);
+  expect(await invoke(page, STANDARD_VERBS.press, {}, n.id)).toMatchObject({ status: "refused" });
+  expect((await appCalls(page)).filter((c) => c.call === "clock_delete_alarm")).toEqual([]);
+  await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+});
+
+test("clock_tells_no_names_that_its_page_does_not_show", async ({ page }) => {
+  const state = JSON.stringify({ shape: 1, page: 1, line: "", box: null, city: "" });
+  await mountApp(page, "clock", { clock: clockWith(), replies: { ...ON, app_ready: { state, launch: null } } });
+  await waitKeys(page, ["clock.stopwatch.start", "clock.stopwatch.lap"]);
+  expect(await call(page, "clock.switch_alarm", { alarm: 1, on: false })).toMatchObject({ status: "done" });
+  expect(await call(page, "clock.switch_alarm", { alarm: 77, on: false })).toMatchObject({ status: "refused" });
+  // The page stays where the person has it.
+  await expect(page.getByRole("heading", { name: "Stopwatch" })).toHaveCount(1);
+  const sent = JSON.stringify((await appCalls(page)).filter((c) => c.call.startsWith("pap_")));
+  for (const name of ["Wake up", "Yoga", "Call the bank", "Water the plants", "Rice", "London"]) expect(sent).not.toContain(name);
 });

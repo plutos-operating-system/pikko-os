@@ -3,6 +3,7 @@
 pub mod apps_install;
 pub mod apps_made;
 pub mod audio;
+pub mod clock;
 pub mod display;
 pub mod docs;
 pub mod files;

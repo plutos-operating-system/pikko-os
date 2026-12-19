@@ -99,7 +99,19 @@ pub async fn launch(desktop_id: &str) -> Result<(), LaunchError> {
     let app = shown()
         .find(|a| a.id().is_some_and(|id| id == desktop_id))
         .ok_or(LaunchError::NotListed)?;
-    start(&app, desktop_id, &[], None).await
+    start(&app, desktop_id, &[], Entry::Itself).await
+}
+
+const CLOCK_APP: &str = "org.pikkoos.Clock.desktop";
+
+/// Opens Clock, and in it the alarm with this number (`pikko-app clock
+/// --alarm 3`). Nothing but a number is ever added to an entry's words.
+pub async fn open_clock(alarm: Option<u32>) -> Result<(), LaunchError> {
+    let app = shown()
+        .find(|a| a.id().is_some_and(|id| id == CLOCK_APP))
+        .ok_or(LaunchError::NotListed)?;
+    let entry = alarm.map_or(Entry::Itself, Entry::Alarm);
+    start(&app, CLOCK_APP, &[], entry).await
 }
 
 /// The one desktop action the shell starts (the Bin, which lives in Files).
@@ -117,7 +129,7 @@ pub async fn launch_action(desktop_id: &str, action: &str) -> Result<(), LaunchE
     let app = shown()
         .find(|a| a.id().is_some_and(|id| id == desktop_id))
         .ok_or(LaunchError::NotListed)?;
-    start(&app, desktop_id, &[], Some(action)).await
+    start(&app, desktop_id, &[], Entry::Action(action)).await
 }
 
 /// The content type GIO gives `path` by its name alone (a folder is
@@ -157,7 +169,7 @@ pub async fn open_file(path: &Path) -> Result<(), LaunchError> {
     let ct = content_type(path);
     let app = gio::AppInfo::default_for_type(&ct, false).ok_or(LaunchError::NoApp)?;
     let id = app.id().map(|s| s.to_string()).ok_or(LaunchError::NoApp)?;
-    start(&app, &id, &[gio::File::for_path(path)], None).await
+    start(&app, &id, &[gio::File::for_path(path)], Entry::Itself).await
 }
 
 /// Opens `path` in the app `desktop_id`, one of [`handlers`]'s for it.
@@ -169,7 +181,23 @@ pub async fn open_file_with(path: &Path, desktop_id: &str) -> Result<(), LaunchE
         .filter(|a| a.should_show())
         .find(|a| a.id().is_some_and(|id| id == desktop_id))
         .ok_or(LaunchError::NotListed)?;
-    start(&app, desktop_id, &[gio::File::for_path(path)], None).await
+    start(
+        &app,
+        desktop_id,
+        &[gio::File::for_path(path)],
+        Entry::Itself,
+    )
+    .await
+}
+
+/// What of a `.desktop` file is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry<'a> {
+    Itself,
+    /// Its `[Desktop Action ...]` group of this name.
+    Action(&'a str),
+    /// Clock, with `--alarm` and this number.
+    Alarm(u32),
 }
 
 /// Starts `app` (desktop id `desktop_id`) with `files`, on the apps'
@@ -183,7 +211,7 @@ async fn start(
     app: &gio::AppInfo,
     desktop_id: &str,
     files: &[gio::File],
-    action: Option<&str>,
+    entry: Entry<'_>,
 ) -> Result<(), LaunchError> {
     let display = systemd::apps_wayland_display()
         .await
@@ -193,7 +221,7 @@ async fn start(
         None => gio::AppLaunchContext::new(),
     };
     ctx.setenv("WAYLAND_DISPLAY", &display);
-    if let Some(service) = Service::of(app, files, action) {
+    if let Some(service) = Service::of(app, files, entry) {
         let token = ctx.startup_notify_id(Some(app), files);
         let env = app_env(&utf8_env(std::env::vars_os()), &display, token.as_deref());
         if let Some(program) = app_unit::program_path(&service.argv[0], &env) {
@@ -234,11 +262,12 @@ async fn start(
         }
     });
     // An action has no GIO fallback here (GIO's action launch is Unix-only
-    // API this crate doesn't link): it runs by systemd or not at all.
-    if action.is_some() {
+    // API this crate doesn't link), and GIO adds no words of ours: these run
+    // by systemd or not at all.
+    if entry != Entry::Itself {
         ctx.disconnect(handler);
         return Err(LaunchError::Failed(format!(
-            "{desktop_id} action not started"
+            "{desktop_id}: {entry:?} not started"
         )));
     }
     let launched = app.launch(files, Some(&ctx));
@@ -266,7 +295,7 @@ impl Service {
     /// `None` for an entry the bus starts (`DBusActivatable=true`), one
     /// that runs in a terminal (`Terminal=true`), or one whose `Exec=`
     /// isn't understood here ([`app_exec_argv`]).
-    fn of(app: &gio::AppInfo, files: &[gio::File], action: Option<&str>) -> Option<Service> {
+    fn of(app: &gio::AppInfo, files: &[gio::File], entry: Entry<'_>) -> Option<Service> {
         let file = app
             .find_property("filename")
             .and_then(|_| app.property::<Option<String>>("filename"))?;
@@ -277,12 +306,12 @@ impl Service {
             return None;
         }
         // An action runs its own group's `Exec=`; the entry's otherwise.
-        let command = match action {
-            Some(a) => kf
+        let command = match entry {
+            Entry::Action(a) => kf
                 .string(&format!("Desktop Action {a}"), "Exec")
                 .ok()?
                 .to_string(),
-            None => app
+            Entry::Itself | Entry::Alarm(_) => app
                 .commandline()
                 .and_then(|c| c.to_str().map(str::to_owned))?,
         };
@@ -300,7 +329,10 @@ impl Service {
                 })
             })
             .collect::<Option<_>>()?;
-        let argv = app_exec_argv(&words, &files)?;
+        let mut argv = app_exec_argv(&words, &files)?;
+        if let Entry::Alarm(id) = entry {
+            argv.extend(["--alarm".to_owned(), id.to_string()]);
+        }
         let cwd = kf
             .string("Desktop Entry", "Path")
             .ok()

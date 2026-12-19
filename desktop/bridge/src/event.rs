@@ -5,7 +5,8 @@ use pikko_ipc::Where;
 use pikko_syscore::canned::CannedAsk;
 
 use crate::call::{AiPlaces, PowerAction, Side};
-use crate::home::{HomeAssistantMode, HomeFile, HomeJob, HomeJobEventKind};
+use crate::home::{HomeAssistantMode, HomeClockRow, HomeFile, HomeJob, HomeJobEventKind};
+use crate::teach::{TeachMark, TeachRect};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -203,6 +204,14 @@ pub enum AgentCard {
         approve_label: String,
         #[ts(as = "Option<WhereTs>")]
         place: Option<Where>,
+        /// A third answer that is kept (an app's first-use question).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        always_label: Option<String>,
+        /// The decline button's words, when not "Not now".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        decline_label: Option<String>,
     },
     Refused {
         message: String,
@@ -588,6 +597,15 @@ pub struct SnippetView {
     pub text: String,
 }
 
+/// One app the looking dot lists: its id, which "Stop reading" names, and
+/// its name as shown (plain text).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub struct PapReadingView {
+    pub app_id: String,
+    pub name: String,
+}
+
 /// One app window, for the command bar's Windows mode. `title` and `app`
 /// are outside text, made plain and short by the host, shown as text
 /// nodes only and never sent to agentd.
@@ -634,6 +652,14 @@ pub enum Event {
     HomeFiles {
         message: String,
         files: Vec<HomeFile>,
+        #[ts(as = "Option<WhereTs>")]
+        place: Option<Where>,
+    },
+    /// The alarms and timers an ask is about (the answer to `home_ask`).
+    /// `message` is what to say with them, perhaps nothing.
+    HomeClock {
+        message: String,
+        rows: Vec<HomeClockRow>,
         #[ts(as = "Option<WhereTs>")]
         place: Option<Where>,
     },
@@ -824,6 +850,14 @@ pub enum Event {
     Phone {
         names: Vec<String>,
     },
+    /// The apps Plutos's screen session reads now, for the menu bar's
+    /// looking dot (Task 25): it shows while this isn't empty, and its card
+    /// offers "Stop reading <App>" for each (`ShellStopReading`). Names are
+    /// outside text, made plain and short by the host; at most 16. Sent to
+    /// the menu bar when its page is ready and on every change.
+    PapReading {
+        apps: Vec<PapReadingView>,
+    },
     /// Wi-Fi on or off, and the networks in range (strongest first, the
     /// one in use at the top). Joined with `NetWifiConnect` by token.
     Wifi {
@@ -871,6 +905,15 @@ pub enum Event {
         kind: String,
         text: String,
         step: String,
+    },
+    /// The teach layer's marks (PAP Task 31), in the surface's own points,
+    /// replacing any drawn before; an empty list clears them. Each screen's
+    /// layer gets the marks that touch it, and `keep_clear`: Plutos's own
+    /// surfaces on that screen (cards, the bar, banners), which no note may
+    /// cover where the page actually draws it.
+    TeachMarks {
+        marks: Vec<TeachMark>,
+        keep_clear: Vec<TeachRect>,
     },
     /// The command bar's results, replacing any shown before (their tokens
     /// stop working). `query_id` grows with each search; 0 means the bar
@@ -977,6 +1020,52 @@ pub enum Event {
     /// PAP: the page opens again (`pap_open`) and sends a fresh snapshot
     /// (the host dropped a change it never finished, or the surface moved).
     PapResync,
+    /// What rings now and what was missed, whole, whenever that changes: for
+    /// the ringing card and the lock screen.
+    Ringing(RingingView),
+}
+
+/// What rings, alarms first, and what was missed. The lock screen's copy
+/// never has a name in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub struct RingingView {
+    pub rings: Vec<RingView>,
+    pub missed: Vec<MissedView>,
+}
+
+/// An alarm can be snoozed, a timer can have a minute more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub enum RingKind {
+    Alarm,
+    Timer,
+}
+
+/// One alarm or timer that rings. `time` is when it was due, `label` what it
+/// is called without its name ("Alarm", "10 minute timer"); `name` is the
+/// person's own text, shown as a text node only. `alarm` is the number of the
+/// alarm that rings, for the assistant: two alarms can have the same time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub struct RingView {
+    pub id: u32,
+    pub kind: RingKind,
+    pub time: String,
+    pub label: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub alarm: Option<u32>,
+}
+
+/// One that was missed, as the sentence to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../ui/src/gen/")]
+pub struct MissedView {
+    pub id: u32,
+    pub text: String,
 }
 
 /// What an app in the Apps grid is.

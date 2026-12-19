@@ -14,6 +14,7 @@ const VALUES = {
   ink: "#12151C",
   quiet: "#666D7C",
   "soft-fill": "#F5F6F8",
+  "chosen-fill": "#E7EEFC",
   hairline: "#E8EAEF",
   brand: "#1F4FC4",
   "brand-on-dark": "#8FB0FF",
@@ -54,6 +55,8 @@ test("every text pair is readable", () => {
     ["quiet", "page"],
     ["brand", "page"],
     ["quiet", "soft-fill"],
+    ["ink", "chosen-fill"],
+    ["brand", "chosen-fill"],
     ["page", "brand"],
     ["ink", "brand-on-dark"],
     ...(["on-dark", "quiet-on-dark", "brand-on-dark", "working-on-dark", "needs-you-on-dark"] as const).flatMap(
@@ -84,6 +87,19 @@ for (const bar of ["dock", "menubar"]) {
     for (const fg of ON_GLASS) expect(ratio(VALUES[fg], glass), fg).toBeGreaterThanOrEqual(4.5);
   });
 }
+
+test("launchpad: white words are readable on its tint over the brightest wallpaper, and on high contrast's solid surface", () => {
+  const css = readFileSync(join(SRC, "surfaces/appsgrid/appsgrid.css"), "utf8");
+  const m = /--launch-tint:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)/.exec(css)!;
+  const navy = `#${[m[1], m[2], m[3]].map((v) => Number(v).toString(16).padStart(2, "0")).join("")}`;
+  const tint = over(navy, Number(m[4]), "#FFFFFF");
+  // The words on the tint are white (--page), as the board draws them.
+  expect(/--on-tint:\s*var\(--page\)/.test(css)).toBe(true);
+  expect(ratio(VALUES.page, tint), "white on the tint over white").toBeGreaterThanOrEqual(4.5);
+  // High contrast: no tint, a solid surface, and 7:1.
+  expect(/\[data-hc\] \.apps \{\s*background: var\(--ground\);/.test(css)).toBe(true);
+  expect(ratio(VALUES.page, VALUES.ground), "white on high contrast's ground").toBeGreaterThanOrEqual(7);
+});
 
 test("panels you can see through: words are readable over a white window, on a lit row too", () => {
   const tint = Number(/--tint-opacity:\s*([\d.]+)/.exec(TOKENS)![1]);

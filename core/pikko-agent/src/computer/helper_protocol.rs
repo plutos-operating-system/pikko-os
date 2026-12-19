@@ -10,7 +10,8 @@ use tokio::net::UnixStream;
 use super::action::{ComputerAction, Element, Point, Rect};
 use super::helper::{BarState, Capture, HelperError, HelperEvent, InputHelper, Permission};
 use super::pap::{
-    PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope,
+    Mark, PapConfig, PapFiles, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapOut, PapRead,
+    PapScope,
 };
 
 /// The largest request line the helper reads (typed text is the big one).
@@ -90,6 +91,12 @@ pub enum Request {
     PapConfig {
         config: PapConfig,
     },
+    /// Nobody needs the apps' trees for now (`InputHelper::pap_end`).
+    PapEnd,
+    /// The apps' rights the text loop decided (`InputHelper::pap_rights`).
+    PapRights {
+        rights: std::collections::BTreeMap<String, u8>,
+    },
     /// One named action (Task 17).
     PapInvoke {
         invoke: PapInvoke,
@@ -97,6 +104,17 @@ pub enum Request {
     /// The files a named action may change (Task 17a).
     PapFiles {
         query: PapFilesQuery,
+    },
+    /// Waits for a condition on the apps' trees, at most `timeout_ms`
+    /// (Task 28): `pap_tree::parse`'s grammar.
+    PapWait {
+        cond: String,
+        timeout_ms: u32,
+    },
+    /// Teaching marks pinned to nodes, drawn until the next (Task 32); an
+    /// empty list takes them away.
+    PapTeach {
+        marks: Vec<Mark>,
     },
 }
 
@@ -251,10 +269,21 @@ pub enum Response {
     PapFrames {
         frames: Vec<String>,
     },
+    /// The answer to a `PapRead` that keeps, from a helper with fd 4: its
+    /// frames are the `count` ones there from seq `first` on, and no others
+    /// (`pap::stream`).
+    PapStreamed {
+        first: u64,
+        count: u32,
+    },
     /// The answer to `PapInvoke`.
     PapInvoked(PapInvokeOutcome),
     /// The answer to `PapFiles`.
     PapFiles(PapFiles),
+    /// The answer to `PapWait`, once its condition held or its time was up.
+    PapWaited {
+        outcome: pap_tree::WaitOutcome,
+    },
     Done,
     Error(HelperError),
 }
@@ -312,8 +341,15 @@ pub async fn handle(helper: &dyn InputHelper, req: Request) -> Response {
                 frames: u.to_base64(),
             }),
         Request::PapConfig { config } => helper.pap_config(config).await.map(|()| Response::Done),
+        Request::PapEnd => helper.pap_end().await.map(|()| Response::Done),
+        Request::PapRights { rights } => helper.pap_rights(rights).await.map(|()| Response::Done),
         Request::PapInvoke { invoke } => helper.pap_invoke(invoke).await.map(Response::PapInvoked),
         Request::PapFiles { query } => helper.pap_files(query).await.map(Response::PapFiles),
+        Request::PapWait { cond, timeout_ms } => helper
+            .pap_wait(&cond, Duration::from_millis(u64::from(timeout_ms)))
+            .await
+            .map(|outcome| Response::PapWaited { outcome }),
+        Request::PapTeach { marks } => helper.pap_teach(marks).await.map(|()| Response::Done),
     };
     answer.unwrap_or_else(Response::Error)
 }
@@ -349,6 +385,16 @@ async fn write_line(
 /// answered in order; a line that isn't a request gets an error answer.
 /// A line longer than `MAX_REQUEST_BYTES` is refused and the connection closed.
 pub async fn serve_connection(helper: &dyn InputHelper, stream: UnixStream) {
+    serve_connection_pap(helper, stream, None).await;
+}
+
+/// As [`serve_connection`], with the frames of reads that keep on `out`
+/// (fd 4) when there is one.
+pub async fn serve_connection_pap(
+    helper: &dyn InputHelper,
+    stream: UnixStream,
+    mut out: Option<PapOut>,
+) {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read.take(MAX_REQUEST_BYTES + 1));
     loop {
@@ -368,7 +414,26 @@ pub async fn serve_connection(helper: &dyn InputHelper, stream: UnixStream) {
         let response = match serde_json::from_slice::<Envelope<Request>>(line.trim_ascii()) {
             Ok(req) => Envelope {
                 id: req.id,
-                body: handle(helper, req.body).await,
+                body: match (req.body, &mut out) {
+                    (
+                        Request::PapRead {
+                            since,
+                            scope,
+                            shape,
+                            keep: true,
+                        },
+                        Some(out),
+                    ) => {
+                        let read = PapRead {
+                            since,
+                            scope,
+                            shape,
+                            keep: true,
+                        };
+                        out.answer(helper, read).await
+                    }
+                    (body, _) => handle(helper, body).await,
+                },
             },
             Err(_) => {
                 // Echo the number if the line has one, so the caller can tell.

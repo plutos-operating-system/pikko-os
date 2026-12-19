@@ -21,14 +21,13 @@ pikko-ipc = { path = "../../core/pikko-ipc" }
 pikko-keyring-prompter = { path = "../keyring-prompter" }
 pikko-login = { path = "../login" }
 pikko-polkit = { path = "../polkit" }
+pikko-ringer = { path = "../ringer" }
 pikko-signin-core = { path = "../signin-core" }
 pikko-wl-protocols = { path = "../../core/pikko-wl-protocols" }
 pikko-session = { path = "../session" }
 pikko-shell-core = { path = "../shell-core" }
 pikko-syscore = { path = "../syscore" }
 pikko-web-host = { path = "../web-host" }
-# PAP (src/pap.rs): the frames' limits.
-pap-schema = { path = "../../core/pap-schema" }
 async-channel = "2"
 async-trait.workspace = true
 chrono = { workspace = true }

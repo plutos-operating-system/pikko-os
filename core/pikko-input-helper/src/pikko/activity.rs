@@ -9,6 +9,7 @@
 //! and consumes nothing), so the first Esc of an Esc-Esc reaches the focused
 //! app and the second reaches the bar, which holds the keyboard while paused.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -36,9 +37,48 @@ struct Inner {
     latched: bool,
     /// When the last hardware event arrived (or was seeded from `get_last`).
     last_hw: Option<Instant>,
+    /// The recent ones, oldest first (at most [`KEEP_HEARD`]), for a wait
+    /// that asks about the span around a press (Task 29), and for `since`.
+    heard: VecDeque<Heard>,
+    /// A wait for the student's own press is under way ([`PauseLatch::expect_press`]).
+    expect: Option<Expect>,
     /// Whether the activity feed is connected. Until it is, nothing is known.
     watching: bool,
     queue: EventQueue,
+}
+
+/// The wall clock in ms, for the rig's trace lines (test-hooks builds).
+pub fn wall_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// How many hardware events the latch remembers the times of. The
+/// compositor folds events into at most one per 10 ms, so this covers about
+/// 5 s of steady input, more than a wait looks back (twice
+/// `WaitLimits::press_input_within`).
+const KEEP_HEARD: usize = 512;
+
+/// `hardware_input`'s kind for a key (`pikko-input-activity-v1.xml`).
+pub const KIND_KEY: u32 = 1;
+/// A kind the latch can't tell (the compositor's `last`, a test's input).
+pub const KIND_UNKNOWN: u32 = 0;
+
+/// One hardware event, when the helper heard it.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    t: Instant,
+    /// A key into the window of the press a wait expects: neither latched
+    /// nor counted by `since` while it stands as that press's.
+    expected: bool,
+}
+
+/// A wait for the student's press, as the latch knows it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Expect {
+    /// Keys go to the window of the node to press (it has the focus).
+    keys: bool,
 }
 
 pub struct PauseLatch {
@@ -73,6 +113,7 @@ impl PauseLatch {
             if i.last_hw.is_none_or(|l| l < t) {
                 i.last_hw = Some(t);
             }
+            i.hear(t, false);
         }
     }
 
@@ -82,7 +123,50 @@ impl PauseLatch {
         if !i.watching {
             return None;
         }
-        Some(i.last_hw.is_some_and(|l| l > t))
+        // A key that stands as the press a wait asked for isn't counted.
+        Some(i.heard.iter().any(|h| h.t > t && !h.expected))
+    }
+
+    /// Was there hardware input from `from` to `to` (both included)? None
+    /// when the feed isn't connected. Times are when the helper heard it.
+    pub fn input_between(&self, from: Instant, to: Instant) -> Option<bool> {
+        let i = self.lock();
+        if !i.watching {
+            return None;
+        }
+        Some(i.heard.iter().any(|h| h.t >= from && h.t <= to))
+    }
+
+    /// A wait for the student's own press begins (Task 29, fix round 1).
+    /// Only a key into the window of the node to press is expected, and
+    /// only while [`PauseLatch::keys_expected`] says keys go there: the
+    /// input monitor can't tell where pointer input goes, so any pointer
+    /// input, and any key while another window has the focus, latches as
+    /// ever. [`PauseLatch::press_over`] ends it.
+    pub fn expect_press(&self) {
+        self.lock().expect = Some(Expect::default());
+    }
+
+    /// Whether keys go to the window of the node to press now.
+    pub fn keys_expected(&self, on: bool) {
+        if let Some(e) = self.lock().expect.as_mut() {
+            e.keys = on;
+        }
+    }
+
+    /// The wait for a press is over. The keys expected meanwhile stand as
+    /// the press only within `within` of a press the wait believed (at
+    /// `press`); every other one counts again for `since`, so the session
+    /// pauses for it.
+    pub fn press_over(&self, press: Option<Instant>, within: std::time::Duration) {
+        let mut i = self.lock();
+        i.expect = None;
+        for h in i.heard.iter_mut().filter(|h| h.expected) {
+            let near = press.is_some_and(|p| {
+                h.t <= p + within && p.checked_sub(within).is_none_or(|from| h.t >= from)
+            });
+            h.expected = near;
+        }
     }
 
     pub fn latched(&self) -> bool {
@@ -136,8 +220,21 @@ impl PauseLatch {
     /// `Bar(paused, ...)`: the latch is set, the running input loop stopped
     /// and a `Pause` queued, all before this returns. A burst latches once.
     pub fn note(&self, now: Instant) -> bool {
+        self.note_kind(now, KIND_UNKNOWN)
+    }
+
+    /// [`PauseLatch::note`] for an event of `kind`: a key into the window of
+    /// the press a wait expects is heard, and neither latches nor counts.
+    pub fn note_kind(&self, now: Instant, kind: u32) -> bool {
+        #[cfg(feature = "test-hooks")]
+        eprintln!("wait-trace {}: input heard, kind {kind}", wall_ms());
         let mut i = self.lock();
         i.last_hw = Some(now);
+        let expected = kind == KIND_KEY && i.expect.is_some_and(|e| e.keys);
+        i.hear(now, expected);
+        if expected {
+            return false; // the press a wait asked the student for
+        }
         if i.shown != Some(Shown::Session) || i.latched {
             return false; // a look only reads; hidden is nobody's session; already paused
         }
@@ -164,12 +261,24 @@ impl PauseLatch {
     }
 }
 
+impl Inner {
+    /// Keeps `t` among the recent input times, in order.
+    fn hear(&mut self, t: Instant, expected: bool) {
+        let at = self.heard.partition_point(|h| h.t <= t);
+        self.heard.insert(at, Heard { t, expected });
+        while self.heard.len() > KEEP_HEARD {
+            self.heard.pop_front();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use watcher::Activity;
 
 #[cfg(target_os = "linux")]
 mod watcher {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::sync::Arc;
@@ -194,6 +303,8 @@ mod watcher {
     pub struct Activity {
         alive: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
+        /// A byte here wakes the thread out of its wait (to stop).
+        wake: UnixStream,
     }
 
     impl Activity {
@@ -219,6 +330,8 @@ mod watcher {
             };
             activity.get_last();
             queue.roundtrip(&mut state).ok()?;
+            let (wake, mut woken) = UnixStream::pair().ok()?;
+            let _ = woken.set_nonblocking(true);
             latch.set_watching(true);
             let alive = Arc::new(AtomicBool::new(true));
             let stop = Arc::new(AtomicBool::new(false));
@@ -227,9 +340,11 @@ mod watcher {
                 .name("pikko-activity".into())
                 .spawn(move || {
                     while !s2.load(Ordering::SeqCst) {
-                        if pump(&conn, &mut queue, &mut state).is_err() {
+                        if pump(&conn, &mut queue, &mut state, woken.as_raw_fd()).is_err() {
                             break;
                         }
+                        let mut buf = [0u8; 16];
+                        while matches!(woken.read(&mut buf), Ok(n) if n > 0) {}
                     }
                     state.latch.set_watching(false);
                     a2.store(false, Ordering::SeqCst);
@@ -238,7 +353,7 @@ mod watcher {
                 latch.set_watching(false);
                 return None;
             }
-            Some(Self { alive, stop })
+            Some(Self { alive, stop, wake })
         }
 
         pub fn alive(&self) -> bool {
@@ -249,6 +364,9 @@ mod watcher {
     impl Drop for Activity {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
+            // Wakes the thread, which then sees `stop`. A full buffer
+            // already holds a byte.
+            let _ = (&self.wake).write(&[1]);
         }
     }
 
@@ -258,11 +376,45 @@ mod watcher {
         rt: tokio::runtime::Handle,
     }
 
-    /// Waits up to 200 ms for events (so a drop is noticed) and handles them.
+    /// Waits, with no timeout, until `fd` (the compositor's socket) or
+    /// `wake` has something to read, and says which. An idle helper sleeps
+    /// here until input comes or it is told to stop: no timer wakes it
+    /// (it polled every 200 ms, 5 wakeups a second, in Task 8's bench).
+    pub(crate) fn wait_readable(fd: RawFd, wake: RawFd) -> (bool, bool) {
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let ready =
+            |p: &libc::pollfd| p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
+        loop {
+            // SAFETY: `fds` is a live array of two pollfd structs.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if n > 0 {
+                return (ready(&fds[0]), ready(&fds[1]));
+            }
+            if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                // A poll that can't wait reads as both ready: the caller
+                // reads, fails, and the thread ends.
+                return (true, true);
+            }
+        }
+    }
+
+    /// Waits for events, or for `wake` (a drop), and handles them.
     fn pump(
         conn: &Connection,
         queue: &mut wayland_client::EventQueue<State>,
         state: &mut State,
+        wake: RawFd,
     ) -> Result<(), String> {
         queue.dispatch_pending(state).map_err(|e| e.to_string())?;
         match conn.flush() {
@@ -273,14 +425,8 @@ mod watcher {
         let Some(guard) = conn.prepare_read() else {
             return Ok(());
         };
-        let mut fd = libc::pollfd {
-            fd: guard.connection_fd().as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live pollfd.
-        let n = unsafe { libc::poll(&mut fd, 1, 200) };
-        if n > 0 && fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        let (events, _) = wait_readable(guard.connection_fd().as_fd().as_raw_fd(), wake);
+        if events {
             match guard.read() {
                 Ok(_) => {}
                 Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -344,11 +490,11 @@ mod watcher {
                             .seed_last(Instant::now(), Some(Duration::from_millis(now - time)));
                     }
                 }
-                pikko_input_activity_v1::Event::HardwareInput { .. } => {
+                pikko_input_activity_v1::Event::HardwareInput { kind, .. } => {
                     let received = Instant::now();
                     // The latch is set and the running action stopped here, on
                     // this thread; only the call to the shell is async.
-                    if state.latch.note(received) {
+                    if state.latch.note_kind(received, kind) {
                         let (latch, shell) = (state.latch.clone(), state.shell.clone());
                         state
                             .rt
@@ -384,6 +530,34 @@ mod tests {
 
     fn hw(l: &PauseLatch, g: &FakeGuard) {
         rt().block_on(l.on_hardware_input(Instant::now(), g));
+    }
+
+    /// The watcher waits with no timer (Task 8: an idle helper woke 5 times
+    /// a second, a 200 ms poll): nothing to read, nothing wakes it; a byte
+    /// on the wake socket (a drop) does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watcher_waits_with_no_timer() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (_display, theirs) = UnixStream::pair().unwrap();
+        let (mut wake, woken) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let got = super::watcher::wait_readable(theirs.as_raw_fd(), woken.as_raw_fd());
+            let _ = tx.send(got);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(700)).is_err(),
+            "it woke with nothing to read"
+        );
+        wake.write_all(&[1]).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (false, true)
+        );
+        t.join().unwrap();
     }
 
     #[test]
@@ -553,5 +727,103 @@ mod tests {
         assert!(!flag.is_tripped());
         hw(&l, &g);
         assert!(flag.is_tripped());
+    }
+
+    /// Task 29: a wait asks about input in one span (around a press), not
+    /// up to now.
+    #[test]
+    fn input_between_counts_only_its_span() {
+        let (l, _) = latch();
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        l.note(t0 + ms(10));
+        l.note(t0 + ms(500));
+        assert_eq!(l.input_between(t0, t0 + ms(5)), Some(false));
+        assert_eq!(l.input_between(t0, t0 + ms(10)), Some(true));
+        assert_eq!(l.input_between(t0 + ms(20), t0 + ms(400)), Some(false));
+        assert_eq!(l.input_between(t0 + ms(20), t0 + ms(600)), Some(true));
+        // The compositor's answer counts as input heard then.
+        let (l, _) = latch();
+        l.seed_last(t0 + ms(100), Some(ms(50)));
+        assert_eq!(l.input_between(t0 + ms(40), t0 + ms(60)), Some(true));
+        assert_eq!(l.input_between(t0 + ms(60), t0 + ms(100)), Some(false));
+        // Not watching: unknown.
+        let l = PauseLatch::new(BreakFlag::new());
+        assert_eq!(l.input_between(t0, t0 + ms(10)), None);
+    }
+
+    /// Task 29 fix round 1: during a wait for the student's press, only a
+    /// key into the window of the node to press is expected. Pointer input
+    /// (its window can't be told) and keys into another window pause as
+    /// ever.
+    #[test]
+    fn only_a_key_into_the_targets_window_is_expected() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        for bar in [BarState::Working, BarState::NeedsYou("Press Save".into())] {
+            let (l, flag) = latch();
+            l.bar_sent(&bar);
+            l.expect_press();
+            l.keys_expected(true);
+            assert!(!l.note_kind(t0 + ms(10), KIND_KEY), "{bar:?}");
+            assert!(!l.latched() && !flag.is_tripped(), "{bar:?}");
+            assert!(l.take_events().is_empty());
+            assert_eq!(
+                l.since(t0),
+                Some(false),
+                "the press's own key isn't counted"
+            );
+            assert_eq!(
+                l.input_between(t0, t0 + ms(20)),
+                Some(true),
+                "but it is heard"
+            );
+            // The pointer: where it went can't be told.
+            assert!(l.note_kind(t0 + ms(30), 3), "{bar:?}");
+            assert!(l.latched());
+            assert_eq!(l.take_events(), vec![HelperEvent::Pause]);
+            assert_eq!(l.since(t0 + ms(20)), Some(true));
+        }
+        // A key while another window has the focus.
+        let (l, _) = latch();
+        l.bar_sent(&BarState::Working);
+        l.expect_press();
+        l.keys_expected(false);
+        assert!(l.note_kind(t0, KIND_KEY));
+        // No wait: a key pauses.
+        let (l, _) = latch();
+        l.bar_sent(&BarState::Working);
+        assert!(l.note_kind(t0, KIND_KEY));
+    }
+
+    /// Keys expected during the wait stand as the press only near a press
+    /// the wait believed; the rest count again, and with no press all do.
+    #[test]
+    fn press_over_counts_what_isnt_the_press() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let within = ms(1000);
+        let keys = |at: &[u64]| {
+            let (l, _) = latch();
+            l.bar_sent(&BarState::Working);
+            l.expect_press();
+            l.keys_expected(true);
+            for a in at {
+                l.note_kind(t0 + ms(*a), KIND_KEY);
+            }
+            l
+        };
+        let l = keys(&[1900, 2100, 2300]);
+        l.press_over(Some(t0 + ms(2000)), within);
+        assert_eq!(l.since(t0), Some(false), "the press's key and its release");
+        let l = keys(&[2100, 3500]);
+        l.press_over(Some(t0 + ms(2000)), within);
+        assert_eq!(l.since(t0), Some(true), "typing after the press");
+        assert_eq!(l.since(t0 + ms(3000)), Some(true));
+        let l = keys(&[100]);
+        l.press_over(None, within);
+        assert_eq!(l.since(t0), Some(true), "no press: every key counts");
+        // After it, a key pauses.
+        assert!(l.note_kind(t0 + ms(200), KIND_KEY));
     }
 }

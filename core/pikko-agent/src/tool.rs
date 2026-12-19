@@ -73,6 +73,16 @@ pub trait Tool: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+    /// True when what it changes is taken back in its own place (an alarm is
+    /// switched off in Clock). It takes no snapshot, also when it asks first.
+    fn own_undo(&self) -> bool {
+        false
+    }
+    /// False for a tool that only the fixed phrases use. A model isn't
+    /// offered it and can't run it.
+    fn for_model(&self) -> bool {
+        true
+    }
     /// One plain sentence describing the tool to the model.
     fn description(&self) -> &'static str {
         ""
@@ -121,10 +131,11 @@ impl Registry {
             .map(|t| t.as_ref())
     }
 
-    /// Tool definitions in OpenAI tool-call format.
+    /// Tool definitions in OpenAI tool-call format, for a model.
     pub fn schemas(&self) -> Vec<Value> {
         self.tools
             .iter()
+            .filter(|t| t.for_model())
             .map(|t| {
                 json!({
                     "type": "function",

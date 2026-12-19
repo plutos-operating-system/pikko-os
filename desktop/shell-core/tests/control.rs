@@ -308,6 +308,7 @@ fn every_default_agentd_action_has_plain_words() {
         "text.size",
         "printers.*",
         "media.*",
+        "clock.*",
         "storage.delete",
         "storage.purge",
         "apps.install",

@@ -198,8 +198,8 @@ rig_assert_eq "$(json_get "$reply" 'bool(j["err"])')" True "a path is refused"
 rig_assert_eq "$(grep -c 'StartTransientUnit' "$RIG_SYSTEMD_CALLS" || true)" 0 "nothing was started"
 reply="$(shell_call_as dock '{"id":5,"body":{"call":"apps_launch","args":{"desktop_id":"org.pikkoos.TestApp.desktop"}}}')"
 rig_assert_eq "$(json_get "$reply" 'j["err"]')" None "the pinned app starts"
-rig_wait 'grep -q "StartTransientUnit \"app-pikko-org.pikkoos.TestApp-[0-9a-f]\{8\}.service\" \"fail\"" "$RIG_SYSTEMD_CALLS"' 10 ||
-  { cat "$RIG_SYSTEMD_CALLS" >&2; rig_assert_eq "no unit" "app-pikko-org.pikkoos.TestApp-*.service" "the app gets its own service"; }
+rig_wait 'grep -q "StartTransientUnit \"app-pikko-org.pikkoos.TestApp@[0-9a-f]\{8\}.service\" \"fail\"" "$RIG_SYSTEMD_CALLS"' 10 ||
+  { cat "$RIG_SYSTEMD_CALLS" >&2; rig_assert_eq "no unit" "app-pikko-org.pikkoos.TestApp@*.service" "the app gets its own service"; }
 expect '^button:Test App, open$' 20 "the dock shows it running"
 # The dock gave the keyboard back, so the new window takes it.
 activated() { shell_json '[t["activated"] for t in s["toplevels"]]'; }
@@ -210,8 +210,8 @@ rig_wait '[ "$(activated)" = "[True]" ]' 10 ||
 # neither it nor the child it forked first ever ran under the shell.
 reply="$(shell_call_as dock '{"id":6,"body":{"call":"apps_launch","args":{"desktop_id":"org.pikkoos.ForkStub.desktop"}}}')"
 rig_assert_eq "$(json_get "$reply" 'j["err"]')" None "the fork stub starts"
-rig_wait 'grep -q "StartTransientUnit \"app-pikko-org.pikkoos.ForkStub-[0-9a-f]\{8\}.service\" \"fail\"" "$RIG_SYSTEMD_CALLS"' 10 ||
-  { cat "$RIG_SYSTEMD_CALLS" >&2; rig_assert_eq "no unit" "app-pikko-org.pikkoos.ForkStub-*.service" "the fork stub gets its own service"; }
+rig_wait 'grep -q "StartTransientUnit \"app-pikko-org.pikkoos.ForkStub@[0-9a-f]\{8\}.service\" \"fail\"" "$RIG_SYSTEMD_CALLS"' 10 ||
+  { cat "$RIG_SYSTEMD_CALLS" >&2; rig_assert_eq "no unit" "app-pikko-org.pikkoos.ForkStub@*.service" "the fork stub gets its own service"; }
 rig_wait 'pgrep -fx "sleep 600.41" && pgrep -fx "sleep 600.42"' 10 ||
   rig_assert_eq "$(pgrep -fa 'sleep 600.4' || true)" "both sleeps" "the fork stub and its child run"
 under_shell() { # PID: prints yes when pikko-shell is one of its ancestors
@@ -401,40 +401,6 @@ kill -CONT $WEB_PIDS
 kill -0 "$SHELL_PID" || rig_assert_eq "exited" "running" "the shell"
 
 # ------------------------------------- AI chat's approvals wait on the dock
-# Presses the pikko-shell button named exactly NAME through AT-SPI (as a
-# screen reader would; a keyboard-style press, no pointer).
-atspi_press() { # NAME
-  python3 - "$1" <<'PY'
-import sys
-
-import gi
-
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi
-
-want = sys.argv[1]
-
-
-def find(acc, inside):
-    name = acc.get_name() or ""
-    inside = inside or (acc.get_role_name() == "application" and "pikko" in name.lower())
-    if inside and acc.get_role_name() in ("button", "push button") and name == want:
-        return acc
-    for i in range(acc.get_child_count()):
-        c = acc.get_child_at_index(i)
-        if c is not None:
-            hit = find(c, inside)
-            if hit is not None:
-                return hit
-    return None
-
-
-hit = find(Atspi.get_desktop(0), False)
-if hit is None:
-    sys.exit(f"no button {want!r}")
-hit.get_action_iface().do_action(0)
-PY
-}
 chat_in_front() { has '^landmark:You asked in AI chat'; }
 # The dock shows its own approval; the chat's approval comes behind it.
 reply="$(shell_call_as dock '{"id":20,"body":{"call":"agent_ask","args":{"text":"free up space"}}}')"

@@ -75,6 +75,7 @@ fn status() -> Response {
         cloud_in_use: false,
         features: vec![],
         cap_usd_per_month: None,
+        screen_session: false,
     })
 }
 
@@ -233,6 +234,9 @@ pub struct Rig {
     pub agentd: FakeAgentd,
     pub relay: String,
     pub link: Link,
+    /// The secret store the link keeps its state in (to look at it as a
+    /// restarted link would).
+    pub secrets: Arc<MemoryStore>,
 }
 
 pub async fn rig_with(tweak: impl FnOnce(&mut Config)) -> Rig {
@@ -241,7 +245,8 @@ pub async fn rig_with(tweak: impl FnOnce(&mut Config)) -> Rig {
     let mut cfg = Config::new(relay.clone(), agentd.socket());
     cfg.computer_name = "Test PC".into();
     tweak(&mut cfg);
-    let store = Store::open(Arc::new(MemoryStore::default())).unwrap();
+    let secrets = Arc::new(MemoryStore::default());
+    let store = Store::open(secrets.clone()).unwrap();
     let link = Link::start(cfg, store);
     // Let the agentd watcher subscribe.
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -249,6 +254,7 @@ pub async fn rig_with(tweak: impl FnOnce(&mut Config)) -> Rig {
         agentd,
         relay,
         link,
+        secrets,
     }
 }
 

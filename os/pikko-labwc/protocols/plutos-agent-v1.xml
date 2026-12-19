@@ -1,0 +1,554 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="plutos_agent_v1">
+  <copyright>
+    Copyright 2026 Plutos OS contributors.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <description summary="apps hand the compositor their accessibility tree as PAP frames">
+    The Plutos Agent Protocol's control plane. An app (the provider) publishes
+    the tree of one window as PAP frames in a sealed memfd ring, and tells the
+    compositor which frames belong to which drawn frame. The compositor passes
+    the ring to a privileged reader (the consumer, Plutos's input helper) and
+    never reads it itself.
+
+    plutos_agent_provider_v1 is offered to every client, apps on the
+    restricted apps' socket included. plutos_agent_consumer_v1,
+    plutos_agent_capture_v1 and plutos_agent_admin_v1 are offered only on
+    the trusted socket (clients with a security context never see them),
+    and there only to one program each: the consumer and the capture to
+    Plutos's input helper started by agentd, the admin to Plutos's shell.
+
+    Who an app is: the compositor names the app of a window from the
+    systemd or Snap unit of the client's process (its cgroup), never from
+    anything the app says about itself such as its xdg app_id. The process
+    is the one that connected to the compositor: a client whose socket is
+    handed to another process keeps the connector's identity. A client in
+    no app unit has no identity and no rights.
+
+    What the identity is worth: a Flatpak or Snap app cannot choose its
+    unit, so it cannot claim another app's id. An unsandboxed app runs with
+    the student's full rights: it can start itself in a unit of any name
+   , so its identity is not proof. PAP
+    identity guards against sandboxed apps; it is not a sandbox.
+
+    What it may do: the admin (the shell) sets each app's rights. A scene
+    reaches consumers only while its app has the see right, and an invoke
+    reaches it only while its app has act. The shell's dock, menu bar, app
+    grid and home are scenes as well, with rights the compositor fixes at
+    see and see_text (shell_scene_added). Surfaces that are never readable
+    (the session lock's, and the layer-shell surfaces of Plutos's lock and
+    prompt namespaces) never become scenes. While the session is locked,
+    no invoke reaches any app and no scene_committed is sent; rings stay
+    with their consumers. The input helper's screen pictures show only the
+    apps it names (plutos_agent_capture_v1), every other app's surfaces
+    black.
+
+    What the compositor does not enforce: Plutos's protected-surface
+    registry (the shell's own panes, which the shell names to agentd on
+    each read) is enforced by the input helper, which shows them as opaque
+    panes and refuses every action on them (core/pikko-input-helper's
+    src/pap/desktop.rs and logic.rs refuse_hidden_target).
+
+    Apps learn only whether someone observes them, never who.
+  </description>
+
+  <interface name="plutos_agent_provider_v1" version="1">
+    <description summary="makes scenes">
+      One scene per wl_surface. The scene goes to consumers while the surface
+      is a mapped window (or one of the shell's own surfaces, see get_scene)
+      and the scene has a ring.
+    </description>
+
+    <enum name="error">
+      <entry name="scene_exists" value="0"
+        summary="the surface already has a scene"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the provider">
+        Scenes already made stay valid until they are destroyed.
+      </description>
+    </request>
+
+    <request name="get_scene">
+      <description summary="make the scene of a window's surface">
+        The surface is the window's own wl_surface (the one with the
+        xdg_toplevel role), or one of four layer-shell surfaces of Plutos's
+        shell (a process whose executable is named pikko-shell, with no
+        security context): the namespaces pikko-dock, pikko-menubar,
+        pikko-appsgrid and pikko-home. A scene on any other surface is
+        accepted but never reaches a consumer. A scene on a surface that is never
+        readable (a session-lock surface, or a layer-shell surface of
+        Plutos's lock or prompt namespaces) is inert from the start: no
+        error, but its ring is closed unread and no consumer hears of it.
+        It still counts as the surface's scene: a second get_scene on that
+        surface is the scene_exists error. A second get_scene by the shell on
+        one of its four surfaces is no error; the new scene is inert.
+      </description>
+      <arg name="id" type="new_id" interface="plutos_agent_scene_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="plutos_agent_scene_v1" version="1">
+    <description summary="one window's tree">
+      The provider writes PAP frames into the ring (the layout of pap-schema's
+      ring module) and wakes the reader with the eventfd. If the surface is
+      destroyed first, the scene goes inert: its requests are ignored and it
+      should be destroyed.
+    </description>
+
+    <enum name="error">
+      <entry name="bad_ring" value="0"
+        summary="the ring or its wake fd breaks the rules of set_ring"/>
+      <entry name="ring_already_set" value="1"
+        summary="set_ring was sent twice"/>
+      <entry name="not_a_toplevel" value="2"
+        summary="set_ring on a surface that may not publish"/>
+      <entry name="too_many_scenes" value="3"
+        summary="the client already holds 32 rings"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the scene">
+        Consumers get scene_removed.
+      </description>
+    </request>
+
+    <request name="set_ring">
+      <description summary="hand over the ring">
+        Sent once, and only when the surface has the xdg_toplevel role or is
+        one of the shell's four (else not_a_toplevel). One client may hold at most 32 rings at a
+        time, counting every scene of its that has one; one more is the
+        too_many_scenes error. The ring must be a memfd on tmpfs (not hugetlbfs) whose
+        seals include F_SEAL_SEAL, F_SEAL_GROW and F_SEAL_SHRINK and include
+        neither F_SEAL_WRITE nor F_SEAL_FUTURE_WRITE (the consumer writes the
+        ring's tail). Its size must be size, a power of two from 128 KiB to
+        4 MiB. wake must be an eventfd, not in semaphore mode (refused when
+        the kernel shows the mode), that the kernel reads with RWF_NOWAIT.
+        Anything else is the bad_ring error. On a surface that is never
+        readable (see get_scene) both fds are closed and the scene goes
+        inert, with no error and before any other check. For the shell, on
+        one of its four surfaces or on a surface that has lost its role,
+        every error above is instead an inert scene (both fds closed), so a
+        race with an unmap never costs the desktop its connection.
+      </description>
+      <arg name="ring" type="fd"/>
+      <arg name="wake" type="fd"/>
+      <arg name="size" type="uint"/>
+    </request>
+
+    <request name="commit">
+      <description summary="the frames up to seq belong to the next drawn frame">
+        Double-buffered: seq takes effect on the surface's next
+        wl_surface.commit, and only then do consumers get scene_committed.
+        A later commit request before that surface commit replaces it. The
+        compositor does not check seq (order, gaps or repeats): it is the
+        provider's word, and the consumer judges it against the ring.
+      </description>
+      <arg name="seq_hi" type="uint"/>
+      <arg name="seq_lo" type="uint"/>
+    </request>
+
+    <request name="hello">
+      <description summary="the provider's features">
+        The feature exchange: a comma-separated list such as
+        "text_delta,snapshot_parts". Rings never carry a Hello frame.
+      </description>
+      <arg name="features" type="string"/>
+    </request>
+
+    <event name="observed">
+      <description summary="whether a consumer reads this scene">
+        Sent with on = 1 when the first consumer subscribes, again with
+        on = 1 whenever the features change while observed, and with on = 0
+        (and empty features) when the last one unsubscribes or goes, or the
+        window unmaps. features is the union of the subscribed consumers'
+        comma-separated feature lists. Nothing here says who the consumers
+        are, or how many.
+      </description>
+      <arg name="on" type="uint"/>
+      <arg name="features" type="string"/>
+    </event>
+
+    <event name="invoke">
+      <description summary="run an action">
+        One encoded PAP Invoke, the bytes a consumer sent with its invoke
+        request, unread by the compositor. Sent only while the scene's app
+        has the act right. The provider answers with an invoke_result frame
+        on the ring.
+      </description>
+      <arg name="payload" type="array"/>
+    </event>
+
+    <event name="teach_anchor">
+      <description summary="point at a node while teaching">
+        request is the consumer's request number; the node is the provider's
+        node id.
+      </description>
+      <arg name="request" type="uint"/>
+      <arg name="node_hi" type="uint"/>
+      <arg name="node_lo" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="plutos_agent_consumer_v1" version="1">
+    <description summary="reads scenes">
+      Privileged: offered only to clients without a security context, and
+      among those only to Plutos's input helper (a process whose executable
+      is named pikko-input-helper and whose parent's name is agentd). Test
+      builds of the compositor also offer it to pap-conformance. Right
+      after binding, the consumer gets scene_added for every scene it may
+      read, then one for each later one.
+    </description>
+
+    <enum name="rights" bitfield="true">
+      <entry name="see" value="1" summary="the tree may be read"/>
+      <entry name="see_text" value="2" summary="values (text) may be read"/>
+      <entry name="act" value="4" summary="actions may be run"/>
+      <entry name="pixels" value="8" summary="the window may be captured"/>
+      <entry name="teach" value="16" summary="teaching marks may be shown"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="payload_too_large" value="0"
+        summary="an invoke payload was longer than 4000 bytes"/>
+    </enum>
+
+    <enum name="invoke_refusal">
+      <entry name="no_act" value="0"
+        summary="the scene's app does not have the act right"/>
+      <entry name="gone" value="1"
+        summary="the scene was removed, or its provider destroyed it"/>
+      <entry name="rate_limited" value="2"
+        summary="the scene already had 64 invokes in this second"/>
+      <entry name="locked" value="3"
+        summary="the session is locked"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the consumer">
+        Its subscriptions end. Its scene handles stay valid until they are
+        destroyed.
+      </description>
+    </request>
+
+    <request name="subscribe">
+      <description summary="start reading a scene">
+        The provider is told it is observed, and scene_committed follows each
+        latched commit. If the scene already has a latched seq, it is sent at
+        once. A second call does nothing; a removed scene is ignored.
+
+        While the session is locked no scene_committed is sent, this one
+        included. On unlock each subscriber of a scene whose seq was latched
+        meanwhile gets one scene_committed with the latest seq, and they
+        follow each commit again.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+    </request>
+
+    <request name="unsubscribe">
+      <description summary="stop reading a scene">
+        A scene that is not subscribed is ignored.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+    </request>
+
+    <request name="set_features">
+      <description summary="the consumer's features">
+        A comma-separated list. Providers get the union of their subscribed
+        consumers' lists in observed, sent again when it changes. Only
+        lower-case letters, digits, '_' and ',' are kept, up to 255 bytes.
+      </description>
+      <arg name="features" type="string"/>
+    </request>
+
+    <request name="invoke">
+      <description summary="run an action in the scene's app">
+        payload is one encoded PAP Invoke; the compositor does not read it.
+        A payload longer than 4000 bytes is the payload_too_large error.
+
+        The handle is one the compositor announced to this consumer with
+        scene_added; a subscription is not needed. The invoke goes to the
+        provider's scene as its invoke event only while the scene is still
+        there, the session is not locked, the scene's app has the act right
+        (checked now against the rights table) and the scene has had fewer
+        than 64 invokes sent on in the last second (a window that starts at
+        the first of them). Otherwise the consumer gets invoke_refused with
+        the first of those reasons that holds (gone, locked, no_act,
+        rate_limited) and the provider hears nothing. A refused invoke does
+        not count toward the 64.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="payload" type="array"/>
+    </request>
+
+    <event name="scene_added">
+      <description summary="a scene the consumer may read">
+        window_id is the compositor's window id (the id of
+        pikko_toplevel_info_v1). rights is a bitmask of the rights enum and
+        always includes see: a scene without it is never sent. ring and wake
+        are the provider's memfd and eventfd; size is the memfd's size.
+        app_id is the app's identity, the one the rights table is keyed by:
+        the id of the systemd or Snap unit the window's client runs in
+        (app-flatpak-ID-N.scope, app-LAUNCHER-ID-N.scope and
+        app-LAUNCHER-ID@RANDOM.service give ID, snap.NAME.APP-UUID.scope
+        gives NAME), at most 255 bytes. Apps the dock starts run in
+        app-pikko-ID@RANDOM.service, so ID is their desktop id. It is
+        never the window's xdg app_id, which the app sets itself. The
+        eventfd's counter is the provider's to change: wait on it
+        edge-triggered, never level-triggered.
+      </description>
+      <arg name="scene_handle" type="new_id" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="window_id" type="uint"/>
+      <arg name="app_id" type="string"/>
+      <arg name="rights" type="uint"/>
+      <arg name="ring" type="fd"/>
+      <arg name="wake" type="fd"/>
+      <arg name="size" type="uint"/>
+    </event>
+
+    <event name="scene_committed">
+      <description summary="the frames up to seq are on screen">
+        Sent to subscribers when a seq from the provider's commit request
+        was latched by a surface commit. Held back while the session is
+        locked (see subscribe).
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="seq_hi" type="uint"/>
+      <arg name="seq_lo" type="uint"/>
+    </event>
+
+    <event name="scene_removed">
+      <description summary="the scene is gone">
+        The window unmapped or closed, the provider destroyed the scene, or
+        its app lost the see right. The handle is inert from now on;
+        destroy it. If the window maps again, or the app gets see back, a
+        new scene_added follows, with no latched seq carried over.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+    </event>
+
+    <event name="scene_rights">
+      <description summary="the scene's app has other rights now">
+        The rights table changed and the app keeps the see right; rights is
+        the whole new bitmask. (Losing see is scene_removed.)
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="rights" type="uint"/>
+    </event>
+
+    <event name="invoke_refused">
+      <description summary="an invoke did not reach the app">
+        The invoke request through this handle was not sent on, for reason
+        (the invoke_refusal enum). An invoke that was sent on gets no event
+        here; the app answers on the ring.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="reason" type="uint" enum="invoke_refusal"/>
+    </event>
+
+    <event name="shell_scene_added">
+      <description summary="one of the shell's own surfaces">
+        A layer surface of the shell is shown and publishes its tree.
+        surface is its name: "dock", "menubar", "appgrid" or "home". x, y,
+        width and height are where it is on the screen, in the compositor's
+        layout coordinates. rights is always see and see_text: the rights
+        table does not touch these scenes, and an invoke is refused (no_act).
+        ring, wake and size are as in scene_added. scene_committed and
+        scene_removed follow as for a window; scene_removed also when the
+        surface is hidden (unmapped, or under a fullscreen window).
+      </description>
+      <arg name="scene_handle" type="new_id" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="surface" type="string"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="rights" type="uint"/>
+      <arg name="ring" type="fd"/>
+      <arg name="wake" type="fd"/>
+      <arg name="size" type="uint"/>
+    </event>
+
+    <event name="shell_scene_geometry">
+      <description summary="a shell surface has a new place">
+        Sent to every consumer, subscribed or not. A subscribed consumer
+        then gets a scene_committed, which the place goes with: the seq the
+        surface commit that changed it latched, or the seq on screen again
+        when only the place changed. A consumer takes the place together
+        with that scene_committed, never before, so the place never pairs
+        with an older tree. Held back while the session is locked.
+      </description>
+      <arg name="scene_handle" type="object" interface="plutos_agent_scene_handle_v1"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="plutos_agent_admin_v1" version="1">
+    <description summary="sets each app's rights">
+      Privileged: offered only to clients without a security context, and
+      among those only to Plutos's shell (a process whose executable is
+      named pikko-shell). The rights table is keyed by app identity (see
+      scene_added's app_id). An app with no entry, and a client with no
+      identity, has no rights. The table stays in the compositor when the
+      admin goes; a shell that starts again sets it again.
+    </description>
+
+    <enum name="flags" bitfield="true">
+      <entry name="never_readable" value="1"
+        summary="every right is off and set_rights cannot turn one on"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the admin">
+        The table is kept.
+      </description>
+    </request>
+
+    <request name="set_rights">
+      <description summary="set one app's rights">
+        Replaces app_id's entry. rights is a bitmask of
+        plutos_agent_consumer_v1's rights enum; unknown bits are dropped.
+        With the never_readable flag the app has no rights at all, whatever
+        rights says (the shell's NeverShow list). The flag lasts only as
+        long as the entry: clear, or a later set_rights without the flag,
+        lifts it. The compositor keeps no list of its own, so it is the
+        shell that must never grant an app on its NeverShow list: it sends
+        every set_rights for such an app with the flag. Scenes of the app that
+        consumers already have follow at once: scene_removed when see goes,
+        scene_added when it comes, scene_rights otherwise. An app_id that
+        is empty or longer than 255 bytes, and a new entry when the table
+        already holds 1024, are ignored.
+      </description>
+      <arg name="app_id" type="string"/>
+      <arg name="rights" type="uint"/>
+      <arg name="flags" type="uint"/>
+    </request>
+
+    <request name="clear">
+      <description summary="forget one app's entry">
+        The app has no rights again, as if it had never had an entry. A
+        never_readable flag goes with the entry.
+      </description>
+      <arg name="app_id" type="string"/>
+    </request>
+  </interface>
+
+  <interface name="plutos_agent_capture_v1" version="1">
+    <description summary="masks the input helper's own screen pictures">
+      Privileged, and bound as plutos_agent_consumer_v1 is: offered only to
+      clients without a security context, and among those only to Plutos's
+      input helper (pap-conformance too in test builds). It may be bound on
+      any of the helper's connections: the helper takes its pictures on a
+      connection of their own.
+
+      While a mask is on (mask), every screen picture this client takes
+      (zwlr_screencopy_manager_v1, or ext_image_copy_capture_manager_v1 of
+      an ext_output_image_capture_source_manager_v1 source) shows only the
+      apps the mask names: every pixel a surface of any other app gives to
+      the picture is opaque black. The app of a surface is its client's
+      identity, as scene_added's app_id names it, whatever the surface is:
+      a window, a popup, a tooltip, a subsurface or a layer surface. The
+      decorations the compositor draws for a window are its app's; the
+      compositor's own menus and on-screen displays, and a client with no
+      identity, are no app's, so they are black too. So is an app the admin
+      made never_readable, even if the mask names it.
+
+      A surface gives the picture its part that nothing opaque in front of
+      it covers. Where a surface the mask allows lies over a black one and
+      is not opaque there (its buffer has alpha and its opaque region
+      leaves the place out), the place is black.
+
+      The black is painted into the client's buffer after the copy and
+      before ready, from the scene the picture was drawn from: a window
+      that moves, maps or unmaps while the picture is taken is masked as it
+      was drawn.
+
+      What fails instead of being masked (failed; for
+      ext_image_copy_capture_frame_v1, with reason unknown), while a mask
+      is on:
+      - a picture into any buffer but a 32-bit 8888 shm one, so a 10-bit
+        output's (the input helper reports that it can't hide);
+      - a picture of any ext-image-capture source but an output: an
+        output's cursor (ext_image_copy_capture_cursor_session_v1), a
+        toplevel, a scene node. They are never returned unmasked;
+      - a picture taken while the compositor's magnifier is on.
+
+      Limits that fail closed: X11 apps are black (the Xwayland client is
+      in no app unit, so it has no identity), whatever the mask names. A
+      compositor started before this global existed doesn't offer it: the
+      input helper then takes no picture in a session with decided rights
+      until the person logs in again after an upgrade.
+
+      Without a mask, pictures are as they would be without this object.
+      With several capture objects on one connection, a picture shows an
+      app only if every mask that is on names it.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the capture object">
+        Its mask, if one is on, ends: as unmask.
+      </description>
+    </request>
+
+    <request name="allow">
+      <description summary="name an app for the next mask">
+        Adds app_id (an identity, as scene_added's app_id) to the apps the
+        next mask request allows. An app_id that is empty or longer than 255
+        bytes is ignored, and so is any after the 1024th since the last mask
+        or unmask: those apps stay black.
+      </description>
+      <arg name="app_id" type="string"/>
+    </request>
+
+    <request name="mask">
+      <description summary="mask the pictures from now on">
+        The apps named by allow since the last mask or unmask are the mask
+        from now on, in place of any mask before: every picture copied
+        after this request, those of frames already requested included, is
+        masked by it. The list for the next mask starts empty again. A mask
+        that names no app makes every picture all black.
+      </description>
+    </request>
+
+    <request name="unmask">
+      <description summary="stop masking">
+        Pictures copied after this request are not masked by this object.
+        The apps named since the last mask are dropped.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="plutos_agent_scene_handle_v1" version="1">
+    <description summary="a consumer's name for one scene"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the handle">
+        A subscription through it ends.
+      </description>
+    </request>
+  </interface>
+</protocol>

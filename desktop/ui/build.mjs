@@ -34,12 +34,15 @@ const TITLES = {
   shotbar: "Screenshot bar",
   osd: "Volume and brightness",
   overview: "Overview",
+  teach: "Teaching marks",
+  ringing: "Alarms and timers",
   testpage: "Plutos test page",
   wallpaper: "Wallpaper",
   // The apps' (dist/apps/<name>).
   browser: "Plutos Browser",
   calculator: "Calculator",
   camera: "Camera",
+  clock: "Clock",
   docs: "Docs",
   files: "Files",
   music: "Music",
@@ -58,6 +61,7 @@ const TITLES = {
   "viewer/pdf": "PDF viewer",
   browser: "Plutos Browser",
   "browser/popover": "Browser menu",
+  "testapp/pap-conformance": "PAP conformance",
 };
 
 const withTestPage = process.env.PIKKO_UI_TESTPAGE === "1";
@@ -95,7 +99,11 @@ const extraEntries = (name) =>
 // A page of an app that has more than one (the Viewer's PDF page, dist/apps/viewer/pdf,
 // served with its own policy: Task 23; the browser's popover, dist/apps/browser/popover, the
 // small chrome view its menus open in: Task 45d).
-const subpages = ["viewer/pdf", "browser/popover"].filter((p) => existsSync(`src/apps/${p}/index.tsx`));
+// The test app's PAP conformance target (dist/apps/testapp/pap-conformance,
+// Task 26) is one too, in test builds only.
+const subpages = ["viewer/pdf", "browser/popover", ...(withTestPage ? ["testapp/pap-conformance"] : [])].filter((p) =>
+  existsSync(`src/apps/${p}/index.tsx`),
+);
 
 const pages = [
   ...surfaces.map((name) => ({ name, entry: `src/surfaces/${name}/index.tsx`, outdir: `dist/${name}`, extra: {} })),

@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::call::{AppCall, AppEnvelope, AppId, AppNs, allowed};
+use crate::clock::{MAX_CLOCK_DAYS, MAX_CLOCK_NAME, MAX_CLOCK_TEXT, MAX_CLOCK_TIMER_S};
 use crate::pap::MAX_PAP_MESSAGE_BYTES;
 use pikko_bridge::MAX_MESSAGE_BYTES;
 
@@ -127,6 +128,7 @@ pub fn decode(a: AppId, raw: &str) -> Result<AppEnvelope, AppError> {
     check_sheets(&env.body)?;
     check_photos(&env.body)?;
     check_music(&env.body)?;
+    check_clock(&env.body)?;
     check_prefs(&env.body)?;
     check_ai(&env.body)?;
     check_phone(&env.body)?;
@@ -254,6 +256,9 @@ fn check_ai(call: &AppCall) -> Result<(), AppError> {
                 return bad("app id too long");
             }
             Ok(())
+        }
+        AppCall::AiPapSet { app_id, .. } if app_id.is_empty() || app_id.len() > 255 => {
+            bad("app id")
         }
         _ => Ok(()),
     }
@@ -406,6 +411,32 @@ fn check_time(call: &AppCall) -> Result<(), AppError> {
     match call {
         AppCall::TimeSetZone { zone } if zone.len() > MAX_ZONE => {
             Err(AppError::Malformed("zone too long".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Clock: a time that exists, the seven days of the week, and short texts.
+/// The ringer checks them again.
+fn check_clock(call: &AppCall) -> Result<(), AppError> {
+    let bad = |why: &str| Err(AppError::Malformed(why.into()));
+    let long = |text: &str, most: usize| text.chars().count() > most;
+    match call {
+        AppCall::ClockSay { text, .. } | AppCall::ClockFindCity { text }
+            if long(text, MAX_CLOCK_TEXT) =>
+        {
+            bad("text too long")
+        }
+        AppCall::ClockSetAlarm { name, .. } | AppCall::ClockStartTimer { name, .. }
+            if long(name, MAX_CLOCK_NAME) =>
+        {
+            bad("name too long")
+        }
+        AppCall::ClockSetAlarm {
+            hour, minute, days, ..
+        } if *hour > 23 || *minute > 59 || *days > MAX_CLOCK_DAYS => bad("no such time"),
+        AppCall::ClockStartTimer { seconds, .. } if !(1..=MAX_CLOCK_TIMER_S).contains(seconds) => {
+            bad("no such timer")
         }
         _ => Ok(()),
     }

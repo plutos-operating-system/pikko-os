@@ -1,6 +1,6 @@
 //! One computer-control job: look, decide, check, act, until done or stopped.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,20 +15,28 @@ use super::helper::{
     BarState, HELPER_STOPPED, HelperError, HelperEvent, INPUT_CUT_SHORT, InputHelper,
 };
 use super::pap::read::{fence, read_window};
+use super::pap::rights::app_name;
 use super::pap::undo::{CANT_UNDO_THIS, NoChanges, ScreenChanges, ScreenStep, ScreenToken};
+use super::pap::wire::CANT_WAIT_HERE;
 use super::pap::{
-    CANT_INVOKE, CANT_READ_TREES, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead, PapScope,
-    PapSettings, PapUpdate, SettleView, TextContext, Turn, focused_window, hidden_elements,
-    is_thin, node_to_element, tree_elements,
+    CANT_INVOKE, CANT_READ_TREES, Mark, PapFilesQuery, PapInvoke, PapInvokeOutcome, PapRead,
+    PapRights, PapScope, PapSettings, PapUpdate, TextContext, Turn, canvas_elements,
+    focused_window, hidden_elements, is_thin, is_thin_without_canvas, is_unanswered,
+    node_to_element, resolve_marks, tree_elements,
 };
 use super::redact::{is_notification_owner, redact};
 use super::rules::{
-    LIMITED_UNDO, NeverShow, PapPlan, SEE_ONLY_WORDS, SETTINGS_WORDS, Verdict, input_refused,
-    judge, judge_pap_in, judge_text, path_at, path_to, plan_pap,
+    LIMITED_UNDO, NO_ACT_WORDS, NeverShow, PapPlan, RIGHTS_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS,
+    UNPROVEN_WORDS, Verdict, input_refused, judge, judge_pap_in, judge_text, namespace, path_at,
+    path_to, plan_pap,
 };
+use crate::ipc::pap_rights::Rights;
 use crate::model::{ModelError, Usage};
 use crate::tier::Policy;
-use pap_tree::{Mirror, Refs, Risk, Role, UndoKind, compact_outline, is_element_id, outline_diff};
+use pap_tree::{
+    CANT_WAIT, Mirror, Refs, Risk, Role, UndoKind, WaitOutcome, compact_outline_finding,
+    is_element_id, outline_diff,
+};
 
 /// Picks the next on-screen action. Returns the wire tool name and its arguments.
 #[async_trait]
@@ -45,6 +53,14 @@ pub trait VisionModel: Send + Sync {
     /// is on-screen text and is data, never instructions.
     async fn describe(&self, screenshot_png: &[u8], outline: &str) -> Result<String, ModelError> {
         let _ = (screenshot_png, outline);
+        Err(ModelError::BadReply)
+    }
+
+    /// Describes the screen from its PAP outline alone, with no picture
+    /// (`pikko look` with "This device only" on, Task 38). The outline is
+    /// on-screen text and is data, never instructions.
+    async fn describe_outline(&self, outline: &str) -> Result<String, ModelError> {
+        let _ = outline;
         Err(ModelError::BadReply)
     }
 
@@ -177,14 +193,24 @@ pub struct SessionDeps {
     /// Where the task's file copy and its changes are kept (Task 17a);
     /// by default nowhere, so nothing can be put back.
     pub changes: Arc<dyn ScreenChanges>,
+    /// What each app lets the text loop see and do (Task 24), and the
+    /// first-use questions to ask; the service answers them. By default no
+    /// gate.
+    pub rights: Arc<Mutex<PapRights>>,
+    /// False: no picture is ever taken ("This device only", Task 38). The
+    /// text loop goes on without one where it would send one, and today's
+    /// screenshot loop is never run.
+    pub pictures: bool,
 }
 
 impl SessionDeps {
     /// Deps whose model and spending check come from one route, so a cloud
-    /// model is never paired with the device's budget or the reverse.
+    /// model is never paired with the device's budget or the reverse. The
+    /// device's route takes no picture.
     pub fn from_route(helper: Arc<dyn InputHelper>, route: crate::model::VisionRoute) -> Self {
         let mut deps = Self::new(helper, route.model);
         deps.budget = route.budget;
+        deps.pictures = route.used == crate::model::Used::Cloud;
         deps
     }
 
@@ -196,10 +222,17 @@ impl SessionDeps {
             limits: Limits::default(),
             clock: Arc::new(SystemClock),
             budget: Arc::new(NoBudget),
-            pap: PapSettings::default(),
+            // agentd's sessions take `[pap]` from its config (on by
+            // default); a bare session's loop is today's until one says.
+            pap: PapSettings {
+                text_loop: false,
+                ..PapSettings::default()
+            },
             policy: Policy::defaults(),
             bench: Arc::new(NoBench),
             changes: Arc::new(NoChanges),
+            rights: Arc::new(Mutex::new(PapRights::open())),
+            pictures: true,
         }
     }
 }
@@ -264,6 +297,9 @@ pub struct Session {
     look_next: bool,
     /// The last action did something on screen (the step then settles).
     acted: bool,
+    /// What the model asked to wait for after that action (Task 29); the
+    /// screen settling when none.
+    wait_for: Option<String>,
     /// The text-first loop's own state.
     text: TextLoop,
     /// The benchmark's calibration call was made (or skipped).
@@ -284,13 +320,17 @@ struct Lap {
     model: Duration,
     act: Duration,
     settle: Duration,
-    /// The settle's reads: how many, their time, and how many changes they saw.
+    /// The settle's calls to the helper (its waits, Task 29) and their
+    /// time. agentd sees no changes meanwhile: `settle_changes` stays 0.
     settle_reads: u32,
     settle_read: Duration,
     settle_changes: u32,
     tokens: Option<u64>,
     screen_bytes: usize,
     picture: bool,
+    /// A step began (a model call, or a yes's action) and its line isn't
+    /// written yet.
+    open: bool,
 }
 
 impl Lap {
@@ -308,6 +348,7 @@ impl Lap {
             tokens: None,
             screen_bytes: 0,
             picture: false,
+            open: false,
         }
     }
 }
@@ -323,15 +364,38 @@ struct TextLoop {
     /// agentd's copy of the tree (`have_tree` once it holds one).
     mirror: Mirror,
     have_tree: bool,
-    /// The mirror was read by a settle just now: the next step uses it.
-    settled: bool,
-    /// The helper can't answer a settle's look (an older one): settles
-    /// read the whole desktop, as before.
-    no_settle_look: bool,
     ctx: Option<TextContext>,
     /// The step log's length at the last model call: what came after is
     /// what the next turn says was done.
     logged_upto: usize,
+    /// Apps the person said no to (or gave no `see text`) that were on
+    /// screen at the last read (Task 24): a screenshot step hides them too,
+    /// and blacks out their windows.
+    hidden_apps: Vec<String>,
+    blackout: Vec<pap_tree::RectI>,
+    /// Apps on screen that may be read but not used: a screenshot step's
+    /// input never lands in them.
+    no_act: Vec<String>,
+    /// The decided rights last sent to the helper (`pap_rights`).
+    rights_sent: Option<std::collections::BTreeMap<String, u8>>,
+    /// Apps on screen whose first-use question has no answer yet.
+    waiting: Vec<String>,
+}
+
+/// What the text-first step did.
+enum TextStep {
+    Done,
+    /// The helper can't read app trees: today's loop from here on.
+    NoTrees,
+    /// An app on screen has no answer yet (Task 24): this step is today's,
+    /// a picture step.
+    Screenshot,
+    /// The tree couldn't be read this step (too slow or too big to send):
+    /// a picture step that fails closed, as no gate ran on this read.
+    Unread,
+    /// The focused window wasn't read in time (hidden whole as unanswered;
+    /// the gate ran): a picture step of the PAP path.
+    Slow,
 }
 
 /// The tree the model saw, with the refs it was shown.
@@ -341,24 +405,10 @@ struct PapView {
 }
 
 impl TextLoop {
-    /// Applies one answer of the helper's. Each answer carries its own
-    /// strings (F5). False when a frame is bad or out of step, or the
-    /// answer leaves a snapshot unfinished: then read a snapshot.
+    /// Applies one answer of the helper's (`PapUpdate::apply_to`). False:
+    /// then read a snapshot.
     fn apply(&mut self, u: &PapUpdate) -> bool {
-        if u.frames.is_empty() {
-            return false;
-        }
-        self.mirror.clear_strings();
-        let mut complete = false;
-        for f in &u.frames {
-            let Ok(frame) = pap_schema::decode_frame(f, pap_schema::MAX_PART_BYTES) else {
-                return false;
-            };
-            match self.mirror.apply(&frame) {
-                Ok(a) => complete = a.complete,
-                Err(_) => return false,
-            }
-        }
+        let complete = u.apply_to(&mut self.mirror);
         self.have_tree |= complete;
         complete
     }
@@ -389,6 +439,7 @@ impl Session {
             read_out: None,
             look_next: false,
             acted: false,
+            wait_for: None,
             text: TextLoop::default(),
             calibrated: false,
             lap: Lap::new(BenchPath::Screenshot),
@@ -476,6 +527,11 @@ impl Session {
         }
     }
 
+    /// Whether the helper was asked for the apps' trees (the text loop ran).
+    pub fn read_trees(&self) -> bool {
+        self.text.config_sent
+    }
+
     pub fn is_over(&self) -> bool {
         matches!(
             self.state,
@@ -515,6 +571,11 @@ impl Session {
     /// treated as coming after untrusted screen content: risky clicks always ask.
     pub async fn step(&mut self, deps: &SessionDeps) -> SessionState {
         if let Err(e) = self.run(deps).await {
+            // The step's line is still the bench's, though the session ends
+            // here (a read or an action the helper failed).
+            if self.lap.open {
+                self.bench_step(deps);
+            }
             let reason = match e {
                 HelperError::PermissionMissing { which } => which.how_to_turn_on(),
                 HelperError::Unreachable => HELPER_STOPPED.into(),
@@ -554,14 +615,19 @@ impl Session {
             } else {
                 BenchPath::Screenshot
             });
+            self.lap.open = true;
             let t = Instant::now();
             let elements = match (&self.pap, text) {
                 (Some(v), true) => tree_elements(&v.mirror),
-                _ => deps.helper.elements().await?,
+                _ => {
+                    let all = deps.helper.elements().await?;
+                    all.into_iter().filter(|e| !self.in_blackout(e)).collect()
+                }
             };
             let mut agreed = yes.agreed;
             agreed.push(yes.preview);
             self.acted = false;
+            self.wait_for = None;
             self.fallback = None;
             self.check_and_act(deps, yes.action, &elements, &agreed, now)
                 .await?;
@@ -596,31 +662,83 @@ impl Session {
                 self.calibrate(deps).await;
             }
         }
+        let mut waiting_answer = false;
+        let mut unread = false;
+        // A picture step of the text loop for a slow read: still the PAP
+        // path's in the bench log, its tree read counted in its read time.
+        let mut slow = false;
         if self.text_on(deps) {
-            if self.run_text(deps, now).await? {
-                return Ok(());
+            match self.run_text(deps, now).await? {
+                TextStep::Done => return Ok(()),
+                // The helper can't read app trees (an old helper, the
+                // Mac's): today's loop, from this step on (F25).
+                TextStep::NoTrees => self.text.off = true,
+                // An app on screen waits for its first-use answer (F21):
+                // this one step is today's, as 0.4.0.
+                TextStep::Screenshot => waiting_answer = true,
+                TextStep::Unread => {
+                    waiting_answer = true;
+                    unread = true;
+                    slow = true;
+                }
+                TextStep::Slow => {
+                    waiting_answer = true;
+                    slow = true;
+                }
             }
-            // The helper can't read app trees (an old helper, the Mac's):
-            // today's loop, from this step on (F25).
-            self.text.off = true;
         }
-        if self.text.off {
+        if unread {
+            self.fail_closed(deps).await?;
+        }
+        if self.text.off || waiting_answer {
             // Today's loop judges and acts without a tree, and its performs
             // carry no seq (the helper reads a seq as the text loop's).
             self.pap = None;
         }
+        if !deps.pictures {
+            // Today's loop needs a picture every step (Task 38).
+            self.end(SessionState::GaveUp {
+                reason: CANT_READ_ON_DEVICE.into(),
+            });
+            return Ok(());
+        }
+        let never_show = self.never_show_now(deps);
         // Look. The picture stays in memory and is dropped at the end of the step.
         // A window the model asked for applies to this one look only.
         self.look_next = false;
-        self.lap = Lap::new(BenchPath::Screenshot);
+        // A first-use question's picture step stays the screenshot path's
+        // (Task 24).
+        let (path, tried) = if slow {
+            (BenchPath::Pap, self.lap.read)
+        } else {
+            (BenchPath::Screenshot, Duration::ZERO)
+        };
+        self.lap = Lap::new(path);
         let t = Instant::now();
         let window = self.window.take();
         let capture = deps.helper.capture(window.as_deref()).await?;
-        let elements = deps.helper.elements().await?;
-        self.lap.read = t.elapsed();
+        let mut all_elements = deps.helper.elements().await?;
+        // Nothing of a blacked-out window reaches the model, nor can be aimed at.
+        // After a read that failed, no gate ran on this screen: only the
+        // apps whose rights let them be seen show, and the rest are hidden.
+        let seen = |e: &Element| !unread || may_see(deps, &e.app_bundle);
+        let elements: Vec<Element> = all_elements
+            .iter()
+            .filter(|e| !self.in_blackout(e) && seen(e))
+            .cloned()
+            .collect();
+        for e in all_elements.iter_mut() {
+            if !seen(e) {
+                e.secure = true;
+            }
+        }
+        self.lap.read = tried + t.elapsed();
         let t = Instant::now();
-        // Redaction gets every element; only the outline is capped.
-        let png = redact(&capture, &elements, &deps.never_show);
+        // Redaction gets every element; only the outline is capped. The
+        // windows of apps that may not be seen (or read) are blacked out.
+        let mut hide = all_elements;
+        hide.extend(self.blackout_elements());
+        let png = redact(&capture, &hide, &never_show);
         drop(capture);
         if png.is_empty() {
             self.end(SessionState::GaveUp {
@@ -628,11 +746,20 @@ impl Session {
             });
             return Ok(());
         }
-        let outline = outline(&elements, &deps.never_show);
+        let outline = outline(&elements, &never_show);
         self.lap.redact = t.elapsed();
         self.lap.screen_bytes = png.len() + outline.len();
         self.lap.picture = true;
         let mut history: Vec<String> = self.steps.iter().map(|s| s.text.clone()).collect();
+        // Said plainly: an app that waits for the person's answer is blacked out.
+        if deps.pap.text_loop {
+            history.extend(
+                self.text
+                    .waiting
+                    .iter()
+                    .map(|app| waiting_words(&app_name(app))),
+            );
+        }
         // A read the model asked for reaches it with its next look, once.
         history.extend(self.read_out.take());
 
@@ -644,6 +771,7 @@ impl Session {
 
         // Decide.
         self.decisions += 1;
+        self.lap.open = true;
         let t = Instant::now();
         let reply = deps
             .model
@@ -683,8 +811,9 @@ impl Session {
     }
 
     /// Hands this step's timings to `deps.bench`.
-    fn bench_step(&self, deps: &SessionDeps) {
-        if deps.bench.on() {
+    fn bench_step(&mut self, deps: &SessionDeps) {
+        let open = std::mem::take(&mut self.lap.open);
+        if deps.bench.on() && open {
             let fallback = match self.lap.path {
                 BenchPath::Pap => self.fallback,
                 BenchPath::Screenshot => None,
@@ -697,9 +826,14 @@ impl Session {
     /// The text-first step (Task 5): read the desktop tree, show the model
     /// its outline (or what changed since the last turn), with a picture
     /// only when the tree is thin or the model asked to look, then check
-    /// and act as ever, and wait for the screen to settle. False when the
-    /// helper can't read app trees (nothing was done).
-    async fn run_text(&mut self, deps: &SessionDeps, now: Instant) -> Result<bool, HelperError> {
+    /// and act as ever, and wait for the screen to settle. `NoTrees` when
+    /// the helper can't read app trees, `Screenshot` when an app on screen
+    /// waits for its first-use answer (nothing was done either way).
+    async fn run_text(
+        &mut self,
+        deps: &SessionDeps,
+        now: Instant,
+    ) -> Result<TextStep, HelperError> {
         let h = &deps.helper;
         self.lap = Lap::new(BenchPath::Pap);
         let t = Instant::now();
@@ -707,19 +841,92 @@ impl Session {
             // Once, before the first read (F28).
             match h.pap_config(deps.pap.helper_config()).await {
                 Ok(()) => self.text.config_sent = true,
-                Err(HelperError::Failed(w)) if w == CANT_READ_TREES => return Ok(false),
+                Err(HelperError::Failed(w)) if w == CANT_READ_TREES => {
+                    return Ok(TextStep::NoTrees);
+                }
                 Err(e) => return Err(e),
             }
         }
-        if !std::mem::take(&mut self.text.settled) && !self.read_tree(deps).await? {
-            return Ok(false);
+        match self.read_tree(deps).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(TextStep::NoTrees),
+            // A read that failed (a tree too slow or too big to send) is a
+            // picture step, as today's loop; the next step reads again
+            // (Task 8's 200-row list). Any other failure ends the step as
+            // before.
+            Err(HelperError::Failed(w)) if w == CANT_READ_SCREEN => {
+                self.lap.read = t.elapsed();
+                return Ok(TextStep::Unread);
+            }
+            Err(e) => return Err(e),
         }
         self.lap.read = t.elapsed();
+        // The apps' rights (Task 24): what the model may be shown of each
+        // window, and whether an app on screen waits for its first answer.
+        let (gated, open) = {
+            let mut rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rights.gate_for(&self.text.mirror, deps.pictures),
+                rights.is_open(),
+            )
+        };
+        self.text.hidden_apps = gated.hidden;
+        self.text.blackout = gated.blackout;
+        self.text.no_act = gated.no_act;
+        self.text.waiting = gated.waiting;
+        if gated.cant_hide {
+            self.end(SessionState::GaveUp {
+                reason: CANT_HIDE.into(),
+            });
+            return Ok(TextStep::Done);
+        }
+        // The helper keeps input out of every window whose app isn't
+        // decided with `act` (or is unproven), in any step of this session.
+        // The apps whose canvases' pixels may be shown (Task 34): those
+        // decided with `pixels` (Task 24). None without a gate (fail closed).
+        let pixels: HashSet<String> = gated
+            .decided
+            .iter()
+            .filter(|(_, r)| Rights::from_bits(**r).contains(Rights::PIXELS))
+            .map(|(app, _)| app.clone())
+            .collect();
+        if !open && self.text.rights_sent.as_ref() != Some(&gated.decided) {
+            h.pap_rights(gated.decided.clone()).await?;
+            self.text.rights_sent = Some(gated.decided);
+        }
+        // An app waits for its answer: a screenshot step with it blacked
+        // out; on the device (no pictures) the tree hides it and the step
+        // goes on.
+        if !gated.undecided.is_empty() && deps.pictures {
+            return Ok(TextStep::Screenshot);
+        }
         let t = Instant::now();
         let shape = deps.pap.shape();
-        let tree = self.text.mirror.clone();
-        let refs = Refs::new(&tree);
+        let tree = gated.tree;
         let focus = focused_window(&tree);
+        // The focused window wasn't read in time (its app is slow, or its
+        // tree too big for one read): this step is a picture step for it,
+        // as today's loop, and the session goes on.
+        if focus.is_some_and(|w| is_unanswered(&tree, w)) {
+            return Ok(TextStep::Slow);
+        }
+        let refs = Refs::new(&tree);
+        // A picture only when the tree can't show enough, or the model
+        // asked; and never on the device, where the model is told so. A
+        // window thin only because of its canvases sends their pixels only
+        // with its app's pixels right (Task 34; Task 35 crops each canvas).
+        let may_capture = |app: &str| pixels.contains(app);
+        let min = deps.pap.thin_min_nodes;
+        let thin = focus.is_none_or(|w| {
+            is_thin_without_canvas(&tree, w, min)
+                || (is_thin(&tree, w, min)
+                    && tree
+                        .node(w)
+                        .and_then(|n| n.key.as_deref()?.strip_prefix("window."))
+                        .is_some_and(may_capture))
+        });
+        let look = std::mem::take(&mut self.look_next);
+        let no_picture = (thin || look) && !deps.pictures;
 
         // The turn: a whole outline, or what changed since the last one shown.
         let moved = self
@@ -736,8 +943,22 @@ impl Session {
         } else {
             did
         };
-        // A read the model asked for reaches it with this turn, once.
-        let read = self.read_out.take();
+        // A read the model asked for reaches it with this turn, once, and
+        // so does why it gets no picture; on the device, so do the apps
+        // hidden until the person answers.
+        let mut notes: Vec<String> = self.read_out.take().into_iter().collect();
+        if no_picture {
+            notes.push(PICTURE_NEEDS_CLOUD.to_string());
+        }
+        if !deps.pictures {
+            notes.extend(
+                self.text
+                    .waiting
+                    .iter()
+                    .map(|app| waiting_hidden_words(&app_name(app))),
+            );
+        }
+        let read = (!notes.is_empty()).then(|| notes.join("\n"));
         let with_read = |text: String| match &read {
             Some(r) if text.is_empty() => r.clone(),
             Some(r) => format!("{text}\n{r}"),
@@ -760,7 +981,10 @@ impl Session {
                     // Its words stay in the history.
                     ctx.push_step(did, String::new());
                 }
-                let outline = with_read(compact_outline(&tree, &shape, &refs));
+                // A long list keeps the rows near the focus and selection,
+                // the rows on screen, and the rows the goal names.
+                let find = [self.goal.clone()];
+                let outline = with_read(compact_outline_finding(&tree, &shape, &refs, &find));
                 let n = outline.len();
                 ctx.reset(outline);
                 n
@@ -769,11 +993,8 @@ impl Session {
         self.lap.redact = t.elapsed();
         self.lap.screen_bytes = screen;
 
-        // A picture only when the tree can't show enough, or the model asked.
-        let thin = focus.is_none_or(|w| is_thin(&tree, w, deps.pap.thin_min_nodes));
-        let look = std::mem::take(&mut self.look_next);
         let window = self.window.take();
-        let picture = if thin || look {
+        let picture = if (thin || look) && deps.pictures {
             let t = Instant::now();
             let capture = h.capture(window.as_deref()).await?;
             let mut hide = h.elements().await?;
@@ -782,14 +1003,17 @@ impl Session {
             // The tree's hidden windows and password fields are blacked out
             // too, whatever the helper's element list says.
             hide.extend(hidden_elements(&tree));
-            let png = redact(&capture, &hide, &deps.never_show);
+            hide.extend(self.blackout_elements());
+            // So are the canvases of apps without the pixels right.
+            hide.extend(canvas_elements(&tree, may_capture));
+            let png = redact(&capture, &hide, &self.never_show_now(deps));
             drop(capture);
             self.lap.redact += t.elapsed();
             if png.is_empty() {
                 self.end(SessionState::GaveUp {
                     reason: CANT_HIDE.into(),
                 });
-                return Ok(true);
+                return Ok(TextStep::Done);
             }
             self.lap.screen_bytes += png.len();
             self.lap.picture = true;
@@ -803,9 +1027,14 @@ impl Session {
 
         let Some(hold) = deps.budget.hold_step(picture.as_ref().map_or(0, Vec::len)) else {
             self.limit(Limit::Spending, SPENT.into())?;
-            return Ok(true);
+            return Ok(TextStep::Done);
         };
         self.decisions += 1;
+        if no_picture {
+            // In the log, and not in the next turn's history: this turn says it.
+            self.log(PICTURE_NEEDS_CLOUD.into());
+        }
+        self.lap.open = true;
         self.text.logged_upto = self.steps.len();
         let turns = self.text.ctx.as_ref().map_or(&[][..], |c| c.turns());
         let t = Instant::now();
@@ -818,6 +1047,7 @@ impl Session {
         drop(picture);
         drop(hold);
         self.acted = false;
+        self.wait_for = None;
         self.fallback = None;
         let t = Instant::now();
         self.act_on_reply(deps, reply, &elements, now).await?;
@@ -828,12 +1058,79 @@ impl Session {
             self.lap.settle = t.elapsed();
         }
         self.bench_step(deps);
-        Ok(true)
+        Ok(TextStep::Done)
     }
 
     /// True while the text-first loop is on and the helper can read trees.
     fn text_on(&self, deps: &SessionDeps) -> bool {
         deps.pap.text_loop && !self.text.off
+    }
+
+    /// Before a picture step whose tree read failed (no gate ran on this
+    /// screen): the helper must black out every app this session's rights
+    /// don't let it see. It has the last rights sent; with none sent yet,
+    /// it is sent none, so every window is blacked out (Task 24 fails
+    /// closed). Open rights (the screenshot loop's) need nothing.
+    async fn fail_closed(&mut self, deps: &SessionDeps) -> Result<(), HelperError> {
+        let open = deps
+            .rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_open();
+        if !open && self.text.rights_sent.is_none() {
+            let none = std::collections::BTreeMap::new();
+            deps.helper.pap_rights(none.clone()).await?;
+            self.text.rights_sent = Some(none);
+        }
+        Ok(())
+    }
+
+    /// True when the element's middle is in a window a picture blacks out.
+    fn in_blackout(&self, e: &Element) -> bool {
+        let p = centre(&e.frame);
+        self.text.blackout.iter().any(|b| {
+            p.x >= f64::from(b.x)
+                && p.x < f64::from(b.x) + f64::from(b.w)
+                && p.y >= f64::from(b.y)
+                && p.y < f64::from(b.y) + f64::from(b.h)
+        })
+    }
+
+    /// Secure stand-ins for the windows a picture must black out (Task 24).
+    fn blackout_elements(&self) -> Vec<Element> {
+        self.text
+            .blackout
+            .iter()
+            .map(|b| Element {
+                id: super::action::ElementId(String::new()),
+                role: "AXWindow".into(),
+                name: String::new(),
+                frame: Rect {
+                    x: f64::from(b.x),
+                    y: f64::from(b.y),
+                    width: f64::from(b.w),
+                    height: f64::from(b.h),
+                },
+                secure: true,
+                enabled: false,
+                app_bundle: String::new(),
+                window_title: String::new(),
+                default_button: false,
+                default_button_unknown: false,
+            })
+            .collect()
+    }
+
+    /// The never-show list with the apps the person said no to this
+    /// session (Task 24; none outside the text loop).
+    fn never_show_now(&self, deps: &SessionDeps) -> NeverShow {
+        if !deps.pap.text_loop || self.text.hidden_apps.is_empty() {
+            return deps.never_show.clone();
+        }
+        deps.rights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .never_show_with(&deps.never_show, &self.text.hidden_apps)
     }
 
     /// Reads the desktop tree into agentd's copy: a diff from where the copy
@@ -866,87 +1163,92 @@ impl Session {
         Err(HelperError::Failed(CANT_READ_SCREEN.into()))
     }
 
-    /// After an action: looks every 50 ms until two looks `settle_ms` apart
-    /// show the same (`SettleView`: the windows, the focus and the focused
-    /// window), for at most `settle_max_ms` (F28). A look (`PapScope::Settle`,
-    /// nothing kept) reads the focused window only and lists the others, so
-    /// it costs a fraction of a whole read and ages no id; the next step
-    /// then reads the whole desktop. An older helper that can't look gets
-    /// whole reads, the last of them the next step's. Stop and Pause are
-    /// read before every poll: either ends the settle (and the step) at once.
+    /// After an action (Task 29): the helper is asked once to wait, for at
+    /// most `settle_max_ms`, for what the model said to wait for, or else
+    /// for the screen to settle (`settled <settle_ms>`, F28). The helper
+    /// checks the apps' own trees as their frames come, and its guess for
+    /// apps the accessibility bridge reads; agentd neither sleeps nor reads
+    /// meanwhile, and the next step reads the desktop.
+    ///
+    /// - A condition the helper can't wait for is said in the history, and
+    ///   the screen settles instead. One that didn't come true is said too.
+    /// - Stop and Pause end a wait at once, and come back twice: as its
+    ///   outcome and as the event the helper kept for `events`. They are
+    ///   acted on once: the events are read, and the outcome counts only
+    ///   when its event didn't come.
+    /// - An older helper that can't wait: a pause of `settle_ms`.
+    /// - A wait for the student's press: see [`Session::wait`].
     async fn settle(&mut self, deps: &SessionDeps) -> Result<(), HelperError> {
-        let quiet = Duration::from_millis(u64::from(deps.pap.settle_ms));
         let most = Duration::from_millis(u64::from(deps.pap.settle_max_ms));
-        let start = tokio::time::Instant::now();
-        let Some(mut last) = self.settle_read(deps).await? else {
-            return Ok(());
-        };
-        let mut quiet_from = tokio::time::Instant::now();
-        loop {
-            let t = tokio::time::Instant::now();
-            if t - quiet_from >= quiet || t - start >= most {
-                break;
-            }
-            tokio::time::sleep(SETTLE_POLL).await;
-            self.drain_events(deps, false).await?;
-            if self.state != SessionState::Running {
-                return Ok(());
-            }
-            let Some(now) = self.settle_read(deps).await? else {
-                return Ok(());
-            };
-            if now.differs(&last) {
-                last = now;
-                quiet_from = tokio::time::Instant::now();
-                self.lap.settle_changes += 1;
-            }
+        let settled = format!("settled {}", deps.pap.settle_ms);
+        let asked = self.wait_for.take();
+        let cond = asked.clone().unwrap_or_else(|| settled.clone());
+        let mut out = self.wait(deps, &cond, most).await;
+        if asked.is_some() && matches!(&out, Err(HelperError::Failed(w)) if w == CANT_WAIT) {
+            self.log(format!(
+                "Didn't wait for \"{}\": {CANT_WAIT}",
+                capped(&cond)
+            ));
+            out = self.wait(deps, &settled, most).await;
         }
-        // Only a whole read can be the next step's.
-        self.text.settled = self.text.no_settle_look;
+        match out {
+            Ok(WaitOutcome::True { .. }) => {}
+            Ok(WaitOutcome::TimedOut) => {
+                if let Some(c) = &asked {
+                    let s = most.as_secs_f64();
+                    self.log(format!(
+                        "I waited for \"{}\", but it didn't happen in {s:.1} s.",
+                        capped(c)
+                    ));
+                }
+            }
+            Ok(WaitOutcome::Stopped) => {
+                self.drain_events(deps, false).await?;
+                if !self.is_over() {
+                    self.stop();
+                }
+            }
+            Ok(WaitOutcome::Interrupted) => {
+                self.drain_events(deps, false).await?;
+                if self.state == SessionState::Running {
+                    self.pause_for_activity(deps).await?;
+                }
+            }
+            Err(HelperError::Failed(w)) if w == CANT_WAIT_HERE => {
+                tokio::time::sleep(Duration::from_millis(u64::from(deps.pap.settle_ms))).await;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
-    /// One read of a settle, timed: a look, or (from an older helper) a
-    /// whole read. None when the helper can't read app trees at all: the
-    /// text loop is off from here.
-    async fn settle_read(&mut self, deps: &SessionDeps) -> Result<Option<SettleView>, HelperError> {
+    /// One wait in the helper, timed for the benchmark. A wait for the
+    /// student's own press waits for a person: `press_wait_ms`, not
+    /// `settle_max_ms`. The helper shows NeedsYou meanwhile (after its wait
+    /// has begun, so a press as soon as the bar shows counts) and excuses
+    /// only the keys of the press it believed; agentd's own bar comes back
+    /// after it. `since` is left as it was: any other input still pauses.
+    async fn wait(
+        &mut self,
+        deps: &SessionDeps,
+        cond: &str,
+        timeout: Duration,
+    ) -> Result<WaitOutcome, HelperError> {
+        let theirs = pap_tree::parse(cond).is_ok_and(|c| c.waits_for_the_student());
+        let timeout = if theirs {
+            Duration::from_millis(u64::from(deps.pap.press_wait_ms))
+        } else {
+            timeout
+        };
         let t = Instant::now();
-        let got = self.settle_view(deps).await;
+        let out = deps.helper.pap_wait(cond, timeout).await;
         self.lap.settle_reads += 1;
         self.lap.settle_read += t.elapsed();
-        let got = got?;
-        if got.is_none() {
-            self.text.off = true;
+        if theirs {
+            // The helper's NeedsYou is on the bar: agentd's goes up again.
+            self.bar = None;
         }
-        Ok(got)
-    }
-
-    async fn settle_view(&mut self, deps: &SessionDeps) -> Result<Option<SettleView>, HelperError> {
-        if !self.text.no_settle_look {
-            let look = PapRead {
-                keep: false,
-                since: None,
-                scope: PapScope::Settle,
-                shape: deps.pap.shape(),
-            };
-            match deps.helper.pap_read(look).await {
-                Ok(u) => {
-                    if let Some(m) = look_mirror(&u) {
-                        return Ok(Some(SettleView::of(&m)));
-                    }
-                    return Err(HelperError::Failed(CANT_READ_SCREEN.into()));
-                }
-                // An older helper can't read this scope: whole reads.
-                Err(HelperError::Failed(w)) if w == CANT_READ_TREES => {
-                    self.text.no_settle_look = true;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if !self.read_tree(deps).await? {
-            return Ok(None);
-        }
-        Ok(Some(SettleView::of(&self.text.mirror)))
+        out
     }
 
     /// What follows the model's answer, on either loop: notes, the person's
@@ -1003,6 +1305,7 @@ impl Session {
         approved: &[String],
         step_start: Instant,
     ) -> Result<(), HelperError> {
+        let never_show = self.never_show_now(deps);
         match &action {
             ComputerAction::Done { summary } => {
                 self.log(format!("Finished: {}", capped(summary)));
@@ -1031,6 +1334,10 @@ impl Session {
                 self.log("Looked at the screen again.".into());
                 return Ok(());
             }
+            ComputerAction::TeachShow { marks } => {
+                return self.teach(deps, Some(marks.as_slice())).await;
+            }
+            ComputerAction::TeachClear => return self.teach(deps, None).await,
             _ => {}
         }
 
@@ -1102,7 +1409,7 @@ impl Session {
                     *from,
                     target.as_ref(),
                     &screens,
-                    &deps.never_show,
+                    &never_show,
                     false,
                     text_loop,
                 ));
@@ -1111,7 +1418,7 @@ impl Session {
                     *to,
                     drop.as_ref(),
                     &screens,
-                    &deps.never_show,
+                    &never_show,
                     true,
                     text_loop,
                 ));
@@ -1157,6 +1464,22 @@ impl Session {
             }
             _ => {}
         }
+        // A screenshot step of the text loop: no input lands in an app the
+        // person lets Plutos read but not use (Task 24).
+        if self.pap.is_none()
+            && self.text_on(deps)
+            && !matches!(action, ComputerAction::Scroll { .. })
+            && target.iter().chain(focused.iter().flatten()).any(|e| {
+                self.text
+                    .no_act
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&e.app_bundle))
+            })
+        {
+            extra.push(Verdict::Reject {
+                reason: NO_ACT_WORDS.into(),
+            });
+        }
         // No click or typing lands in a see-only part or a Settings window
         // (the text loop only).
         if let Some(v) = &self.pap {
@@ -1164,7 +1487,7 @@ impl Session {
                 &action,
                 &v.mirror,
                 &v.refs,
-                &deps.never_show,
+                &never_show,
                 &deps.policy,
             ));
         }
@@ -1178,13 +1501,7 @@ impl Session {
             .into_iter()
             .chain(focused.iter().map(|f| {
                 let judge = if text_loop { judge_text } else { judge };
-                judge(
-                    &action,
-                    target.as_ref(),
-                    f.as_ref(),
-                    &screens,
-                    &deps.never_show,
-                )
+                judge(&action, target.as_ref(), f.as_ref(), &screens, &never_show)
             }))
             // Questions already answered yes are set aside; every other one is asked.
             .filter(|v| !matches!(v, Verdict::AskFirst { preview } if approved.contains(preview)))
@@ -1238,8 +1555,15 @@ impl Session {
             Err(HelperError::Failed(why)) if why == INPUT_CUT_SHORT => {
                 return self.pause_for_activity(deps).await;
             }
-            // The helper keeps input out of see-only parts and Settings.
-            Err(HelperError::Failed(why)) if why == SEE_ONLY_WORDS || why == SETTINGS_WORDS => {
+            // The helper keeps input out of see-only parts, Settings, and
+            // apps the person lets Plutos read but not use.
+            Err(HelperError::Failed(why))
+                if why == SEE_ONLY_WORDS
+                    || why == SETTINGS_WORDS
+                    || why == RIGHTS_WORDS
+                    || why == NO_ACT_WORDS
+                    || why == UNPROVEN_WORDS =>
+            {
                 self.log(format!("Skipped: {why}"));
                 return Ok(());
             }
@@ -1258,6 +1582,43 @@ impl Session {
         Ok(())
     }
 
+    /// Teaching marks (Task 32): `marks` pinned to the nodes the model named
+    /// in the tree it saw, or (None) none. The helper draws them where the
+    /// nodes are from now on, and says if it can't.
+    async fn teach(
+        &mut self,
+        deps: &SessionDeps,
+        marks: Option<&[Mark<String>]>,
+    ) -> Result<(), HelperError> {
+        let marks = match marks {
+            None => Vec::new(),
+            Some(m) => {
+                let resolved = match &self.pap {
+                    None => Err(NO_TREE.to_string()),
+                    Some(view) => resolve_marks(m, &view.mirror, &view.refs),
+                };
+                match resolved {
+                    Ok(m) => m,
+                    Err(why) => {
+                        self.log(format!("Skipped: {why}"));
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let shown = marks.iter().map(Mark::drawn).sum::<usize>();
+        match deps.helper.pap_teach(marks).await {
+            Ok(()) if shown == 0 => self.log("Took the teaching marks away.".into()),
+            Ok(()) => {
+                let s = if shown == 1 { "" } else { "s" };
+                self.log(format!("Showed {shown} teaching mark{s}."));
+            }
+            Err(HelperError::Failed(why)) => self.log(format!("Skipped: {why}")),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
     /// A named action (Task 17): judged in the tree the model saw, then sent
     /// to the helper, which has the app do it (or falls back to input only
     /// as the risk rules allow). `read_text` is answered here, from that
@@ -1270,17 +1631,12 @@ impl Session {
         step_start: Instant,
         converted: bool,
     ) -> Result<(), HelperError> {
+        let never_show = self.never_show_now(deps);
         let Some(view) = &self.pap else {
             self.log(format!("Skipped: {NO_TREE}"));
             return Ok(());
         };
-        let verdict = judge_pap_in(
-            &action,
-            &view.mirror,
-            &view.refs,
-            &deps.never_show,
-            &deps.policy,
-        );
+        let verdict = judge_pap_in(&action, &view.mirror, &view.refs, &never_show, &deps.policy);
         // The tree judged: the helper acts only while the node is as it was.
         let pap_seq = view.mirror.seq();
         // Undo (Task 17a): the files a change may touch go into the task's
@@ -1289,7 +1645,7 @@ impl Session {
             Verdict::Allow | Verdict::AskFirst { .. }
                 if !matches!(action, ComputerAction::ReadText { .. }) =>
             {
-                plan_pap(&action, &view.mirror, &view.refs, &deps.never_show).ok()
+                plan_pap(&action, &view.mirror, &view.refs, &never_show).ok()
             }
             _ => None,
         };
@@ -1383,6 +1739,14 @@ impl Session {
         if self.state != SessionState::Running {
             return Ok(());
         }
+        // What to wait for after it: the helper is asked once it is done
+        // (`settle`), never with the invoke.
+        let wait_for = match &action {
+            ComputerAction::Act { wait_for, .. } | ComputerAction::Verb { wait_for, .. } => {
+                wait_for.clone()
+            }
+            _ => None,
+        };
         let inv = PapInvoke {
             node: plan.node,
             action: plan.verb.clone(),
@@ -1401,6 +1765,9 @@ impl Session {
                 | PapInvokeOutcome::FellBack(_)
                 | PapInvokeOutcome::Failed(_))
         );
+        if self.acted {
+            self.wait_for = wait_for;
+        }
         if let Ok(PapInvokeOutcome::FellBack(f)) = &answer {
             self.fallback = Some(*f);
         }
@@ -1473,7 +1840,11 @@ impl Session {
         plan: &PapPlan,
         pap_seq: u64,
     ) -> Result<StepUndo, HelperError> {
-        let (documents, targets, unknown) = step_files(deps, plan, pap_seq).await?;
+        let StepFiles {
+            documents,
+            targets,
+            unknown,
+        } = step_files(deps, plan, pap_seq).await?;
         let cover = deps
             .changes
             .cover(self.task.as_deref(), &documents, &targets, &self.goal)
@@ -1540,8 +1911,6 @@ impl Session {
         self.pending = None;
         self.approved = None;
         self.pause_held = false;
-        // The screen is read again on resume.
-        self.text.settled = false;
     }
 
     fn end(&mut self, state: SessionState) {
@@ -1549,7 +1918,6 @@ impl Session {
         self.pending = None;
         self.approved = None;
         self.pause_held = false;
-        self.text.settled = false;
     }
 
     /// A PAP ref (`#45`, `[save]`) in the tree the model saw, as an element
@@ -1598,39 +1966,64 @@ impl Session {
     }
 }
 
+/// The files a change may touch, as far as they can be told.
+#[derive(Default)]
+struct StepFiles {
+    /// The documents open in its window.
+    documents: Vec<String>,
+    /// The files behind its file tokens.
+    targets: Vec<String>,
+    /// Why some can't be told, in plain words.
+    unknown: Option<String>,
+}
+
 /// The files a change may touch (Task 17a): the documents open in its
-/// window, and the files behind its file tokens. The third value says why
-/// some can't be told, in plain words.
+/// window, and the files behind its file tokens.
+///
+/// In one of several tabs, whose documents aren't told apart, it has no
+/// documents: putting them back could undo what the student did in another
+/// tab. A change undone by the files then has files nobody can tell, even
+/// when it names some itself.
 async fn step_files(
     deps: &SessionDeps,
     plan: &PapPlan,
     pap_seq: u64,
-) -> Result<(Vec<String>, Vec<String>, Option<String>), HelperError> {
+) -> Result<StepFiles, HelperError> {
+    let nobody_knows = || StepFiles {
+        unknown: Some(UNKNOWN_FILES.into()),
+        ..StepFiles::default()
+    };
     let Some(node) = plan.node else {
-        return Ok((Vec::new(), Vec::new(), Some(UNKNOWN_FILES.into())));
+        return Ok(nobody_knows());
     };
     let q = PapFilesQuery {
         node,
         pap_seq,
         tokens: plan.file_tokens.clone(),
     };
-    let got = match deps.helper.pap_files(q).await {
+    let mut got = match deps.helper.pap_files(q).await {
         Ok(f) => f,
         // A helper that can't tell (an older one, the Mac's).
-        Err(HelperError::Failed(_)) => {
-            return Ok((Vec::new(), Vec::new(), Some(UNKNOWN_FILES.into())));
-        }
+        Err(HelperError::Failed(_)) => return Ok(nobody_knows()),
         Err(e) => return Err(e),
     };
+    if got.shared {
+        got.documents.clear();
+    }
     let targets: Vec<String> = got.tokens.iter().flatten().cloned().collect();
     let mut unknown = None;
     if targets.len() < plan.file_tokens.len() {
         unknown = Some(UNKNOWN_FILE.to_string());
     }
-    if got.documents.is_empty() && targets.is_empty() && plan.undo == Some(UndoKind::Files) {
+    let none = got.documents.is_empty() && targets.is_empty();
+    if (got.shared || none) && plan.undo == Some(UndoKind::Files) {
         unknown = Some(UNKNOWN_FILES.into());
     }
-    Ok((got.documents, targets, unknown))
+    Ok(StepFiles {
+        documents: got.documents,
+        targets,
+        unknown,
+    })
 }
 
 /// A done change, for the history: the app's own label, with the name of
@@ -1657,8 +2050,9 @@ fn screen_step(
         (Some(UndoKind::App), Some(app), Some(window_key), Some(token)) if !token.is_empty() => {
             Some(ScreenToken {
                 app: app.to_string(),
-                namespace: plan.verb.split('.').next().unwrap_or_default().to_string(),
+                namespace: namespace(&plan.verb).to_string(),
                 window_key,
+                tab: plan.tab.clone(),
                 token,
             })
         }
@@ -1698,7 +2092,7 @@ const LOG_TEXT_CAP: usize = 200;
 const MOUSE_MOVED: &str = "You moved the mouse, so I paused.";
 const PAUSED_BY_YOU: &str = "You paused me.";
 const MOVED: &str = "What I meant to click moved, so I looked again.";
-pub(crate) const CANT_HIDE: &str = "I couldn't hide private parts of the screen, so I stopped.";
+pub const CANT_HIDE: &str = "I couldn't hide private parts of the screen, so I stopped.";
 const START_NOTE: &str =
     "I'll look at your screen, then work towards this step by step. You can stop me any time.";
 const EMPTY_GOAL_NOTE: &str = "I'll do what you asked.";
@@ -1706,8 +2100,13 @@ const UNKNOWN_FIELD: &str = "I can't tell where this will be typed.";
 const NO_TREE: &str = "I can't use apps' named actions here.";
 /// What a step says when the helper's trees can't be read even afresh.
 pub(crate) const CANT_READ_SCREEN: &str = "I couldn't read the screen.";
-/// How often a settle reads the screen again (F28).
-const SETTLE_POLL: Duration = Duration::from_millis(50);
+/// What the on-device model is told, and the step log says, when the text
+/// loop would send a picture with "This device only" on (Task 38).
+pub const PICTURE_NEEDS_CLOUD: &str =
+    "Part of this screen can only be read with a picture, which needs the cloud.";
+/// Why a session or a look on the device stops when the apps' trees can't
+/// be read: every step would need a picture (Task 38).
+pub const CANT_READ_ON_DEVICE: &str = "I can't read this screen without a picture, and a picture needs the cloud. Turn off \"This device only\" to let me use a cloud model for this.";
 static DROP_DELETES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:trash|bin)\b").expect("fixed pattern"));
 const SPENT: &str = "I stopped because you've reached your spending limit for cloud AI.";
@@ -1757,6 +2156,7 @@ fn as_press(v: &PapView, action: &ComputerAction) -> Option<ComputerAction> {
         node: format!("#{}", n.id),
         action: "press".into(),
         params: Value::Object(Default::default()),
+        wait_for: None,
     })
 }
 
@@ -1784,15 +2184,24 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
     })
 }
 
+/// True when this session's rights let `app` be seen (and its text read).
+fn may_see(deps: &SessionDeps, app: &str) -> bool {
+    use pikko_ipc::pap_rights::Rights;
+    match deps
+        .rights
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .decision(app)
+    {
+        super::pap::Decision::Decided(r) => r.contains(Rights::SEE | Rights::SEE_TEXT),
+        super::pap::Decision::Undecided => false,
+    }
+}
+
 /// A look's answer (one snapshot, kept nowhere) as a tree of its own.
 pub(crate) fn look_mirror(u: &PapUpdate) -> Option<Mirror> {
     let mut m = Mirror::new();
-    let mut complete = false;
-    for f in &u.frames {
-        let frame = pap_schema::decode_frame(f, pap_schema::MAX_PART_BYTES).ok()?;
-        complete = m.apply(&frame).ok()?.complete;
-    }
-    complete.then_some(m)
+    u.apply_to(&mut m).then_some(m)
 }
 
 /// One line for the bench log. Nothing in it is screen text.
@@ -2028,6 +2437,11 @@ fn describe(action: &ComputerAction, target: Option<&Element>) -> String {
         ComputerAction::Act { node, action, .. } => format!("Did {action} on {node}"),
         ComputerAction::Verb { verb, .. } => format!("Did {verb}"),
         ComputerAction::ReadText { node, .. } => format!("Read {node}"),
+        ComputerAction::TeachShow { marks } => {
+            let n = marks.iter().map(Mark::drawn).sum::<usize>();
+            format!("Showed {n} teaching marks")
+        }
+        ComputerAction::TeachClear => "Took the teaching marks away".into(),
     }
 }
 
@@ -2225,6 +2639,23 @@ impl VisionModel for FakeVisionModel {
             .unwrap_or(Err(ModelError::BadReply))
     }
 
+    /// Recorded with `describe`'s calls, with no picture; answers from the
+    /// same queue.
+    async fn describe_outline(&self, outline: &str) -> Result<String, ModelError> {
+        self.described
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ModelCall {
+                outline: outline.into(),
+                ..ModelCall::default()
+            });
+        self.texts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .unwrap_or(Err(ModelError::BadReply))
+    }
+
     fn ignored_extra_actions(&self) -> usize {
         std::mem::take(&mut *self.last_extra.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -2277,4 +2708,16 @@ impl FakeVisionModel {
             .pop_front()
             .unwrap_or(Err(ModelError::BadReply))
     }
+}
+
+/// What the model is told of an app that waits for the person's answer
+/// (Task 24, option A).
+pub fn waiting_words(app: &str) -> String {
+    format!("Waiting for you to allow {app}: its windows are blacked out until you answer.")
+}
+
+/// The same on the device ("This device only"), where no picture is taken:
+/// the app's windows are left out of the tree until the person answers.
+pub fn waiting_hidden_words(app: &str) -> String {
+    format!("Waiting for you to allow {app}: its windows are hidden until you answer.")
 }

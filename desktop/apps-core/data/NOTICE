@@ -1,0 +1,8 @@
+The cities in Plutos Clock come from GeoNames (https://www.geonames.org), files
+cities15000.zip, countryInfo.txt and admin1CodesASCII.txt, licensed under
+Creative Commons Attribution 4.0 (https://creativecommons.org/licenses/by/4.0/).
+Data was downloaded on 2026-12-17 and converted by tools/build_cities.py, which
+keeps the capitals and the cities with 100,000 people or more.
+Cities are looked up on the device; no network is used when the app runs.
+
+cities.tsv sha256: c827011d3731dfbcdcaac2dca0cb00625c409123af7bbb72ea71e565da55786d

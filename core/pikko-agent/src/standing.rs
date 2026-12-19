@@ -975,7 +975,7 @@ impl Service {
             ctx,
             STOP.scope(
                 due.stop.clone(),
-                self.ask_scoped(&prompt, false, Some(&scope), &progress),
+                self.ask_scoped(&prompt, Default::default(), Some(&scope), &progress),
             ),
         );
         let answer = tokio::time::timeout(RUN_TIMEOUT, async {

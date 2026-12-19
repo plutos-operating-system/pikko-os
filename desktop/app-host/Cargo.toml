@@ -1,6 +1,6 @@
 [package]
 name = "pikko-app-host"
-description = "pikko-app: the host that runs Plutos's built-in web apps (Calculator, Notes, Files, Viewer, Settings, Make Plutos your desktop, Hardware check), one process and one web process each."
+description = "pikko-app: the host that runs Plutos's built-in web apps (Calculator, Clock, Notes, Files, Viewer, Settings, Make Plutos your desktop, Hardware check), one process and one web process each."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -36,6 +36,7 @@ pikko-music-core = { path = "../apps/music-core" }
 pikko-office = { path = "../apps/office" }
 pikko-photos = { path = "../apps/photos" }
 pikko-photos-core = { path = "../apps/photos-core" }
+pikko-ringer = { path = "../ringer" }
 pikko-store = { path = "../apps/store" }
 pikko-ipc = { path = "../../core/pikko-ipc" }
 pikko-os-core = { path = "../../os/core" }
@@ -44,6 +45,7 @@ pikko-shell-core = { path = "../shell-core" }
 pikko-web-host = { path = "../web-host" }
 async-channel = "2"
 async-trait.workspace = true
+chrono.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 gio.workspace = true
 gtk4.workspace = true
@@ -64,11 +66,11 @@ pikko-bridge = { path = "../bridge" }
 tempfile = "3"
 
 # The pikko-apps package (cargo-deb ~2.12): the app host and every built-in
-# app (Calculator, Notes, Files, Viewer, Settings, Terminal, App Store, Docs, Sheets,
+# app (Calculator, Clock, Notes, Files, Viewer, Settings, Terminal, App Store, Docs, Sheets,
 # Slides, Photos, Music, made apps; plus the separate pikko-camera window and
 # pikko-browser), for amd64 and arm64. Built from the
 # shipped crates only: `cargo build --release --locked -p pikko-app-host -p
-# pikko-terminal -p pikko-camera-core -p pikko-browser` (never the test-hooks feature; pikko-camera-core
+# pikko-terminal -p pikko-ringer -p pikko-camera-core -p pikko-browser` (never the test-hooks feature; pikko-camera-core
 # is for pikko-scan, pikko-camera is the Camera window), then `cargo deb -p pikko-app-host --no-build`. See
 # desktop/docker/apps-package.Dockerfile. The only maintainer scripts load and
 # unload Plutos Browser's AppArmor profile (debian/postinst, prerm, postrm):
@@ -81,13 +83,13 @@ copyright = "2026 Pikko OS contributors"
 license-file = ["../../core/packaging/copyright", "0"]
 changelog = "../packaging/changelog-apps"
 extended-description = """\
-Plutos's built-in apps: Calculator, Notes, Files, Viewer, Settings, Terminal, App Store, \
+Plutos's built-in apps: Calculator, Clock, Notes, Files, Viewer, Settings, Terminal, App Store, \
 Docs, Sheets, Slides, Photos, Music, Camera and made apps. They \
 run as one small process each and release their web view when hidden."""
 section = "x11"
 priority = "optional"
 maintainer-scripts = "debian/"
-depends = "$auto, pikko-desktop, libwebkitgtk-6.0-4, libgtk4-layer-shell0, gvfs-backends, gvfs-fuse, udisks2, fonts-inter, fonts-sora, fonts-ibm-plex, libvte-2.91-gtk4-0, pikko (>= 0.1.0), flatpak, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-gtk4, libheif1, libheif-plugin-libde265, libheif-plugin-aomdec, libsqlite3-0, fonts-liberation, fonts-crosextra-carlito, fonts-crosextra-caladea, fonts-noto-core, fonts-lohit-taml, xdg-desktop-portal"
+depends = "$auto, pikko-desktop, libwebkitgtk-6.0-4, libgtk4-layer-shell0, gvfs-backends, gvfs-fuse, udisks2, fonts-inter, fonts-sora, fonts-ibm-plex, libvte-2.91-gtk4-0, pikko (>= 0.1.0), flatpak, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-gtk4, libheif1, libheif-plugin-libde265, libheif-plugin-aomdec, libsqlite3-0, fonts-liberation, fonts-crosextra-carlito, fonts-crosextra-caladea, fonts-noto-core, fonts-lohit-taml, pipewire-bin, tzdata, wireplumber, xdg-desktop-portal"
 assets = [
   ["../../core/packaging/THIRD-PARTY-NOTICES.txt", "usr/share/doc/pikko-apps/THIRD-PARTY-NOTICES.txt", "644"],
   ["target/release/pikko-app", "usr/bin/", "755"],
@@ -112,8 +114,15 @@ assets = [
   ["target/release/pikko-drafts", "usr/bin/", "755"],
   ["../session/data/units/pikko-drafts.service", "usr/lib/systemd/user/", "644"],
   ["../session/data/units/pikko-session.target.d/pikko-drafts.conf", "usr/lib/systemd/user/pikko-session.target.d/", "644"],
+  # Alarms and timers: a program without a window, started with the session.
+  ["target/release/pikko-ringer", "usr/libexec/pikko/", "755"],
+  ["../ringer/data/chime.wav", "usr/share/pikko/sounds/", "644"],
+  ["../ringer/data/pikko-ringer.service", "usr/lib/systemd/user/", "644"],
+  ["../ringer/data/org.pikkoos.Ringer1.service", "usr/share/dbus-1/services/", "644"],
+  ["../session/data/units/pikko-session.target.d/pikko-ringer.conf", "usr/lib/systemd/user/pikko-session.target.d/", "644"],
   ["../apps/data/org.pikkoos.Camera.desktop", "usr/share/applications/", "644"],
   ["../apps/data/org.pikkoos.Calculator.desktop", "usr/share/applications/", "644"],
+  ["../apps/data/org.pikkoos.Clock.desktop", "usr/share/applications/", "644"],
   ["../apps/data/org.pikkoos.Files.desktop", "usr/share/applications/", "644"],
   ["../apps/data/org.pikkoos.Notes.desktop", "usr/share/applications/", "644"],
   ["../apps/data/org.pikkoos.Settings.desktop", "usr/share/applications/", "644"],
@@ -137,6 +146,8 @@ assets = [
   ["../apps/office/data/templates/essay.pikkodoc", "usr/share/pikko/templates/", "644"],
   ["../apps/photos-core/data/places.bin", "usr/share/pikko/places/", "644"],
   ["../apps/photos-core/data/NOTICE", "usr/share/pikko/places/", "644"],
+  # The cities of Clock are part of the program; this is their credit.
+  ["../apps-core/data/NOTICE", "usr/share/doc/pikko-apps/NOTICE-cities", "644"],
   ["../apps/webapps/data/pikko-web-letter.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../apps/madeapp/data/pikko-made-app.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   # The built-in apps' icons, the same drawings the dock and the Apps grid show
@@ -144,6 +155,7 @@ assets = [
   ["../ui/src/lib/appicons/org.pikkoos.AppStore.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../ui/src/lib/appicons/org.pikkoos.Calculator.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../ui/src/lib/appicons/org.pikkoos.Camera.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+  ["../ui/src/lib/appicons/org.pikkoos.Clock.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../ui/src/lib/appicons/org.pikkoos.Files.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../ui/src/lib/appicons/org.pikkoos.Music.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
   ["../ui/src/lib/appicons/org.pikkoos.Notes.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],

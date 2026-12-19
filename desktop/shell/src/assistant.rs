@@ -60,18 +60,19 @@ impl Assistant {
         async move { job.await.unwrap_or(Err(AgentDown)) }
     }
 
-    /// [`ask`](Assistant::ask) for the home, which can show a list of files
-    /// as the answer to a file search.
-    pub fn ask_files<F: Fn(Option<Where>) + 'static>(
+    /// [`ask`](Assistant::ask) for the home, which can also show files, and
+    /// alarms and timers, as the answer.
+    pub fn ask_home<F: Fn(Option<Where>) + 'static>(
         &self,
         text: String,
         on_working: F,
     ) -> impl Future<Output = Result<Response, AgentDown>> + use<F> {
         let (tx, rx) = async_channel::unbounded();
         let client = self.client.clone();
+        let shows = ["file_results", "clock_rows"].map(str::to_owned);
         let job = self.runtime.spawn(async move {
             client
-                .ask_accepting(&text, vec!["file_results".to_owned()], |w| {
+                .ask_accepting(&text, shows.to_vec(), |w| {
                     let _ = tx.try_send(w);
                 })
                 .await

@@ -27,7 +27,7 @@ import type { OfficeTemplate } from "../../gen/apps/OfficeTemplate";
 import { type AppApi, startApp } from "../_shell";
 import { focusWhenHere } from "../_shell/keyboard";
 import { OnlyOfficeButton } from "../office/OnlyOffice";
-import { documentsChanged, done, failed, OPENING, refused, startPap } from "../_shell/pap";
+import { documentsChanged, done, failed, Loads, refused, startPap, useSettle } from "../_shell/pap";
 import { word } from "../office/words";
 import { AskPanel, type AskResult, type MakeState, type Range, type Source } from "./AskPanel";
 import { plugins } from "./commands";
@@ -127,6 +127,8 @@ function Docs({ app }: { app: AppApi }) {
   const [autosaveOff, setAutosaveOff] = useState(false);
   const [draftAt, setDraftAt] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Saving, exporting or a file operation: busy for the agent too.
+  useSettle(busy);
   const [started, setStarted] = useState(false);
   /** The file changed from outside while this window holds unsaved edits (`ask`), or is gone. */
   const [outside, setOutside] = useState<"ask" | "gone" | null>(null);
@@ -196,18 +198,11 @@ function Docs({ app }: { app: AppApi }) {
     // The editor is made once.
   }, []);
 
-  /** The look at the file under way, which may end in showing its newer version. */
-  const looking = useRef<Promise<void> | null>(null);
-  /** Runs one of the agent's verbs, but not on a document another is taking
-   * the place of: it waits for a look at the file, though not for long (the
-   * helper stops listening after 2 seconds). */
-  const onShown = async (run: () => VerbResult | Promise<VerbResult>): Promise<VerbResult> => {
-    if (looking.current !== null) await Promise.race([looking.current, new Promise((ok) => setTimeout(ok, 1200))]);
-    return looking.current !== null || cur.current.opening > 0 ? refused(OPENING) : run();
-  };
+  /** The files being opened here; the agent's verbs wait for them. */
+  const loads = useRef(new Loads(() => cur.current.shown)).current;
   /** Asks the host for another document with `body` and shows it (see `show`). */
   const load = (body: Parameters<typeof appCall>[0]): Promise<boolean> =>
-    locked(async () => show((await appCall(body)) as OpenReply));
+    loads.run(() => locked(async () => show((await appCall(body)) as OpenReply)));
 
   /** Runs `open` with the document shown locked: it goes once another is open,
    * so what was typed meanwhile would be lost. It can be changed again if it stays. */
@@ -456,11 +451,11 @@ function Docs({ app }: { app: AppApi }) {
     const off = [
       registerVerb(
         { id: "doc.export_pdf", label: word("verbDocExportPdf"), params: [], risk: "change", undo: "files" },
-        () => onShown(() => latest.current.exportPdf()),
+        () => loads.verb(() => latest.current.exportPdf()),
       ),
       registerVerb(
         { id: "doc.insert_text", label: word("verbDocInsertText"), params: [{ name: "text", kind: "string" }], risk: "change", undo: "app" },
-        (p) => onShown(() => verbs.insertText(p.text as string)),
+        (p) => loads.verb(() => verbs.insertText(p.text as string)),
       ),
       registerVerb(
         {
@@ -470,9 +465,9 @@ function Docs({ app }: { app: AppApi }) {
           risk: "change",
           undo: "app",
         },
-        (p) => onShown(() => verbs.setStyle(p.style as Style)),
+        (p) => loads.verb(() => verbs.setStyle(p.style as Style)),
       ),
-      registerUndoVerb("doc", word("verbUndo"), (token) => onShown(() => verbs.undo(token))),
+      registerUndoVerb("doc", word("verbUndo"), (token) => loads.verb(() => verbs.undo(token))),
     ];
     return () => off.forEach((f) => f());
     // Once: the verbs read the latest state through refs.
@@ -540,19 +535,23 @@ function Docs({ app }: { app: AppApi }) {
 
   useEffect(() => {
     let off = false;
+    let looking = false;
     const look = async () => {
-      if (off || looking.current !== null || document.hidden || cur.current.saving) return;
-      let over = () => {};
-      looking.current = new Promise((ok) => (over = ok));
+      if (off || looking || document.hidden || cur.current.saving) return;
+      looking = true;
       try {
-        const r = (await appCall({ call: "docs_look", args: { unsaved: cur.current.dirty } })) as OpenReply;
+        const r = await loads.run(async () => {
+          const said = (await appCall({ call: "docs_look", args: { unsaved: cur.current.dirty } })) as OpenReply;
+          if (said.state === "reloaded") {
+            // Typed in the moment it took: the file's newer version is open by now.
+            const late = cur.current.dirty;
+            await locked(() => show(said));
+            if (late) setNotice({ text: LOST_TO_RELOAD, bad: true });
+          }
+          return said;
+        });
         if (r.state === "off") off = true;
-        else if (r.state === "reloaded") {
-          // Typed in the moment it took: the file's newer version is open by now.
-          const late = cur.current.dirty;
-          await locked(() => show(r));
-          if (late) setNotice({ text: LOST_TO_RELOAD, bad: true });
-        } else if (r.state === "ask") setOutside("ask");
+        else if (r.state === "ask") setOutside("ask");
         else if (r.state === "gone") {
           if (!cur.current.goneSaid) setOutside("gone");
         } else if (r.state === "same") {
@@ -562,8 +561,7 @@ function Docs({ app }: { app: AppApi }) {
       } catch (e) {
         report("docs_look", e);
       } finally {
-        looking.current = null;
-        over();
+        looking = false;
       }
     };
     const timer = window.setInterval(() => void look(), LOOK_MS);
@@ -720,8 +718,9 @@ function Docs({ app }: { app: AppApi }) {
   useEffect(() => {
     void (async () => {
       try {
-        // Nothing typed before the first document shows would be in it.
-        await locked(async () => {
+        // Nothing typed before the first document shows would be in it, and a
+        // verb waits for it.
+        await loads.run(() => locked(async () => {
           // A page that started again after being hidden: this window's own
           // unsaved text is still kept, so put it back instead of starting over.
           let own = false;
@@ -740,7 +739,7 @@ function Docs({ app }: { app: AppApi }) {
             else if (launch?.template) await load({ call: "docs_new_from_template", args: { template: launch.template } });
             else await load({ call: "docs_new" });
           }
-        });
+        }));
       } catch (e) {
         setNotice({ text: words(e), bad: true });
       }
@@ -762,12 +761,14 @@ function Docs({ app }: { app: AppApi }) {
     try {
       let lost = 0;
       let named = false;
-      const shown = await locked(async () => {
-        const r = (await appCall({ call: "docs_recover_take" })) as OpenReply & { pictures_lost?: number };
-        lost = r.pictures_lost ?? 0;
-        named = r.token !== undefined;
-        return show(r);
-      });
+      const shown = await loads.run(() =>
+        locked(async () => {
+          const r = (await appCall({ call: "docs_recover_take" })) as OpenReply & { pictures_lost?: number };
+          lost = r.pictures_lost ?? 0;
+          named = r.token !== undefined;
+          return show(r);
+        }),
+      );
       if (shown) {
         // Opened as a new, unsaved document, unless it is the window's own.
         if (!named) setFileToken(null);
@@ -871,7 +872,7 @@ function Docs({ app }: { app: AppApi }) {
           words={words}
         />
         <span class="spacer" />
-        <button type="button" class="quiet" aria-pressed={panel} onClick={() => setPanel(!panel)}>
+        <button type="button" class="quiet ask-button" aria-pressed={panel} onClick={() => setPanel(!panel)}>
           Ask the assistant
         </button>
         <button type="button" class="quiet" onClick={() => void closeWindow()}>
@@ -1011,4 +1012,4 @@ function Docs({ app }: { app: AppApi }) {
   );
 }
 
-startApp((app) => <Docs app={app} />);
+startApp((app) => <Docs app={app} />, { look: "light" });

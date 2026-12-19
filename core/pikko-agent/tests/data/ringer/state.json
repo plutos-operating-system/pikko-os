@@ -1,0 +1,19 @@
+{
+  "sentence": { "text": "Next alarm in 9 hours 12 minutes.", "warn": false },
+  "alarms": [
+    {
+      "id": 3, "hour": 7, "minute": 0, "time": "7:00", "when": "Weekdays",
+      "days": 31, "date": null, "name": "Dr Ramanathan", "on": true
+    },
+    {
+      "id": 5, "hour": 9, "minute": 30, "time": "9:30", "when": "Once",
+      "days": 0, "date": "2026-12-16", "name": "", "on": false
+    }
+  ],
+  "timers": [
+    {
+      "id": 6, "name": "Biryani", "label": "10 minute timer", "when": "Ready at 21:58",
+      "paused": false, "length_s": 600, "left_ms": 540000
+    }
+  ]
+}

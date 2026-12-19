@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3006,9 +3015,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "pap-accesskit"
+version = "0.4.1"
+dependencies = [
+ "accesskit",
+ "libc",
+ "pap-schema",
+ "pap-tree",
+ "pikko-wl-protocols",
+ "prost",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
+name = "pap-conformance"
+version = "0.4.1"
+dependencies = [
+ "libc",
+ "pap-schema",
+ "pap-tree",
+ "pikko-wl-protocols",
+ "prost",
+ "serde_json",
+ "wayland-client",
+]
+
+[[package]]
 name = "pap-schema"
 version = "0.4.1"
 dependencies = [
+ "libc",
+ "proptest",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
@@ -3401,6 +3439,11 @@ dependencies = [
 name = "pikko-wl-protocols"
 version = "0.4.1"
 dependencies = [
+ "bitflags",
+ "libc",
+ "pap-schema",
+ "pap-tree",
+ "prost",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

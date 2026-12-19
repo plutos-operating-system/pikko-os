@@ -1,0 +1,24 @@
+# Keeps the alarms and timers and makes them ring, with no window open and on
+# a locked screen. The desktop and the lock screen show what rings.
+[Unit]
+Description=Plutos alarms and timers
+PartOf=pikko-session.target
+# An alarm set for tomorrow must not depend on a bad minute today: it is
+# started again for as long as it takes, at most once a minute in the end.
+StartLimitIntervalSec=0
+
+[Service]
+Type=dbus
+BusName=org.pikkoos.Ringer1
+ExecStart=/usr/libexec/pikko/pikko-ringer
+Restart=always
+RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=60
+Slice=session.slice
+# Only sockets on this computer: the buses, and the sound system for the chime.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=pikko-session.target

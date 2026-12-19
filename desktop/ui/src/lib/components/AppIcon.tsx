@@ -29,6 +29,7 @@ const BUILTIN_NAMES: Readonly<Record<string, string>> = {
   "App store": "org.pikkoos.AppStore",
   Calculator: "org.pikkoos.Calculator",
   Camera: "org.pikkoos.Camera",
+  Clock: "org.pikkoos.Clock",
   Files: "org.pikkoos.Files",
   Music: "org.pikkoos.Music",
   Notes: "org.pikkoos.Notes",

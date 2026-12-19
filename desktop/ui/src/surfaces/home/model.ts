@@ -2,6 +2,7 @@
 // event becomes one, and the words for a job's schedule. Pure functions
 // (no DOM), so tests can read them.
 import type { AgentCard } from "../../gen/AgentCard";
+import type { HomeClockRow } from "../../gen/HomeClockRow";
 import type { HomeFile } from "../../gen/HomeFile";
 import type { HomeJob } from "../../gen/HomeJob";
 import type { HomeJobSpec } from "../../gen/HomeJobSpec";
@@ -14,6 +15,10 @@ import type { Where } from "../../gen/Where";
  * newest 400 items within 512 KB, and swaps each file's token for its path. */
 export const THREAD_VERSION = 1;
 
+/** An alarm or a timer as it was said. `gone`: there is no such one any more. `stopped`: an alarm
+ * that rang was stopped from its row, and still counts for its next days. */
+export type ClockRow = HomeClockRow & { gone?: boolean; stopped?: boolean };
+
 type Base = { id: string; at: number };
 export type Item = Base &
   (
@@ -21,6 +26,7 @@ export type Item = Base &
     | { kind: "assistant"; text: string; place?: Where | null; change_id?: string | null; undone?: boolean }
     | { kind: "brief"; lines: string[]; made: string }
     | { kind: "file"; token: string; name: string; folder: string; size_kb: number | null; modified_unix: number | null }
+    | { kind: "clock"; text: string; rows: ClockRow[] }
     | {
         kind: "approval";
         approval: string;
@@ -112,6 +118,11 @@ export function fileItem(f: HomeFile): Item {
   };
 }
 
+/** "7:00, Weekdays" or "10 minute timer"; "Ready at 15:20" stands in the line below. */
+export function clockTitle(r: HomeClockRow): string {
+  return r.kind === "alarm" && r.when ? `${r.title}, ${r.when}` : r.title;
+}
+
 // ------------------------------------------------------------ jobs
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
@@ -160,13 +171,17 @@ function clock(text: string): string | null {
   return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
 }
 
+/** "Wake me at 7 every weekday", "7 am alarm every day": anything about an alarm, which the
+ * assistant sets or hands on. "An alarming report" is not one. */
+const AN_ALARM = /\b(?:alarms?|wake (?:me|us)|get (?:me|us) up)\b/i;
+
 /** A standing job drafted from what the person typed, when it reads as one
  * ("Every Sunday evening, check my bills"; "Keep my Downloads tidy").
  * A local rule, not the model: the person reads and changes the card before
  * anything starts. `null` when the text is an ordinary ask. */
 export function draftFrom(text: string): HomeJobSpec | null {
   const t = text.trim().replace(/\s+/g, " ");
-  if (t.length < 8 || t.length > 400) return null;
+  if (t.length < 8 || t.length > 400 || AN_ALARM.test(t)) return null;
   const every = /\b(?:every|each)\s+(day|morning|evening|night|afternoon|weekday|mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b(?:\s+(morning|evening|night|afternoon))?/i.exec(t);
   const keep = /^(?:please\s+|can you\s+|could you\s+)?keep\b/i.test(t);
   if (!every && !keep) return null;

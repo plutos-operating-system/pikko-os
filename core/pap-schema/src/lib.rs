@@ -12,11 +12,15 @@
 //!   and 2,000 nodes a frame), long values as text deltas inside the parts.
 //! - [`StringTable`]: the per-stream table behind every `*_ref` field.
 //! - [`frame_to_json`]: the JSON debug mirror (`pikko pap dump`).
+//! - `ring` (Linux only): the sealed memfd ring that carries frames from a
+//!   provider to the helper.
 
 mod frame;
 mod header;
 mod json;
 mod parts;
+#[cfg(target_os = "linux")]
+pub mod ring;
 mod strings;
 
 /// The generated Protocol Buffers types (package `plutos.pap.v1`).
@@ -61,4 +65,8 @@ pub mod states {
     /// it covers everything under the node. No verb but scrolling is
     /// invoked there, and no input fallback, click or typing lands inside.
     pub const SEE_ONLY: u32 = 1 << 11;
+    /// Set by the helper only, on a window whose app is not who it says:
+    /// the app id the window gives itself differs from the one its unit
+    /// (cgroup) names. Its window counts as unanswered (Task 24).
+    pub const UNPROVEN: u32 = 1 << 12;
 }

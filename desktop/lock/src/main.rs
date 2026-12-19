@@ -4,6 +4,7 @@
 //! (a signal, a crash) is non-zero and leaves the screen covered.
 
 mod dbus;
+mod ring;
 mod session;
 #[cfg(feature = "test-hooks")]
 mod test_hooks;
@@ -19,6 +20,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::Timelike;
 use futures_util::FutureExt;
@@ -26,9 +28,15 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 use gtk4_session_lock::Instance;
 use pikko_auth::{AuthOutcome, Authenticator, PamAuth};
-use pikko_bridge::{Call, Event, LockAuthState, LockCard, NativeSlot, Rect, Surface};
+use pikko_bridge::{
+    Call, Event, LockAuthState, LockCard, NativeSlot, Rect, RingingView, Surface, TextScale,
+};
 use pikko_lock::{ask, shellinfo, since, slept};
 use pikko_login::session::{SessionRef, own_session, set_locked_hint};
+use pikko_ringer::client;
+use pikko_shell_core::a11y::{
+    A11Y_SCHEMA, ANIMATIONS_KEY, INTERFACE_SCHEMA, REDUCED_MOTION_KEY, web_zoom_level,
+};
 use pikko_shell_core::agent::AgentClient;
 use pikko_signin_core::slept::held_text;
 use pikko_web_host::password::PasswordField;
@@ -43,9 +51,25 @@ use webkit6::prelude::*;
 use session::{Action, GdkMonitors, MonitorEvent, MonitorSource, Sink, reconcile};
 
 const EXIT_CANNOT_LOCK: u8 = 2;
-// Square corners: a rounded window shows what is behind it at (5,5).
-const CSS: &str =
-    "window.pikko-lock { background-color: #0E1116; border-radius: 0; box-shadow: none; }";
+/// A page that died is made again at once, and one that dies again only this long after that.
+const PAGE_AGAIN: Duration = Duration::from_secs(60);
+// Square corners: a rounded window shows what is behind it at (5,5). While something rings the
+// page is blue (ui/src/surfaces/lock/lock.css), and the password field is a white bar on it. The
+// colours are the page's roles (ui/src/lib/tokens.css): --ground, then --page, --ink and --quiet.
+const CSS: &str = "
+window.pikko-lock { background-color: #0E1116; border-radius: 0; box-shadow: none; }
+window.ringing entry {
+  padding: 0 18px;
+  border: none;
+  border-radius: 99px;
+  outline: none;
+  box-shadow: none;
+  background: #FFFFFF;
+  color: #12151C;
+  caret-color: #12151C;
+}
+window.ringing entry image, window.ringing entry placeholder { color: #666D7C; }
+";
 
 /// One output's lock window (real, or model-only for a fake test monitor).
 struct Entry {
@@ -53,6 +77,22 @@ struct Entry {
     window: Option<gtk4::Window>,
     field: Option<PasswordField>,
     view: Option<WebView>,
+}
+
+impl Entry {
+    fn dress(&self, ringing: bool) {
+        let (Some(window), Some(field)) = (&self.window, &self.field) else {
+            return;
+        };
+        if ringing {
+            window.add_css_class("ringing");
+        } else {
+            window.remove_css_class("ringing");
+        }
+        field
+            .entry()
+            .set_placeholder_text(ringing.then_some("Password"));
+    }
 }
 
 pub struct Lock {
@@ -85,6 +125,8 @@ pub struct Lock {
     refreshing: Cell<bool>,
     /// The newest answer to an ask, for a window made later.
     last_reply: RefCell<Option<LockCard>>,
+    /// What rings now, for a window made later.
+    ringing: RefCell<RingingView>,
     /// Every card sent for an ask (test hooks only).
     #[cfg(feature = "test-hooks")]
     pub replies: RefCell<Vec<LockCard>>,
@@ -141,6 +183,39 @@ impl Lock {
             *lock.last_view.borrow_mut() = Some(ev);
             lock.refreshing.set(false);
         });
+    }
+
+    /// Tells a page that has just begun to listen what the others know.
+    fn tell(&self, v: &WebView) {
+        // First, so nothing it shows moves before it knows.
+        view::emit(v, &a11y());
+        view::emit(
+            v,
+            &Event::LockAuth {
+                state: self.shown.get(),
+            },
+        );
+        view::emit(
+            v,
+            &Event::LockCaps {
+                on: self.caps.get(),
+            },
+        );
+        if let Some(ev) = self.last_view.borrow().as_ref() {
+            view::emit(v, ev);
+        }
+        if let Some(card) = self.last_reply.borrow().clone() {
+            view::emit(v, &Event::LockReply(card));
+        }
+        view::emit(v, &Event::Ringing(self.ringing.borrow().clone()));
+    }
+
+    fn show_ringing(&self, view: RingingView) {
+        for e in self.entries.borrow().iter() {
+            e.dress(!view.rings.is_empty());
+        }
+        self.ringing.replace(view.clone());
+        self.emit_all(&Event::Ringing(view));
     }
 
     fn show_reply(&self, card: LockCard) {
@@ -279,7 +354,12 @@ impl Lock {
         view::bridge_attach(
             &view,
             Surface::Lock,
-            make_handler(field.clone(), slots.clone(), Rc::downgrade(self)),
+            make_handler(
+                view.downgrade(),
+                field.clone(),
+                slots.clone(),
+                Rc::downgrade(self),
+            ),
         );
 
         let lock = Rc::downgrade(self);
@@ -303,24 +383,6 @@ impl Lock {
                 return;
             }
             let Some(lock) = lock.upgrade() else { return };
-            view::emit(
-                v,
-                &Event::LockAuth {
-                    state: lock.shown.get(),
-                },
-            );
-            view::emit(
-                v,
-                &Event::LockCaps {
-                    on: lock.caps.get(),
-                },
-            );
-            if let Some(ev) = lock.last_view.borrow().as_ref() {
-                view::emit(v, ev);
-            }
-            if let Some(card) = lock.last_reply.borrow().clone() {
-                view::emit(v, &Event::LockReply(card));
-            }
             lock.refresh_view();
             let lock2 = lock.clone();
             v.call_async_javascript_function(
@@ -350,19 +412,37 @@ impl Lock {
                 entry.grab_focus();
             });
         });
+        // Without its page a view swallows every key, Tab too: the password field takes the keyboard
+        // and keeps it until there is a page again.
+        let entry = field.entry().clone();
+        let made = Cell::new(None::<Instant>);
+        view.connect_web_process_terminated(move |v, why| {
+            eprintln!("pikko-lock: the page is gone ({why:?})");
+            v.set_can_focus(false);
+            entry.grab_focus();
+            let wait = made
+                .get()
+                .map_or(Duration::ZERO, |at| PAGE_AGAIN.saturating_sub(at.elapsed()));
+            made.set(Some(Instant::now() + wait));
+            let v = v.downgrade();
+            glib::timeout_add_local_once(wait, move || {
+                if let Some(v) = v.upgrade() {
+                    load_page(&v);
+                }
+            });
+        });
 
         self.instance.assign_window_to_monitor(&window, monitor);
         window.present();
-        view.load_uri(&format!(
-            "{}index.html",
-            scheme::surface_prefix(Surface::Lock)
-        ));
-        Entry {
+        load_page(&view);
+        let entry = Entry {
             name: name.to_owned(),
             window: Some(window),
             field: Some(field),
             view: Some(view),
-        }
+        };
+        entry.dress(!self.ringing.borrow().rings.is_empty());
+        entry
     }
 
     fn submit(self: &Rc<Self>, secret: SecretString) {
@@ -461,21 +541,79 @@ impl Lock {
     }
 }
 
-fn make_handler(field: PasswordField, slots: NativeSlots, lock: Weak<Lock>) -> Handler {
+fn load_page(view: &WebView) {
+    view.set_can_focus(true);
+    view.load_uri(&format!(
+        "{}index.html",
+        scheme::surface_prefix(Surface::Lock)
+    ));
+}
+
+/// What the page is told of the person's settings, as the shell tells its pages: with Settings'
+/// "Reduce motion" on, or GNOME's animations off, nothing on it moves and the planet is simply
+/// there. WebKit's own `prefers-reduced-motion` didn't follow them in the rig: with animations off
+/// the planet still rose. The text scale is WebKit's ([`page_scale`]), so the page's own stays 1;
+/// high contrast stays the shell's.
+fn a11y() -> Event {
+    let on = |schema: &str, key: &str| {
+        let known = gio::SettingsSchemaSource::default()
+            .and_then(|s| s.lookup(schema, true))
+            .is_some_and(|s| s.has_key(key));
+        known.then(|| gio::Settings::new(schema).boolean(key))
+    };
+    Event::A11y {
+        high_contrast: false,
+        reduce_motion: on(INTERFACE_SCHEMA, ANIMATIONS_KEY) == Some(false)
+            || on(A11Y_SCHEMA, REDUCED_MOTION_KEY) == Some(true),
+        text_scale: TextScale::new(1.0),
+    }
+}
+
+/// How many of the window's pixels one of the page's is: WebKit draws the page larger by the
+/// desktop's text scale, which the page doesn't know.
+fn page_scale() -> f64 {
+    1.0 / web_zoom_level(gtk4::Settings::default().map_or(-1, |s| s.gtk_xft_dpi()))
+}
+
+/// Where the page's `r` is in a window that shows it `scale` times as large.
+fn in_window(r: Rect, scale: f64) -> Rect {
+    let to = |v: f64| (v * scale).round();
+    Rect {
+        x: to(r.x.into()) as i32,
+        y: to(r.y.into()) as i32,
+        width: to(r.width.into()) as u32,
+        height: to(r.height.into()) as u32,
+    }
+}
+
+fn make_handler(
+    view: glib::WeakRef<WebView>,
+    field: PasswordField,
+    slots: NativeSlots,
+    lock: Weak<Lock>,
+) -> Handler {
     Rc::new(move |envelope| {
+        let view = view.clone();
         let field = field.clone();
         let slots = slots.clone();
         let lock = lock.clone();
         async move {
             match envelope.body {
-                Call::SurfaceReady
-                | Call::SurfaceSetInputRects { .. }
+                // Not when the page has loaded: what it is told before this is lost.
+                Call::SurfaceReady => {
+                    if let (Some(lock), Some(view)) = (lock.upgrade(), view.upgrade()) {
+                        lock.tell(&view);
+                    }
+                    Ok(json!(true))
+                }
+                Call::SurfaceSetInputRects { .. }
                 | Call::SurfaceRequestHeight { .. }
                 | Call::SurfaceReleaseKeyboard => Ok(json!(true)),
                 Call::SurfaceSetNativeSlot {
                     slot: NativeSlot::Password,
                     rect,
                 } => {
+                    let rect = in_window(rect, page_scale());
                     slots.place(NativeSlot::Password, &field.widget(), rect);
                     Ok(json!(true))
                 }
@@ -490,6 +628,10 @@ fn make_handler(field: PasswordField, slots: NativeSlots, lock: Weak<Lock>) -> H
                     if let Some(lock) = lock.upgrade() {
                         lock.ask(&text);
                     }
+                    Ok(json!(true))
+                }
+                call @ (Call::RingerAnswer { .. } | Call::RingerDismiss { .. }) => {
+                    client::take("pikko-lock", call).await?;
                     Ok(json!(true))
                 }
                 // The lock screen never closes itself: only a correct password ends it.
@@ -584,6 +726,7 @@ fn start(app: &gtk4::Application, exit: Rc<Cell<u8>>) -> Option<Rc<Lock>> {
         last_view: RefCell::default(),
         refreshing: Cell::new(false),
         last_reply: RefCell::default(),
+        ringing: RefCell::default(),
         #[cfg(feature = "test-hooks")]
         replies: RefCell::default(),
         #[cfg(feature = "test-hooks")]
@@ -698,6 +841,7 @@ fn start(app: &gtk4::Application, exit: Rc<Cell<u8>>) -> Option<Rc<Lock>> {
 
     // The clock and cards are read again at the top of every minute.
     schedule_views(Rc::downgrade(&lock));
+    ring::follow(Rc::downgrade(&lock));
 
     // The lock lives until unlocked or killed.
     std::mem::forget(app.hold());

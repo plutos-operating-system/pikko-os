@@ -4,8 +4,10 @@
 //! `State() -> s` is JSON and defines every field the later tasks assert;
 //! later tasks fill fields and add none:
 //! `windows` (one object per window: `id`, `title`, `visible`, `has_view`,
-//! `place`, `targets`, `tokens`), `decorated` (whether any window is
-//! decorated: false), `web_process_pids`, `hidden`, `refused_loads`,
+//! `place`, `targets`, `tokens`, and `top`: what the window's own top shows
+//! and where, null without one, see `Top::state`), `decorated` (whether GTK
+//! draws the edge of any window: only one with its own top),
+//! `web_process_pids`, `hidden`, `refused_loads`,
 //! `bridge_errors`, and Settings': `page` (the page last asked for, or null),
 //! `secret_len` (the length of what the native secret dialog last returned,
 //! or null) and `event_counts` (`{"<event>" | "<event>:<tag>": n}`).
@@ -105,6 +107,7 @@ fn state(env: &AppEnv, secret_len: Option<usize>) -> Value {
                 "place": w.launch.place.map(|p| p.name()),
                 "targets": w.launch.targets.len(),
                 "tokens": w.tokens.borrow().len(),
+                "top": w.top.as_ref().map(|t| t.state(&w.window)),
             })
         })
         .collect();

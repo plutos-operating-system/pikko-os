@@ -1,0 +1,7 @@
+{
+  "rings": [
+    { "id": 1, "kind": "alarm", "time": "7:00", "label": "Alarm", "name": null, "alarm": 3 },
+    { "id": 2, "kind": "timer", "time": "7:02", "label": "10 minute timer", "name": null, "alarm": null }
+  ],
+  "missed": [{ "id": 4, "text": "You missed the 6:00 alarm." }]
+}

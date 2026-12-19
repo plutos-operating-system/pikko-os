@@ -11,8 +11,8 @@ use gtk4::glib::prelude::ToVariant;
 use gtk4::{gio, glib};
 use pikko_bridge::CannedAsk;
 use pikko_shell_core::shellctl::{
-    CANNED_ASK, HEADS, INTERFACE, PATH, REAPPLY_DISPLAYS, SET_PRESENTING, SHOW_APPROVAL, Shell1,
-    XML, parse_show_approval,
+    CANNED_ASK, HEADS, INTERFACE, PATH, REAPPLY_DISPLAYS, SET_PRESENTING, SET_RIGHTS,
+    SHARE_PICKER_EXE, SHARE_PICKER_OPEN, SHOW_APPROVAL, Shell1, XML, parse_show_approval,
 };
 
 use crate::host::Host;
@@ -21,14 +21,74 @@ use crate::services::lock;
 thread_local! {
     static CONN: RefCell<Option<gio::DBusConnection>> = const { RefCell::new(None) };
     static PROMPT_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// A native prompt card (polkit, keyring) is open.
+    static NATIVE_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The screen-share cards open now: their bus names, each watched so a
+    /// picker that dies counts as closed.
+    static PICKERS: RefCell<Vec<(String, gio::WatcherId)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Sets `SystemPromptOpen` (a native prompt card is open) and emits
-/// `PropertiesChanged` when it changed. Main loop only.
+/// Whether a system prompt is open (`SystemPromptOpen`): a native prompt
+/// card or the screen-share card.
+pub fn system_prompt_open() -> bool {
+    PROMPT_OPEN.get()
+}
+
+/// A native prompt card opened or closed (`open`: any is open now).
 pub fn set_system_prompt_open(open: bool) {
+    NATIVE_OPEN.set(open);
+    prompt_changed();
+}
+
+/// The screen-share card of the program at bus name `sender` opened or
+/// closed. Its name going counts as closing.
+fn set_share_picker_open(conn: &gio::DBusConnection, sender: &str, open: bool) {
+    let held = PICKERS.with(|p| p.borrow().iter().any(|(n, _)| n == sender));
+    if open && !held {
+        let name = sender.to_owned();
+        let id = gio::bus_watch_name_on_connection(
+            conn,
+            sender,
+            gio::BusNameWatcherFlags::NONE,
+            |_, _, _| {},
+            move |_, _| {
+                let name = name.clone();
+                // Not from inside its own callback.
+                glib::idle_add_local_once(move || drop_picker(&name));
+            },
+        );
+        PICKERS.with(|p| p.borrow_mut().push((sender.to_owned(), id)));
+        prompt_changed();
+    } else if !open && held {
+        drop_picker(sender);
+    }
+}
+
+fn drop_picker(name: &str) {
+    let gone: Vec<gio::WatcherId> = PICKERS.with(|p| {
+        let mut p = p.borrow_mut();
+        let (gone, kept): (Vec<_>, Vec<_>) = p.drain(..).partition(|(n, _)| n == name);
+        *p = kept;
+        gone.into_iter().map(|(_, id)| id).collect()
+    });
+    if gone.is_empty() {
+        return;
+    }
+    for id in gone {
+        gio::bus_unwatch_name(id);
+    }
+    prompt_changed();
+}
+
+/// Sets `SystemPromptOpen` from the native cards and the share cards and
+/// emits `PropertiesChanged` when it changed. Main loop only.
+fn prompt_changed() {
+    let open = NATIVE_OPEN.get() || PICKERS.with(|p| !p.borrow().is_empty());
     if PROMPT_OPEN.replace(open) == open {
         return;
     }
+    // No teaching mark is ever drawn over a prompt.
+    crate::host::teach::prompts_changed();
     let Some(conn) = CONN.with(|c| c.borrow().clone()) else {
         return;
     };
@@ -132,9 +192,65 @@ pub fn register(
                 }
                 return;
             }
+            // The screen-share card opened or closed: only the picker
+            // program may say so (its executable's name, from the bus).
+            if method == SHARE_PICKER_OPEN {
+                let open = params.try_child_value(0).and_then(|v| v.get::<bool>());
+                let (Some(open), Some(sender)) = (open, sender.map(str::to_owned)) else {
+                    invocation.return_dbus_error(
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "SharePickerOpen takes true or false",
+                    );
+                    return;
+                };
+                let conn = conn.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let pid = crate::services::computer_control::caller_pid(&conn, &sender).await;
+                    if !pid.is_some_and(picker_pid) {
+                        invocation.return_dbus_error(
+                            "org.freedesktop.DBus.Error.AccessDenied",
+                            "Only the screen-share card may say this.",
+                        );
+                        return;
+                    }
+                    set_share_picker_open(&conn, &sender, open);
+                    invocation.return_value(None);
+                });
+                return;
+            }
             // Settings' two display calls: neither takes anything.
             if method == HEADS {
                 invocation.return_value(Some(&(host.heads_json(),).to_variant()));
+                return;
+            }
+            // Settings' rights for an app (Task 24): only the installed
+            // pikko-app may change them; the shell saves them.
+            if method == SET_RIGHTS {
+                let app = params.try_child_value(0).and_then(|v| v.get::<String>());
+                let bits = params.try_child_value(1).and_then(|v| v.get::<u8>());
+                let (Some(app), Some(bits), Some(sender)) = (app, bits, sender) else {
+                    invocation.return_dbus_error(
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "SetRights takes an app id and a byte",
+                    );
+                    return;
+                };
+                let sender = sender.to_string();
+                glib::MainContext::default().spawn_local(async move {
+                    if !settings_app(&conn, &sender).await {
+                        invocation.return_dbus_error(
+                            "org.freedesktop.DBus.Error.AccessDenied",
+                            pikko_shell_core::pap_rights::SETTINGS_ONLY,
+                        );
+                        return;
+                    }
+                    match host.set_pap_rights(&app, bits) {
+                        Ok(()) => invocation.return_value(None),
+                        Err(why) => {
+                            invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", &why)
+                        }
+                    }
+                });
                 return;
             }
             if method == REAPPLY_DISPLAYS {
@@ -251,4 +367,60 @@ pub fn register(
             }
         })
         .build()
+}
+
+/// The programs that may call `SetRights`: the installed `pikko-app`
+/// (Settings is one of its apps), and in the rig's test builds the one in
+/// `$PIKKO_TEST_APPS_DIR`, on the same check.
+fn settings_programs() -> Vec<std::path::PathBuf> {
+    #[allow(unused_mut)]
+    let mut out = vec![std::path::PathBuf::from("/usr/bin/pikko-app")];
+    #[cfg(feature = "test-hooks")]
+    if let Some(dir) = std::env::var_os("PIKKO_TEST_APPS_DIR").filter(|d| !d.is_empty()) {
+        out.push(std::path::PathBuf::from(dir).join("pikko-app"));
+    }
+    out
+}
+
+/// True when the bus name `sender` is a process of one of
+/// [`settings_programs`] (its `/proc/<pid>/exe`, resolved, against theirs)
+/// running as the Settings app (its unit, `settings_scope`).
+async fn settings_app(conn: &gio::DBusConnection, sender: &str) -> bool {
+    let reply = conn
+        .call_future(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            Some(&(sender,).to_variant()),
+            Some(glib::VariantTy::new("(u)").expect("a type")),
+            gio::DBusCallFlags::NONE,
+            2000,
+        )
+        .await;
+    let Some(pid) = reply.ok().and_then(|v| v.get::<(u32,)>()).map(|(p,)| p) else {
+        return false;
+    };
+    let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
+        return false;
+    };
+    let program = settings_programs()
+        .iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .any(|p| p == exe);
+    // pikko-app hosts every built-in app: only the one in Settings' own
+    // unit may. The rig starts its apps in no unit, so its test builds skip
+    // this part.
+    let unit = cfg!(feature = "test-hooks")
+        || std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|c| pikko_shell_core::pap_rights::settings_scope(&c));
+    program && unit
+}
+
+/// `pid` runs the screen-share picker (its executable's file name).
+fn picker_pid(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|name| name == SHARE_PICKER_EXE)
 }

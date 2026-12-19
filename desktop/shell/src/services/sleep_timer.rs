@@ -13,8 +13,11 @@
 //! as for any sleep. What stops it: a Wayland idle inhibitor (the
 //! compositor never fires the watch), presenting, an
 //! `org.freedesktop.ScreenSaver` cookie and a logind `idle` inhibitor in block
-//! mode ([`idle::inhibited`], [`idle::logind_idle_blocked`]). While one
+//! mode ([`idle::inhibited`], [`idle::logind_idle_blocked`]), and an alarm or a
+//! timer that could not ring from a sleeping computer (`pikko_ringer::client::keep_awake`:
+//! plugged in, any that is on; on battery, one within the hour). While one
 //! blocks and the user stays idle, it is looked at again every [`RETRY`].
+//! No answer about the alarms counts as one that blocks, [`UNANSWERED`] times.
 //! Input (`Resumed`) cancels all of it.
 //!
 //! Test hook: `PIKKO_SLEEP_TEST_S=<seconds>` stands in for the minutes (a
@@ -29,6 +32,7 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
+use pikko_ringer::client;
 use pikko_syscore::schedule::sleep_after;
 
 use crate::services::{idle, logind, upower};
@@ -41,6 +45,10 @@ const BATTERY_KEY: &str = "sleep-battery-minutes";
 pub const WATCH_ID: u32 = 1;
 /// How often an inhibitor is looked at again while the user stays idle.
 const RETRY: Duration = Duration::from_secs(30);
+/// How often in a row the ringer may leave the question about the alarms unanswered before the
+/// computer sleeps without it. It may be slow, or on its way back: systemd starts it again within
+/// a minute.
+const UNANSWERED: u32 = 3;
 
 struct Driver {
     send: Rc<dyn Fn(WlCommand)>,
@@ -134,8 +142,12 @@ pub fn on_idled(id: u32) {
         return;
     };
     glib::MainContext::default().spawn_local(async move {
+        let mut unanswered = 0;
         loop {
-            let blocked = idle::inhibited() || idle::logind_idle_blocked().await;
+            let on_battery = with(|d| d.on_battery).unwrap_or(false);
+            let blocked = idle::inhibited()
+                || idle::logind_idle_blocked().await
+                || stays_awake(client::keep_awake(on_battery).await, &mut unanswered);
             let go = with(|d| {
                 if d.generation != generation || !d.idle || d.suspended {
                     return None;
@@ -159,6 +171,12 @@ pub fn on_idled(id: u32) {
             }
         }
     });
+}
+
+/// What the ringer's answer about the alarms means; `unanswered` counts those that didn't come.
+fn stays_awake(said: Option<bool>, unanswered: &mut u32) -> bool {
+    *unanswered = if said.is_some() { 0 } else { *unanswered + 1 };
+    said.unwrap_or(*unanswered <= UNANSWERED)
 }
 
 /// Input came back: nothing is pending any more.
@@ -204,5 +222,24 @@ impl Driver {
             id: WATCH_ID,
             timeout_ms,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ringer_that_does_not_answer_is_asked_again() {
+        let mut unanswered = 0;
+        let mut told = |said| stays_awake(said, &mut unanswered);
+        assert!(told(Some(true)));
+        assert!(!told(Some(false)));
+        for n in 1..=UNANSWERED {
+            assert!(told(None), "{n} without an answer");
+        }
+        assert!(!told(None), "it is gone");
+        assert!(told(Some(true)));
+        assert!(told(None), "counted anew");
     }
 }

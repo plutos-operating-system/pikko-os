@@ -398,12 +398,15 @@ fn judge_in(
         return reject("I'm not allowed to use that app or window.");
     }
     // In the text loop no click, drag or typing lands in Plutos's Settings
-    // window.
-    if text_loop
-        && !matches!(action, ComputerAction::Scroll { .. })
-        && involved.iter().any(|e| e.app_bundle == SETTINGS_APP)
-    {
-        return reject(SETTINGS_WORDS);
+    // window. In any loop none lands on what Plutos may see and use
+    // (Task 25): only the person changes the apps' rights.
+    if !matches!(action, ComputerAction::Scroll { .. }) {
+        if involved.iter().any(|e| in_rights_section(e)) {
+            return reject(RIGHTS_WORDS);
+        }
+        if text_loop && involved.iter().any(|e| e.app_bundle == SETTINGS_APP) {
+            return reject(SETTINGS_WORDS);
+        }
     }
     if let Some(reason) = involved.iter().find_map(|e| hard_stop(e)) {
         return Verdict::HandOver { reason };
@@ -472,8 +475,29 @@ fn judge_in(
 pub const SETTINGS_APP: &str = "org.pikkoos.Settings";
 /// What a refusal says for a click or typing in a Settings window.
 pub const SETTINGS_WORDS: &str = "Settings is yours to change, so I didn't touch it.";
+
+/// The switches of Settings' "Apps Plutos can see and use" (Task 25), by
+/// their names (each switch's label toggles it too, and has its name).
+pub const RIGHTS_SWITCHES: [&str; 5] = ["See", "Read text", "Use", "Pixels", "Teach"];
+/// The section's heading (its area runs from it to its last switch).
+pub const RIGHTS_SECTION: &str = "Apps Plutos can see and use";
+/// Why nothing lands there, in any loop.
+pub const RIGHTS_WORDS: &str =
+    "Only you can change what Plutos may see and use, so I didn't touch it.";
+
+/// Whether `e` is one of the switches (or their labels) of Settings'
+/// "Apps Plutos can see and use": never clicked, dragged or typed into by
+/// the assistant, whatever the loop. No other part of Settings is named so.
+pub fn in_rights_section(e: &Element) -> bool {
+    e.app_bundle == SETTINGS_APP && RIGHTS_SWITCHES.contains(&e.name.trim())
+}
 /// What a refusal says for anything but scrolling in a see-only part.
 pub const SEE_ONLY_WORDS: &str = "I can only look at that, so I didn't touch it.";
+/// An app the person lets Plutos read but not use (its `act` right is off).
+pub const NO_ACT_WORDS: &str = "You haven't let me use that app, so I didn't touch it.";
+/// A window whose app gives itself another app id than its unit's (Task 24).
+pub const UNPROVEN_WORDS: &str =
+    "I can't tell which app that window belongs to, so I didn't touch it.";
 /// What a named action no node or window offers says.
 pub const CANT_DO_THAT: &str = "I can't do that on screen.";
 const NOT_ON_SCREEN: &str = "I can't find that on screen.";
@@ -605,21 +629,84 @@ pub fn window_app<'a>(path: &[&'a Node]) -> Option<&'a str> {
         .find_map(|n| n.key.as_deref()?.strip_prefix("window."))
 }
 
+/// The key (`tab.<n>`) of the tab `path` goes through: a `Tab` node right
+/// under its window, as the app host hangs each Office editor's page.
+pub fn tab_key<'a>(path: &[&'a Node]) -> Option<&'a str> {
+    path.get(2)
+        .filter(|n| n.role == Role::Tab)?
+        .key
+        .as_deref()
+        .filter(|k| k.starts_with("tab."))
+}
+
+/// The verb that takes back what `namespace`'s verbs did (F23).
+pub fn undo_verb(namespace: &str) -> String {
+    format!("{namespace}.undo")
+}
+
+/// The namespace of app verb `verb` (`sheet` of `sheet.insert_row`).
+pub fn namespace(verb: &str) -> &str {
+    verb.split('.').next().unwrap_or_default()
+}
+
+/// True when a token from `verb`, done at the end of `path`, has somewhere to
+/// go back to: an app's window, and its `<namespace>.undo` there.
+fn takes_back(m: &Mirror, path: &[&Node], verb: &str) -> bool {
+    let undo = undo_verb(namespace(verb));
+    window_app(path).is_some()
+        && path
+            .iter()
+            .flat_map(|n| &n.actions)
+            .filter_map(|i| m.action(*i))
+            .any(|a| a.id == undo)
+}
+
 fn window_title<'a>(path: &[&'a Node]) -> &'a str {
     path.iter()
         .find(|n| n.role == Role::Window)
         .map_or("", |n| n.name.as_str())
 }
 
-/// Why no input may land at the end of `path`: a Settings window, or a
-/// see-only part.
+/// Why no input may land at the end of `path`: one of the shell's own
+/// surfaces (they are see-only, and the home under the windows may be
+/// covered), a Settings window, or a see-only part.
 pub fn input_refused(path: &[&Node]) -> Option<&'static str> {
+    if shell_surface(path) {
+        return Some(PIKKO_OWN_WORDS);
+    }
     if window_app(path) == Some(SETTINGS_APP) {
         return Some(SETTINGS_WORDS);
     }
     path.iter()
         .any(|n| n.states.contains(States::SEE_ONLY))
         .then_some(SEE_ONLY_WORDS)
+}
+
+/// One of the shell's surfaces (the dock, the menu bar, the app grid, the
+/// home): a node right under the root keyed `shell.<name>`.
+fn shell_surface(path: &[&Node]) -> bool {
+    path.get(1)
+        .is_some_and(|n| n.key.as_deref().is_some_and(|k| k.starts_with("shell.")))
+}
+
+/// The end of a point question's preview: the point isn't on a canvas.
+pub const OFF_CANVAS: &str = "outside a drawing area.";
+
+/// True when `path` (from `path_at`) ends inside a canvas node that nothing
+/// above hides: the one place a point target is for (Task 34).
+pub fn on_canvas(path: &[&Node]) -> bool {
+    path.iter().any(|n| n.role == Role::Canvas)
+        && !path
+            .iter()
+            .any(|n| n.is_secure() || n.states.intersects(States::SECURE | States::HIDDEN))
+}
+
+/// The innermost canvas node on `path`, by id.
+fn canvas_of(path: &[&Node]) -> Option<u64> {
+    path.iter()
+        .rev()
+        .find(|n| n.role == Role::Canvas)
+        .map(|n| n.id)
 }
 
 /// A Plutos surface the shell protects: a pane right under the root that
@@ -671,8 +758,9 @@ pub struct PapPlan {
     pub preview: String,
     /// What the log says once it is done.
     pub done: String,
-    /// How the app's descriptor says it is undone; `None` for a standard
-    /// verb, which has no descriptor (F3).
+    /// How it is undone: as the app's descriptor says, but `Files` where it
+    /// says `App` and nothing there offers `<namespace>.undo`. `None` for a
+    /// standard verb, which has no descriptor (F3).
     pub undo: Option<UndoKind>,
     /// The app's own words for it, for the history: the descriptor's
     /// label, or what the log says for a standard verb.
@@ -680,6 +768,8 @@ pub struct PapPlan {
     /// The window it is in (its node id), and that window's key
     /// (`window.<app id>`) when it has one.
     pub window: Option<(u64, Option<String>)>,
+    /// The key of the tab it is in (`tab.<n>`), in a window of tabs.
+    pub tab: Option<String>,
     /// The file tokens among its params, in order.
     pub file_tokens: Vec<String>,
     /// Its question says "This can't be undone.": it is never put back.
@@ -780,11 +870,13 @@ pub fn plan_pap(
             node,
             action,
             params,
+            ..
         } => (Some(node.as_str()), action.as_str(), params, true),
         ComputerAction::Verb {
             window,
             verb,
             params,
+            ..
         } => (window.as_deref(), verb.as_str(), params, false),
         _ => return Err(reject(CANT_DO_THAT)),
     };
@@ -936,6 +1028,10 @@ pub fn plan_pap(
         })
         .unwrap_or_default();
     let window = path.get(1).map(|w| (w.id, w.key.clone()));
+    let undo = desc.map(|d| match d.undo {
+        UndoKind::App if !takes_back(m, &path, verb) => UndoKind::Files,
+        u => u,
+    });
     Ok(PapPlan {
         node: Some(node),
         verb: verb.to_string(),
@@ -943,9 +1039,10 @@ pub fn plan_pap(
         risk,
         preview,
         done,
-        undo: desc.map(|d| d.undo),
+        undo,
         label,
         window,
+        tab: tab_key(&path).map(str::to_string),
         file_tokens,
         cant_undo: final_,
     })
@@ -970,6 +1067,9 @@ pub fn judge_pap(
 ///   change just happen; send, delete and spend always ask first.
 /// - A click, drag or typing that would land in a Settings window or a
 ///   see-only part is refused; scrolling isn't.
+/// - A click or drag at a point is for a canvas (Task 34): one that ends
+///   anywhere else, or a drag from one canvas to another, asks first. (A click on a node with a press is made that
+///   press before it is judged, so it never gets here.)
 /// - Reading a password box, or anything hidden, is refused.
 pub fn judge_pap_in(
     action: &ComputerAction,
@@ -1031,10 +1131,22 @@ pub fn judge_pap_in(
                 },
             }
         }
+        // A point is for a canvas (Task 34): a click that would have landed
+        // on a node with a press was made that press before this; any other
+        // point asks first.
         ComputerAction::Click {
             target: Target::Point(p),
             ..
-        } => refuse_input(path_at(m, *p)),
+        } => {
+            let path = path_at(m, *p);
+            match input_refused(&path) {
+                Some(w) => reject(w),
+                None if on_canvas(&path) => Verdict::Allow,
+                None => Verdict::AskFirst {
+                    preview: format!("Click at ({:.0}, {:.0}), {OFF_CANVAS}", p.x, p.y),
+                },
+            }
+        }
         ComputerAction::Click {
             target: Target::Element(id),
             ..
@@ -1043,11 +1155,21 @@ pub fn judge_pap_in(
             None => Verdict::Allow,
         },
         ComputerAction::Drag { from, to } => {
-            let a = refuse_input(path_at(m, *from));
-            if a != Verdict::Allow {
-                return a;
+            let (a, b) = (path_at(m, *from), path_at(m, *to));
+            if let Some(w) = input_refused(&a).or_else(|| input_refused(&b)) {
+                return reject(w);
             }
-            refuse_input(path_at(m, *to))
+            // Both ends in one canvas: a drag from one to another (another
+            // window's, even) asks.
+            if on_canvas(&a) && canvas_of(&a) == canvas_of(&b) {
+                return Verdict::Allow;
+            }
+            Verdict::AskFirst {
+                preview: format!(
+                    "Drag from ({:.0}, {:.0}) to ({:.0}, {:.0}), {OFF_CANVAS}",
+                    from.x, from.y, to.x, to.y
+                ),
+            }
         }
         ComputerAction::Type { .. } | ComputerAction::Press { .. } => match m.focus() {
             Some(f) => refuse_input(path_to(m, f)),

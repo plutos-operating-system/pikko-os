@@ -11,16 +11,24 @@
 //
 // Tab from the ask box goes to the password field: it is a native widget, so
 // the page asks the host to move the keyboard there (`lock_focus_password`).
+// Tab from there brings the keyboard to this page, and the first thing to press
+// takes it.
+//
+// While an alarm or a timer rings the screen is blue, with Stop and Snooze
+// above the password field, which stays in its place and keeps the keyboard.
+// What can wait steps aside until it is answered (Ring.tsx).
 import { render } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import "../../lib/base.css";
 import "./lock.css";
 import type { LockAuthState } from "../../gen/LockAuthState";
 import type { LockCard } from "../../gen/LockCard";
+import type { RingingView } from "../../gen/RingingView";
 import type { SleptCardView } from "../../gen/SleptCardView";
 import { call, on } from "../../lib/bridge";
 import { Button } from "../../lib/components/Button";
 import { Logo } from "../../lib/components/Logo";
+import { Missed, Planet, Ring } from "./Ring";
 
 // Mirrors pikko-signin-core's words.rs.
 const WORDS = {
@@ -32,9 +40,11 @@ const WORDS = {
 };
 const PLACEHOLDER = "Ask without unlocking: “pause the music”";
 // The board's camera sentence waits for face sign-in (phase 3).
-const STATUS = "Locked: you can ask for music here. Alarms, timers and weather are coming.";
+const STATUS = "Locked: you can ask for music, alarms and timers here. Weather is coming.";
 const MIC = "Voice is coming soon";
 const SLOT_WIDTH = 440;
+/** While it rings: as wide as Stop and Snooze. */
+const RING_WIDTH = 320;
 const SLOT_HEIGHT = 48;
 const MAX_ASK = 500;
 
@@ -73,6 +83,9 @@ function LockPage() {
   const [view, setView] = useState<View>({ time: "", date: "", cards: [], held: null });
   const [reply, setReply] = useState<LockCard | null>(null);
   const [text, setText] = useState("");
+  const [{ rings, missed }, setRinging] = useState<RingingView>({ rings: [], missed: [] });
+  const ring = rings[0];
+  const quiet = missed.at(-1);
   const slot = useRef<HTMLDivElement>(null);
   const placed = useRef("");
 
@@ -81,6 +94,7 @@ function LockPage() {
     const offCaps = on("lock_caps", (d) => setCaps(d.on));
     const offView = on("lock_view", (d) => setView(d));
     const offReply = on("lock_reply", (d) => setReply(d));
+    const offRinging = on("ringing", (d) => setRinging(d));
     const place = () => {
       const el = slot.current;
       if (!el) return;
@@ -103,6 +117,14 @@ function LockPage() {
     };
     call({ call: "surface_ready" }).then(place, () => undefined);
     window.addEventListener("resize", place);
+    const comes = () => {
+      if (document.activeElement !== document.body) return;
+      document.querySelector<HTMLElement>(".ring button, .missed button, .ask")?.focus();
+    };
+    // So that Tab, then Enter, always stops it, and never snoozes.
+    const goes = () => (document.activeElement as HTMLElement | null)?.blur();
+    window.addEventListener("focus", comes);
+    window.addEventListener("blur", goes);
     const ro = new ResizeObserver(place);
     ro.observe(document.body);
     if (slot.current) ro.observe(slot.current);
@@ -111,7 +133,10 @@ function LockPage() {
       offCaps();
       offView();
       offReply();
+      offRinging();
       window.removeEventListener("resize", place);
+      window.removeEventListener("focus", comes);
+      window.removeEventListener("blur", goes);
       ro.disconnect();
     };
   }, []);
@@ -119,6 +144,17 @@ function LockPage() {
   const focusPassword = () => {
     call({ call: "lock_focus_password" }).catch(() => undefined);
   };
+  // The button that had the keyboard is gone, or the ask box stepped aside with it: the password
+  // field takes it.
+  const answerable = `${ring?.id} ${quiet?.id}`;
+  const before = useRef(answerable);
+  useLayoutEffect(() => {
+    if (before.current === answerable) return;
+    before.current = answerable;
+    const at = document.activeElement;
+    const lost = at === document.body || (ring && at?.closest('[data-part="ask-box"]'));
+    if (document.hasFocus() && lost) focusPassword();
+  }, [answerable]);
   const submit = () => {
     const t = text.trim();
     if (!t) return;
@@ -129,18 +165,26 @@ function LockPage() {
 
   return (
     <main
-      class="lock"
+      class={ring ? "lock ringing" : "lock"}
       onClick={(e) => {
         if (!(e.target as HTMLElement).closest('[data-part="ask-box"]')) focusPassword();
       }}
     >
+      {ring && <Planet />}
       <h1 class="sr-only">Locked</h1>
+      {/* Both are there before anything is said, so a screen reader hears the change. */}
+      <p class="sr-only" role="alert">
+        {ring && `${ring.label}, ${ring.time}. Press Tab, then Enter, to stop it.`}
+      </p>
+      <p class="sr-only" role="status">
+        {!ring && quiet && `${quiet.text} Press Tab, then Enter, to close this.`}
+      </p>
       <div class="brand" data-part="brand">
         <Logo size={32} wordmark />
       </div>
       <header class="clock">
         <p class="date" data-part="date">
-          {view.date}
+          {ring?.kind === "timer" ? ring.label : view.date}
         </p>
         <p class="time" data-part="time">
           {view.time}
@@ -148,22 +192,29 @@ function LockPage() {
       </header>
 
       <div class="zone">
-        {view.cards.length > 0 && (
-          <section class="slept glass" data-part="slept" aria-labelledby="slept-label">
-            <h2 class="label" id="slept-label">
-              While you slept
-            </h2>
-            {view.cards.map((c, i) => (
-              <p class="slept-card" data-part="slept-card" data-kind={c.kind} key={`${c.kind}-${i}`}>
-                {c.text}
+        {ring ? (
+          <Ring ring={ring} toPassword={focusPassword} />
+        ) : (
+          <>
+            <Missed missed={missed} />
+            {view.cards.length > 0 && (
+              <section class="slept glass" data-part="slept" aria-labelledby="slept-label">
+                <h2 class="label" id="slept-label">
+                  While you slept
+                </h2>
+                {view.cards.map((c, i) => (
+                  <p class="slept-card" data-part="slept-card" data-kind={c.kind} key={`${c.kind}-${i}`}>
+                    {c.text}
+                  </p>
+                ))}
+              </section>
+            )}
+            {view.held && (
+              <p class="held" data-part="held">
+                {view.held}
               </p>
-            ))}
-          </section>
-        )}
-        {view.held && (
-          <p class="held" data-part="held">
-            {view.held}
-          </p>
+            )}
+          </>
         )}
       </div>
 
@@ -171,7 +222,7 @@ function LockPage() {
         class="pw-slot glass"
         data-part="password-slot"
         ref={slot}
-        style={{ width: `${SLOT_WIDTH}px`, height: `${SLOT_HEIGHT}px` }}
+        style={{ width: `${ring ? RING_WIDTH : SLOT_WIDTH}px`, height: `${SLOT_HEIGHT}px` }}
       />
       <p class="say" data-part="auth-say" role="status">
         {say(auth)}

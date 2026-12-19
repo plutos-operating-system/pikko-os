@@ -29,7 +29,7 @@
 #                                              exits 0 when RIG_HOTPLUG_LOCKED (rig.env) is none (R17)
 # rig_window_to NAME                           move the focused window to HEADLESS-1..4
 # rig_mem PID…                                 summed PSS in kB (vanished PIDs count 0)
-# rig_atspi_dump                               AT-SPI tree as JSON on stdout
+# rig_atspi_dump                               AT-SPI tree as JSON on stdout: role, name, text, children
 # rig_mock_start TEMPLATE…                     python3-dbusmock templates on a private system bus
 # rig_mock_start_file PATH BUS_NAME            a python3-dbusmock template file on the private system bus;
 #                                              calls go to $RIG_OUT/mock-<basename without _mock>.calls
@@ -156,6 +156,12 @@ rig_up() {
   export XDG_SESSION_ID=3
   export XDG_STATE_HOME="$RIG_RUNTIME/state"
   mkdir -p "$XDG_STATE_HOME"
+  # The rig has no systemd: a test app writes the unit it would run in
+  # here, by its pid, and the test-hook helper reads it in place of
+  # /proc/<pid>/cgroup. A window whose process has no unit is unproven
+  # (Task 41 ruling): never read, never acted on.
+  export PIKKO_TEST_CGROUP_DIR="$RIG_RUNTIME/cgroups"
+  mkdir -p "$PIKKO_TEST_CGROUP_DIR"
 
   # Private session bus. AT-SPI's bus launcher is D-Bus activated from it.
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$RIG_RUNTIME/bus"
@@ -167,14 +173,11 @@ rig_up() {
   export GSETTINGS_BACKEND=keyfile
   export XDG_CONFIG_HOME="$RIG_RUNTIME/config"
   mkdir -p "$XDG_CONFIG_HOME"
-  # agentd's [pap] (F43): the helper it starts listens for Plutos's own apps'
-  # trees on stage 2's interim socket, as on the bench runs.
+  # The apps' rights (Task 24, F21): the practice app is granted see, see
+  # text and act, so no session asks about it. A test that wants the
+  # first-use question uses another app id, or writes its own file.
   mkdir -p "$XDG_CONFIG_HOME/pikko"
-  printf '[pap]\ninterim = true\n' >"$XDG_CONFIG_HOME/pikko/config.toml"
-  # Test builds of the apps and the shell talk only to the helper built
-  # here (the installed one in a real session).
-  PIKKO_PAP_HELPER_EXE="$(cd "$RIG_DIR/../../.." && pwd)/core/target/debug/pikko-input-helper"
-  export PIKKO_PAP_HELPER_EXE
+  cp "$RIG_DIR/pap-rights.toml" "$XDG_CONFIG_HOME/pikko/pap-rights.toml"
   local schemas="$RIG_DIR/../../session/data/schemas"
   if [ -d "$schemas" ]; then
     mkdir -p "$RIG_RUNTIME/schemas"
@@ -395,16 +398,25 @@ import sys
 import gi
 
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi
+from gi.repository import Atspi, GLib
 
 MAX_DEPTH, MAX_NODES = 64, 20000
 count = 0
 
 
+def text_of(acc):
+    """What it says, which for a live region isn't its name."""
+    try:
+        t = acc.get_text_iface()
+        return Atspi.Text.get_text(t, 0, Atspi.Text.get_character_count(t)) if t else ""
+    except GLib.Error:  # it went away meanwhile
+        return ""
+
+
 def node(acc, depth):
     global count
     count += 1
-    out = {"role": acc.get_role_name(), "name": acc.get_name() or ""}
+    out = {"role": acc.get_role_name(), "name": acc.get_name() or "", "text": text_of(acc)}
     if depth < MAX_DEPTH and count < MAX_NODES:
         kids = []
         for i in range(acc.get_child_count()):

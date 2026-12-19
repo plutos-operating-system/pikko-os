@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 use futures_util::FutureExt;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
-use gtk4_layer_shell::{KeyboardMode, LayerShell};
+use gtk4_layer_shell::{Edge, KeyboardMode, LayerShell};
 use pikko_appmenu::server::{AppMenuServer, ExeCheck, MenuEvent};
 use pikko_bridge::{
     AgentCard, Call, CannedAsk, Event, IndicatorKind, NetworkKind, OpenWithApp, OsdKind,
@@ -63,8 +63,10 @@ mod home;
 pub mod native;
 mod overview;
 mod power;
+mod ring;
 mod sharedot;
 mod shotbar;
+pub(crate) mod teach;
 
 use crate::assistant::{self, Assistant};
 use crate::native::icons::DesktopIcons;
@@ -127,6 +129,8 @@ pub struct Host {
     hidden: RefCell<pikko_shell_core::hidden::HiddenTracker>,
     hidden_ticking: Cell<bool>,
     wl: RefCell<Option<WorkerHandle>>,
+    /// The apps' rights in the compositor and in `pap-rights.toml` (Task 24).
+    pap_rights: RefCell<Option<Rc<crate::services::pap_rights::PapRights>>>,
     /// Which kinds of per-screen surface [`Host::watch_outputs`] keeps.
     wallpapers_on: Cell<bool>,
     menubars_on: Cell<bool>,
@@ -160,6 +164,10 @@ pub struct Host {
     /// A panel the compositor closed (its screen went) while it was open:
     /// it opens again on the main display.
     panel_lost: RefCell<Option<(Surface, Option<gdk::Monitor>)>>,
+    /// How the Apps grid opens next (or shows now): as the side panel (the
+    /// dock's All apps) or as the whole grid. Its page is
+    /// [`crate::surfaces::appsgrid::page_query`] of this.
+    appsgrid_side: Cell<bool>,
     /// Notifications are held for presenting.
     presenting_held: Cell<bool>,
     /// The Slides app's slideshow hold (`Shell1.SetPresenting`): the bus name
@@ -296,9 +304,13 @@ pub struct Host {
     /// The helper's bus name being watched, and the watchdog timer (Task 36).
     cc_watch: RefCell<Option<(String, gio::WatcherId)>>,
     cc_dog: RefCell<Option<glib::SourceId>>,
+    /// The teach layer's marks and whether a picture hides it (PAP Task 31).
+    teach: RefCell<teach::TeachState>,
     /// Shut down, Restart and Log out under way, the restart toast, and
     /// "Pikko was updated".
     power: RefCell<power::PowerState>,
+    /// What rings, and its card.
+    ring: RefCell<ring::RingState>,
     /// GNOME's accessibility settings as last read (Task 31), and what
     /// keeps them followed.
     a11y: Cell<A11yPrefs>,
@@ -369,6 +381,7 @@ impl Host {
             hidden: RefCell::new(hidden::tracker()),
             hidden_ticking: Cell::new(false),
             wl: RefCell::new(None),
+            pap_rights: RefCell::new(None),
             wallpapers_on: Cell::new(false),
             menubars_on: Cell::new(false),
             docks_on: Cell::new(false),
@@ -386,6 +399,7 @@ impl Host {
             window_moves: RefCell::new(WindowMoves::default()),
             can_place: Cell::new(false),
             panel_lost: RefCell::new(None),
+            appsgrid_side: Cell::new(false),
             presenting_held: Cell::new(false),
             slide_show: RefCell::new(None),
             menubar: RefCell::new(MenuBarState::default()),
@@ -447,7 +461,9 @@ impl Host {
             cc_share: RefCell::new(None),
             cc_watch: RefCell::new(None),
             cc_dog: RefCell::new(None),
+            teach: RefCell::new(teach::TeachState::default()),
             power: RefCell::new(power::PowerState::default()),
+            ring: RefCell::new(ring::RingState::default()),
             a11y: Cell::new(A11yPrefs::default()),
             a11y_watch: RefCell::new(None),
             spaces: RefCell::new(pikko_syscore::spaces::Spaces::new()),
@@ -702,10 +718,46 @@ impl Host {
         self.toggle_panel(Surface::CommandBar, None);
     }
 
-    /// The dock's All apps: the Apps grid opens on the screen in use, or
-    /// closes when it is open.
+    /// The home's All apps: the whole Apps grid opens on the screen in use,
+    /// or closes when it is open.
     pub fn toggle_apps_grid(self: &Rc<Self>) {
+        self.toggle_appsgrid(false);
+    }
+
+    /// The dock's All apps: the Apps grid opens as the side panel on the
+    /// screen in use, or closes when it is open (either way: its own All
+    /// apps turns the panel into the whole grid on the page itself).
+    pub fn toggle_apps_side(self: &Rc<Self>) {
+        self.toggle_appsgrid(true);
+    }
+
+    fn toggle_appsgrid(self: &Rc<Self>, side: bool) {
+        let showing = self.panel_entry(Surface::AppsGrid).is_some_and(|(w, _)| {
+            w.is_visible() && !self.panel.borrow().is_closing(Surface::AppsGrid)
+        });
+        // Closing leaves the way it opened as it was.
+        if !showing {
+            self.appsgrid_side.set(side);
+        }
         self.toggle_panel(Surface::AppsGrid, None);
+    }
+
+    /// What follows a panel's page: for the Apps grid, the way it opens.
+    fn panel_query(&self, surface: Surface) -> &'static str {
+        if surface == Surface::AppsGrid {
+            crate::surfaces::appsgrid::page_query(self.appsgrid_side.get())
+        } else {
+            ""
+        }
+    }
+
+    /// The page a panel loads.
+    fn panel_page(&self, surface: Surface) -> String {
+        format!(
+            "{}{}",
+            scheme::surface_prefix(surface),
+            self.panel_query(surface)
+        )
     }
 
     fn toggle_panel(self: &Rc<Self>, surface: Surface, monitor: Option<gdk::Monitor>) {
@@ -737,6 +789,19 @@ impl Host {
             let here = layer::layer_spec(&w).map(|s| s.monitor);
             if here.as_ref() == Some(&monitor) {
                 match view {
+                    // Hidden a moment ago but asked for the other way (the
+                    // Apps grid as the side panel, or the whole grid): its
+                    // page loads again that way.
+                    Some(view)
+                        if surface == Surface::AppsGrid
+                            && view.uri().is_some_and(|u| {
+                                crate::surfaces::appsgrid::is_side_page(&u)
+                                    != self.appsgrid_side.get()
+                            }) =>
+                    {
+                        w.present();
+                        view.load_uri(&self.panel_page(surface));
+                    }
                     // Hidden a moment ago: back at once, as it was.
                     Some(view) => {
                         w.present();
@@ -753,7 +818,7 @@ impl Host {
                                 o.view = Some(view.clone());
                             }
                         }
-                        view.load_uri(&scheme::surface_prefix(surface));
+                        view.load_uri(&self.panel_page(surface));
                         self.panel_view_created(surface);
                     }
                 }
@@ -766,7 +831,13 @@ impl Host {
             w.destroy();
         }
         let size = panel::size(monitor.as_ref());
-        let window = self.open_web(surface, &panel::spec(surface, monitor.as_ref()), size, "");
+        let query = self.panel_query(surface);
+        let window = self.open_web(
+            surface,
+            &panel::spec(surface, monitor.as_ref()),
+            size,
+            query,
+        );
         self.panel_view_created(surface);
         // The user's ways of closing it (its keys, the page's Close, another
         // panel) hide it directly: a close asked of the window while it
@@ -1083,21 +1154,24 @@ impl Host {
         let showing = self.notifications.has_banners();
         if showing && !self.has_open(Surface::Banners) {
             if let Some(monitor) = self.main_monitor() {
-                self.open_web(
+                let window = self.open_web(
                     Surface::Banners,
                     &banners::spec(&monitor),
                     (banners::WIDTH, banners::START_HEIGHT),
                     "",
                 );
+                window.set_margin(Edge::Top, self.ring_above(&monitor));
             }
         } else if !showing {
             self.close_all(Surface::Banners);
         }
         self.emit_to(Surface::Banners, &self.notifications.banners());
         self.emit_to(Surface::NotificationHistory, &self.notifications.history());
-        // A hold may have come on or gone (locked, presenting): the
-        // restart toast waits for it, and presenting keeps the screens on.
+        // A hold may have come on or gone (locked, presenting): presenting
+        // keeps the screens on, what rings is the lock screen's or shows no
+        // names, and the restart toast waits for the hold and for the card.
         idle::set_presenting(self.notifications.holding(HoldReason::Presenting));
+        self.ring_sync();
         self.restart_toast_sync();
     }
 
@@ -1142,7 +1216,7 @@ impl Host {
         let Some(view) =
             view.filter(|_| w.is_mapped() && !prefs.reduced_motion && prefs.enable_animations)
         else {
-            w.close();
+            close_now(w);
             return;
         };
         view::motion(&view, view::Motion::Exit);
@@ -1551,13 +1625,16 @@ impl Host {
         }
         self.sync_main_screen_surfaces(&current);
         self.cc_sync_bars(&current);
+        self.teach_sync(&current);
         self.sync_card(&current);
         self.sync_panels(&current);
         // First-run's overlay follows the screens (it is made at start).
         self.sync_first_run(&current);
         self.wallpaper_changed();
-        // A restart toast waiting for a screen shows now.
+        // A restart toast or something that rings, waiting for a screen,
+        // shows now.
         self.restart_toast_sync();
+        self.ring_sync();
         // Only the main screen's menu bar publishes a PAP tree.
         crate::pap::follow_main_menubar(self);
     }
@@ -1570,9 +1647,9 @@ impl Host {
         }
     }
 
-    /// The banners and the OSD live on the main display: when theirs is
-    /// gone or no longer main, they close, and banners still showing open
-    /// again on the main display. So do the shut-down dialog (moved, still
+    /// The banners, the OSD and the card of what rings live on the main
+    /// display: when theirs is gone or no longer main, they close, and
+    /// banners and a card still showing open again on the main display. So do the shut-down dialog (moved, still
     /// asking) and the restart toast (closed here, opened again by
     /// `restart_toast_sync`).
     fn sync_main_screen_surfaces(self: &Rc<Self>, current: &[gdk::Monitor]) {
@@ -1584,8 +1661,10 @@ impl Host {
             .borrow()
             .iter()
             .filter(|o| {
-                matches!(o.surface, Surface::Banners | Surface::Osd)
-                    || self.toast_window.borrow().as_ref() == Some(&o.window)
+                matches!(
+                    o.surface,
+                    Surface::Banners | Surface::Osd | Surface::Ringing
+                ) || self.toast_window.borrow().as_ref() == Some(&o.window)
             })
             .filter(|o| layer::layer_monitor(&o.window).as_ref() != main)
             .map(|o| o.window.clone())
@@ -1995,6 +2074,12 @@ impl Host {
                 .as_ref()
                 .is_some_and(|s| s.heads().iter().any(|h| !h.internal)),
         );
+        let host = Rc::downgrade(self);
+        policy.on_change(move || {
+            if let Some(host) = host.upgrade() {
+                host.ring_machine();
+            }
+        });
         policy.start();
         *self.lid_policy.borrow_mut() = Some(policy);
         let host = Rc::downgrade(self);
@@ -2576,6 +2661,7 @@ impl Host {
             s.connect_changed(Some("clock-format"), move |_, _| {
                 if let Some(host) = host.upgrade() {
                     host.tick();
+                    host.ring_machine();
                 }
             });
         }
@@ -2722,7 +2808,7 @@ impl Host {
     }
 
     /// Starts the app menu service: the name `org.pikkoos.AppMenu1` on the
-    /// session bus, for the five built-in apps (and only them: the caller's
+    /// session bus, for the built-in apps (and only them: the caller's
     /// executable is checked). Menus come in on the bus's thread and are
     /// handed to this one.
     pub fn start_app_menus(self: &Rc<Self>) {
@@ -2859,10 +2945,12 @@ impl Host {
         let background = Event::Background(crate::services::background::view());
         let privacy = self.privacy_event();
         let phone = self.phone_event();
+        let reading = self.menubar.borrow().reading_event();
         for o in self.open.borrow().iter().filter(|o| &o.window == window) {
             if let Some(v) = &o.view {
                 view::emit(v, &privacy);
                 view::emit(v, &phone);
+                view::emit(v, &reading);
                 view::emit(v, &ev);
                 view::emit(v, &app_menu);
                 view::emit(v, &background);
@@ -3070,6 +3158,36 @@ impl Host {
     /// approvals, safe mode, an agentd too old), which the dock queues
     /// behind the answer to the user's ask, and the latest change.
     fn on_agent_signal(&self, s: &AgentSignal) {
+        // Grants, a session's end, agentd gone: the apps' rights first.
+        let rights = self.pap_rights.borrow().clone();
+        if let Some(rights) = rights {
+            rights.on_agent(s);
+            // The looking dot stays on for the whole screen session.
+            let running = rights.running();
+            if self.menubar.borrow_mut().set_session(running) {
+                self.menubar_changed();
+            }
+        }
+        // The looking dot: what the screen session reads (Task 25).
+        match s {
+            AgentSignal::Event(Response::PapReading { apps }) => {
+                let never_show = self.menubar.borrow().never_show_now();
+                let list = pikko_shell_core::pap_rights::reading_list(
+                    apps.iter().map(|a| (a.app_id.as_str(), a.name.as_str())),
+                    &never_show,
+                );
+                self.set_reading(list);
+            }
+            AgentSignal::Event(Response::Session(view))
+                if crate::services::pap_rights::ended(view.phase) =>
+            {
+                self.set_reading(Vec::new());
+            }
+            AgentSignal::Up(_) | AgentSignal::Down | AgentSignal::TooOld => {
+                self.set_reading(Vec::new());
+            }
+            AgentSignal::Event(_) => {}
+        }
         let device_only = match s {
             AgentSignal::Up(status) => Some(Some(status.device_only)),
             AgentSignal::Down | AgentSignal::TooOld => Some(None),
@@ -3224,6 +3342,18 @@ impl Host {
         Ok(self.dock_agent.borrow_mut().settle_answer(id, r))
     }
 
+    /// "Always" on a card that offers it (an app's first-use question), as
+    /// for [`dock_approve`](Self::dock_approve). agentd refuses it while the
+    /// screen is locked, and a phone can't send it.
+    async fn dock_approve_always(self: Rc<Self>, id: uuid::Uuid) -> Result<AgentCard, String> {
+        self.dock_agent
+            .borrow_mut()
+            .approve_always(id)
+            .map_err(str::to_owned)?;
+        let r = self.agent_request(Request::ApproveAlways { id }).await;
+        Ok(self.dock_agent.borrow_mut().settle_answer(id, r))
+    }
+
     /// One decline (Not now, Esc), as for [`dock_approve`](Self::dock_approve).
     /// Its answer isn't shown: the card is already gone.
     async fn dock_decline(self: Rc<Self>, id: uuid::Uuid) -> Result<(), String> {
@@ -3323,6 +3453,7 @@ impl Host {
         };
         self.release_menubar_keyboard();
         self.release_desktop_keyboard();
+        self.release_ring_keyboard();
         self.dock_engaged.set(true);
         // labwc gives an on-demand surface the keyboard only on a click
         // (and takes it away when a surface goes from exclusive back to on
@@ -3374,6 +3505,7 @@ impl Host {
         };
         self.release_menubar_keyboard();
         self.release_desktop_keyboard();
+        self.release_ring_keyboard();
         self.dock_engaged.set(true);
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         if let Some(v) = &view {
@@ -3388,16 +3520,21 @@ impl Host {
     pub fn focus_desktop(&self) {
         self.release_dock_keyboard();
         self.release_menubar_keyboard();
+        self.release_ring_keyboard();
         if let Some(icons) = self.icons() {
             icons.toggle_keyboard();
         }
     }
 
-    /// Super+P: the keyboard goes into the first-plug card while it is up
-    /// (the host's Esc closes it), or, while the card holds it, comes
-    /// back. Nothing when no card is up. The card never takes the keyboard
-    /// by itself (a plugged screen never takes the typing).
+    /// Super+P: the keyboard goes into the card of what rings while it is up
+    /// ([`Self::focus_ring`]), else into the first-plug card (the host's Esc
+    /// closes it), or, while the card holds it, comes back. Neither card
+    /// takes the keyboard by itself (an alarm or a plugged screen never
+    /// takes the typing).
     pub fn focus_card(self: &Rc<Self>) {
+        if self.focus_ring() {
+            return;
+        }
         let Some(w) = self.card_window.borrow().clone() else {
             // No card up: with two screens or more, Super+P asks about the
             // monitor now (Extend, Mirror, Use only the monitor), as a plug does.
@@ -3542,6 +3679,7 @@ impl Host {
         };
         self.release_dock_keyboard();
         self.release_desktop_keyboard();
+        self.release_ring_keyboard();
         *self.menubar_engaged.borrow_mut() = Some(window.clone());
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         if let Some(v) = &view {
@@ -3954,7 +4092,10 @@ impl Host {
                     // Files opens at the Bin, where Empty Bin asks first.
                     Command::EmptyBin => self.open_bin_window(),
                     // The grid opens on the bar's screen (the bar closed).
-                    Command::Apps => self.open_panel(Surface::AppsGrid, None),
+                    Command::Apps => {
+                        self.appsgrid_side.set(false);
+                        self.open_panel(Surface::AppsGrid, None);
+                    }
                 }
                 return Ok(json!(true));
             }
@@ -4366,6 +4507,92 @@ impl Host {
         });
     }
 
+    /// Starts the apps' rights (Task 24), after the Wayland worker: the
+    /// saved rights, the built-in apps' defaults and the never-show apps go
+    /// to the compositor through it, and again whenever they change.
+    pub fn start_pap_rights(self: &Rc<Self>) {
+        let host = Rc::downgrade(self);
+        let rights = crate::services::pap_rights::PapRights::start(move |op| {
+            if let Some(host) = host.upgrade() {
+                host.window_command(WlCommand::PapRights(op));
+            }
+        });
+        *self.pap_rights.borrow_mut() = Some(rights);
+    }
+
+    /// The menu bar's looking dot lists `list` (Task 25).
+    fn set_reading(&self, list: Vec<pikko_shell_core::pap_rights::ReadingApp>) {
+        if !self.menubar.borrow_mut().set_reading(list) {
+            return;
+        }
+        let reading = self.menubar.borrow().reading_event();
+        self.emit_to(Surface::MenuBar, &reading);
+        self.menubar_changed();
+    }
+
+    /// Whether the menu bar's dot is on (test hooks).
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    pub fn menubar_dot(&self) -> bool {
+        matches!(
+            self.menubar.borrow().event(),
+            Event::MenuBar { looking: true, .. }
+        )
+    }
+
+    /// The apps the looking dot lists now, by id (test hooks).
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
+    pub fn reading_now(&self) -> Vec<String> {
+        self.menubar
+            .borrow()
+            .reading()
+            .iter()
+            .map(|a| a.app_id.clone())
+            .collect()
+    }
+
+    /// The looking dot's "Stop reading <App>", for an app it lists: the
+    /// app's `see` goes for the rest of the screen session, in the
+    /// compositor at once (its scenes leave the reader) and in agentd (its
+    /// windows are hidden whole from the next step). Nothing is saved.
+    pub fn stop_reading(self: &Rc<Self>, app_id: &str) -> Result<Value, String> {
+        if !self.menubar.borrow().reads(app_id) {
+            return Err(NOT_READ_NOW.to_owned());
+        }
+        let rights = self.pap_rights.borrow().clone();
+        if let Some(rights) = rights {
+            rights.stop_reading(app_id);
+        }
+        let left: Vec<_> = self
+            .menubar
+            .borrow()
+            .reading()
+            .iter()
+            .filter(|a| a.app_id != app_id)
+            .cloned()
+            .collect();
+        self.set_reading(left);
+        let host = self.clone();
+        let req = Request::PapStopReading {
+            app_id: app_id.to_owned(),
+        };
+        glib::MainContext::default().spawn_local(async move {
+            if host.agent_request(req).await.is_err() {
+                eprintln!("pikko-shell: agentd didn't hear Stop reading");
+            }
+        });
+        Ok(json!(true))
+    }
+
+    /// `Shell1.SetRights` from Settings (the caller was checked): saved in
+    /// `pap-rights.toml`, and given to the app at once.
+    pub fn set_pap_rights(&self, app_id: &str, rights: u8) -> Result<(), String> {
+        let service = self.pap_rights.borrow().clone();
+        match service {
+            Some(s) => s.set_rights(app_id, rights),
+            None => Err(pikko_shell_core::pap_rights::NOT_READY.into()),
+        }
+    }
+
     /// The worker ended: its windows can no longer be seen or acted on, so
     /// they are forgotten (no ghost windows) and commands go nowhere. The
     /// worker does not come back; the session restarts the shell with the
@@ -4618,6 +4845,18 @@ pub fn handler(
     })
 }
 
+/// Closes `w` at once, as `close` does. GTK's `close` does nothing to a window it hasn't shown yet,
+/// such as one whose page is still loading: that page would show it once loaded, and nothing would
+/// close it then (a card that went at once came back so, and stayed). Such a window is told it
+/// closes all the same, so its close-request handlers forget it, and destroyed.
+fn close_now(w: &gtk4::Window) {
+    if w.is_realized() {
+        w.close();
+    } else if !w.emit_by_name::<bool>("close-request", &[]) {
+        w.destroy();
+    }
+}
+
 /// A protected kind of surface (cards, banners) is followed from the moment
 /// it maps: the 250 ms to report starts, the keyboard is tracked, and its
 /// rectangles go when it unmaps.
@@ -4669,8 +4908,12 @@ fn set_protected_rects(surface: Surface, window: &gtk4::Window, rects: &[pikko_b
 }
 
 const NOT_OPEN: &str = "This surface isn't open.";
+/// The teach layer's page asked for a clickable area.
+const TEACH_TAKES_NO_CLICKS: &str = "The teach layer takes no clicks.";
 /// An app's menu is chosen from in the menu bar only.
 const NOT_FROM_MENU_BAR: &str = "That choice is in the menu bar.";
+/// "Stop reading" for an app the looking dot doesn't list (any more).
+const NOT_READ_NOW: &str = "Plutos isn't reading that app now.";
 /// The screens' calls in a shell that doesn't arrange them (test builds).
 const NOT_ARRANGING: &str = "Plutos isn't arranging the screens here.";
 /// A Displays call from anything but the first-plug card that is open, or
@@ -4782,6 +5025,8 @@ fn agent_card_refusal(surface: Surface, call: &Call) -> Option<&'static str> {
         Call::AgentApprove { .. } | Call::AgentDecline { .. } => {
             (!matches!(surface, Surface::Dock | Surface::Home)).then_some(NOT_ON_DOCK)
         }
+        // A kept yes (an app's first-use question): the dock's card only.
+        Call::AgentApproveAlways { .. } => (surface != Surface::Dock).then_some(NOT_ON_DOCK),
         Call::AgentUndo { .. } => (!matches!(
             surface,
             Surface::Dock | Surface::Home | Surface::CommandBar | Surface::Overview
@@ -4831,20 +5076,37 @@ async fn handle(
                 }
                 (Some(host), Some(_), Surface::Osd) => host.osd_page_ready(),
                 (Some(host), Some(_), Surface::ComputerControlBar) => host.cc_bar_ready(),
+                (Some(host), Some(w), Surface::Teach) => host.teach_ready(w),
                 (Some(host), Some(w), Surface::Dialog) => host.dialog_ready(w),
                 (Some(host), Some(w), Surface::FirstRun) => host.first_run_ready(w),
+                (Some(host), Some(w), Surface::Ringing) => host.ring_ready(w),
                 _ => {}
             }
             Ok(json!(true))
         }
+        // Clicks pass through the teach layer everywhere, whatever its page
+        // asks.
+        Call::SurfaceSetInputRects { .. } if surface == Surface::Teach => {
+            Err(TEACH_TAKES_NO_CLICKS.to_owned())
+        }
         Call::SurfaceSetInputRects { rects } => {
             let w = window.ok_or(NOT_OPEN)?;
             layer::set_input_rects(&w, &rects);
+            // Now it is known where the card is: banners there already go below it.
+            if surface == Surface::Ringing
+                && let Some(host) = &host
+            {
+                host.ring_move_banners();
+            }
             Ok(json!(true))
         }
         Call::SurfaceSetProtectedRects { rects } => {
             let w = window.ok_or(NOT_OPEN)?;
             set_protected_rects(surface, &w, &rects);
+            // A mark never draws over a card or a banner that just came.
+            if let Some(host) = &host {
+                host.teach_refresh();
+            }
             Ok(json!(true))
         }
         Call::SurfaceRequestHeight { px } => {
@@ -4920,6 +5182,7 @@ async fn handle(
         }
         Call::AgentAsk { .. }
         | Call::AgentApprove { .. }
+        | Call::AgentApproveAlways { .. }
         | Call::AgentDecline { .. }
         | Call::AgentStartAssistant
         | Call::AgentSetDeviceOnly { .. }
@@ -4945,6 +5208,7 @@ async fn handle(
         | Call::HomeThreadClear
         | Call::HomeAsk { .. }
         | Call::HomeOpenFile { .. }
+        | Call::HomeClockAct { .. }
         | Call::HomeJobs
         | Call::HomeJobCreate { .. }
         | Call::HomeJobAct { .. }
@@ -4958,6 +5222,7 @@ async fn handle(
         // Approval cards are the dock's: only the dock answers them; Undo
         // and Start it come only from where a card shows those buttons.
         ref c @ (Call::AgentApprove { .. }
+        | Call::AgentApproveAlways { .. }
         | Call::AgentDecline { .. }
         | Call::AgentUndo { .. }
         | Call::AgentStartAssistant)
@@ -4970,6 +5235,11 @@ async fn handle(
         Call::AgentApprove { id } => {
             let host = host.ok_or(NOT_OPEN)?;
             let card = host.dock_approve(id).await?;
+            serde_json::to_value(card).map_err(|e| e.to_string())
+        }
+        Call::AgentApproveAlways { id } => {
+            let host = host.ok_or(NOT_OPEN)?;
+            let card = host.dock_approve_always(id).await?;
             serde_json::to_value(card).map_err(|e| e.to_string())
         }
         Call::AgentDecline { id } => {
@@ -5092,6 +5362,14 @@ async fn handle(
         Call::ShellStopJobs => {
             let host = host.ok_or(NOT_OPEN)?;
             host.stop_all_jobs().await
+        }
+        // The looking dot's "Stop reading <App>" is the menu bar's too.
+        Call::ShellStopReading { .. } if surface != Surface::MenuBar => {
+            Err(NOT_FROM_MENU_BAR.to_owned())
+        }
+        Call::ShellStopReading { app_id } => {
+            let host = host.ok_or(NOT_OPEN)?;
+            host.stop_reading(&app_id)
         }
         // The background items (now playing, tray icons) are the menu bar's.
         Call::BackgroundMedia { .. }
@@ -5246,6 +5524,11 @@ async fn handle(
         | Call::PowerRestartToast { .. }) => {
             let host = host.ok_or(NOT_OPEN)?;
             host.power_call(c, window.as_ref())
+        }
+        // What rings: the answers on its card.
+        c @ (Call::RingerAnswer { .. } | Call::RingerDismiss { .. }) => {
+            let host = host.ok_or(NOT_OPEN)?;
+            host.ring_call(c, window.as_ref()).await
         }
         Call::NetWifiList => {
             let host = host.ok_or(NOT_OPEN)?;
@@ -5586,10 +5869,16 @@ fn shell_open(
             host.toggle_overview();
             Ok(json!(true))
         }
-        // The dock's All apps: on the screen in use.
+        // The home's All apps: the whole grid, on the screen in use.
         ShellTarget::AppsGrid => {
             let host = host.ok_or(NOT_OPEN)?;
             host.toggle_apps_grid();
+            Ok(json!(true))
+        }
+        // The dock's All apps: the side panel, on the screen in use.
+        ShellTarget::AppsSide => {
+            let host = host.ok_or(NOT_OPEN)?;
+            host.toggle_apps_side();
             Ok(json!(true))
         }
         // Started as apps, in `handle`, which can wait for the launch.

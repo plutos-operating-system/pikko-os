@@ -298,6 +298,7 @@ const ACTION_WORDS: &[(&str, &str)] = &[
     ("text.size", "Text size"),
     ("printers.*", "Printers"),
     ("media.*", "Music and videos"),
+    ("clock.*", "Alarms and timers"),
     ("storage.delete", "Deleting files"),
     ("storage.purge", "Emptying the bin"),
     ("apps.install", "Installing apps"),

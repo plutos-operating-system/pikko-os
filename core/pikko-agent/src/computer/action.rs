@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::pap::wire::{Mark, has_words, marks_problem};
+
 const CANT: &str = "I can't do that on screen.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,6 +118,10 @@ pub enum ComputerAction {
         node: String,
         action: String,
         params: Value,
+        /// A condition to wait for after acting (`pap_tree::parse`'s
+        /// grammar), in place of the screen settling (Task 29).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for: Option<String>,
     },
     /// An app verb, on its window or (with none named) the one window that
     /// has it.
@@ -123,6 +129,8 @@ pub enum ComputerAction {
         window: Option<String>,
         verb: String,
         params: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for: Option<String>,
     },
     /// Up to `len` characters of a node's value from character `from`,
     /// read from agentd's own copy of the tree.
@@ -131,6 +139,13 @@ pub enum ComputerAction {
         from: u32,
         len: u32,
     },
+    /// Teaching marks pinned to nodes by their refs (Task 32), drawn by
+    /// Plutos over the screen; they replace any shown before.
+    TeachShow {
+        marks: Vec<Mark<String>>,
+    },
+    /// Takes every teaching mark away.
+    TeachClear,
 }
 
 fn str_arg(args: &Value, key: &str) -> Result<String, String> {
@@ -240,6 +255,7 @@ pub fn parse_action(tool_name: &str, args: &Value) -> Result<ComputerAction, Str
             node: ref_arg(args, "node")?,
             action: str_arg(args, "action")?,
             params: params_arg(args)?,
+            wait_for: wait_arg(args)?,
         }),
         "computer__app__verb" => Ok(ComputerAction::Verb {
             window: match args.get("window") {
@@ -248,12 +264,17 @@ pub fn parse_action(tool_name: &str, args: &Value) -> Result<ComputerAction, Str
             },
             verb: str_arg(args, "verb")?,
             params: params_arg(args)?,
+            wait_for: wait_arg(args)?,
         }),
         "computer__node__read_text" => Ok(ComputerAction::ReadText {
             node: ref_arg(args, "node")?,
             from: count_arg(args, "from")?,
             len: count_arg(args, "len")?,
         }),
+        "computer__teach__show" => Ok(ComputerAction::TeachShow {
+            marks: marks_arg(args)?,
+        }),
+        "computer__teach__clear" => Ok(ComputerAction::TeachClear),
         _ => Err(CANT.into()),
     }
 }
@@ -274,10 +295,100 @@ fn params_arg(args: &Value) -> Result<Value, String> {
     }
 }
 
+/// What to wait for after acting: text, or nothing (none, or empty).
+fn wait_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("wait_for") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+        Some(_) => Err("\"wait_for\" must be text, such as: node save enabled.".into()),
+    }
+}
+
 /// A whole number of characters, 0 or more.
 fn count_arg(args: &Value, key: &str) -> Result<u32, String> {
     args.get(key)
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| format!("\"{key}\" must be a whole number, 0 or more."))
+}
+
+/// The teaching marks of `computer.teach.show`: at least one, each a
+/// kind and its nodes (see [`Mark`]).
+fn marks_arg(args: &Value) -> Result<Vec<Mark<String>>, String> {
+    let list = args
+        .get("marks")
+        .and_then(Value::as_array)
+        .ok_or("\"marks\" must be a list of marks.")?;
+    if list.is_empty() {
+        return Err(
+            "Give at least one mark. To take them away, use computer__teach__clear.".into(),
+        );
+    }
+    let marks = list
+        .iter()
+        .enumerate()
+        .map(|(i, m)| mark_arg(m).map_err(|why| format!("Mark {}: {why}", i + 1)))
+        .collect::<Result<Vec<_>, _>>()?;
+    match marks_problem(&marks) {
+        Some(why) => Err(why),
+        None => Ok(marks),
+    }
+}
+
+/// One mark: `kind`, then `node`, `nodes`, `x`, `y` and `text` as its kind
+/// takes them.
+fn mark_arg(m: &Value) -> Result<Mark<String>, String> {
+    if !m.is_object() {
+        return Err("a mark must be an object with a kind.".into());
+    }
+    let node = || ref_arg(m, "node");
+    // Words to show: text, or none (none, or only spaces).
+    let text = || -> Result<Option<String>, String> {
+        match m.get("text") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) if has_words(t) => Ok(Some(t.trim().to_string())),
+            Some(Value::String(_)) => Ok(None),
+            Some(_) => Err("\"text\" must be text.".into()),
+        }
+    };
+    match m.get("kind").and_then(Value::as_str) {
+        Some("arrow") => Ok(Mark::Arrow { node: node()? }),
+        Some("highlight") => Ok(Mark::Highlight { node: node()? }),
+        Some("note") => Ok(Mark::Note {
+            node: node()?,
+            text: text()?.ok_or("a note needs text.")?,
+        }),
+        Some("steps") => {
+            let nodes = m
+                .get("nodes")
+                .and_then(Value::as_array)
+                .ok_or("steps need \"nodes\", a list of refs.")?;
+            let nodes = nodes
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+                    Value::Number(n) => Ok(n.to_string()),
+                    _ => Err("each step must be a node's ref.".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Mark::Steps { nodes })
+        }
+        Some("canvas_point") => Ok(Mark::CanvasPoint {
+            node: node()?,
+            x: point_coord(m, "x")?,
+            y: point_coord(m, "y")?,
+            text: text()?,
+        }),
+        _ => Err("the kind must be arrow, highlight, note, steps or canvas_point.".into()),
+    }
+}
+
+/// A canvas point's `x` or `y`: points from the canvas's left or top edge.
+fn point_coord(m: &Value, key: &str) -> Result<i32, String> {
+    m.get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= f64::from(i32::MAX))
+        .map(|v| v.round() as i32)
+        .ok_or_else(|| format!("a canvas point needs \"{key}\", 0 or more."))
 }

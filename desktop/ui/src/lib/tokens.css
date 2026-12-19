@@ -5,7 +5,8 @@
 
    Light surfaces: text is --ink, second text --quiet, a soft fill behind a
    chosen row --soft-fill, lines --hairline, and the one main button --brand
-   with white text. Dark surfaces (the bars, panels and apps): --ground is the
+   with white text, and a chosen row --chosen-fill. The built-in apps are
+   light from step two (startApp's look "light", apps/_shell). Dark surfaces (the bars, panels and apps): --ground is the
    page, --surface-dark a card on it, lines --hairline-dark, text --on-dark and
    --quiet-on-dark, and the main button --brand-on-dark with --ink text.
    --working means the assistant is working, or on this device; --needs-you
@@ -21,6 +22,10 @@
   --hairline: #E8EAEF;
   --brand: #1F4FC4;
   --brand-on-dark: #8FB0FF;
+  /* A chosen row, place or tab on a light page (the white apps, step two).
+     Ink and --brand read on it; --quiet does not quite (4.46:1), so second
+     text on a chosen row is --ink. */
+  --chosen-fill: #E7EEFC;
 
   --ground: #0E1116;
   --surface-dark: #181C24;
@@ -42,7 +47,7 @@
      calculator. Unbounded (a wide, round display face, OFL, one variable
      file with weights 200 to 900) is for the logo's letters and nothing
      else, through --font-logo. IBM Plex Mono is for
-     code only (the terminal, code and text previews, formulas), never clocks,
+     code only (the terminal, code and data previews, formulas), never clocks,
      numbers or labels: those use Inter with tabular numbers. Scripts Inter
      does not have fall to Noto Sans for that script. Left to itself,
      fontconfig picks Lohit Tamil for Tamil and the decorative Noto Kufi for

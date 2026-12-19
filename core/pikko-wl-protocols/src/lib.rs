@@ -76,6 +76,33 @@ pub mod shell_control {
     }
 }
 
+/// `plutos_agent_v1`: the Plutos Agent Protocol's control plane. Apps bind the
+/// provider (offered on the apps' socket too) and hand over sealed memfd
+/// rings; the input helper binds the consumer and the shell the admin (each
+/// on the trusted socket, and only that program). All are clients of
+/// pikko-labwc.
+pub mod plutos_agent {
+    /// Client side of the protocol (both the provider and the consumer).
+    pub mod client {
+        use wayland_client;
+        #[allow(unused_imports)]
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::backend as wayland_backend;
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../os/pikko-labwc/protocols/plutos-agent-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!(
+            "../../os/pikko-labwc/protocols/plutos-agent-v1.xml"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::toplevel_info::client::pikko_toplevel_info_v1::Event;
@@ -90,6 +117,7 @@ mod tests {
             Event::Pid { .. } => "pid",
             Event::Stacking { .. } => "stacking",
             Event::State { .. } => "state",
+            Event::A11y { .. } => "a11y",
             Event::Done => "done",
             Event::Closed => "closed",
         }
@@ -115,6 +143,10 @@ mod tests {
             Event::Pid { pid: 0 },
             Event::Stacking { stacking: 0 },
             Event::State { state: 0 },
+            Event::A11y {
+                bus_name: String::new(),
+                object_path: String::new(),
+            },
             Event::Done,
             Event::Closed,
         ];
@@ -122,7 +154,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "id", "app_id", "title", "geometry", "pid", "stacking", "state", "done", "closed"
+                "id", "app_id", "title", "geometry", "pid", "stacking", "state", "a11y", "done",
+                "closed"
             ]
         );
     }
@@ -169,5 +202,80 @@ mod tests {
         assert_eq!(u32::from(Action::PreviousOutput), 8);
         assert_eq!(u32::from(Error::InvalidAction), 0);
         assert_eq!(u32::from(Error::UnknownWindow), 1);
+    }
+
+    /// The rights bits and error codes are the protocol's: the compositor,
+    /// the helper and providers must agree on them.
+    #[test]
+    fn plutos_agent_numbers_are_the_protocols() {
+        use super::plutos_agent::client::{
+            plutos_agent_admin_v1::Flags, plutos_agent_consumer_v1::Error as ConsumerError,
+            plutos_agent_consumer_v1::InvokeRefusal, plutos_agent_consumer_v1::Rights,
+            plutos_agent_provider_v1::Error as ProviderError,
+            plutos_agent_scene_v1::Error as SceneError,
+        };
+        assert_eq!(Rights::See.bits(), 1);
+        assert_eq!(Rights::SeeText.bits(), 2);
+        assert_eq!(Rights::Act.bits(), 4);
+        assert_eq!(Rights::Pixels.bits(), 8);
+        assert_eq!(Rights::Teach.bits(), 16);
+        assert_eq!(u32::from(ProviderError::SceneExists), 0);
+        assert_eq!(u32::from(SceneError::BadRing), 0);
+        assert_eq!(u32::from(SceneError::RingAlreadySet), 1);
+        assert_eq!(u32::from(SceneError::NotAToplevel), 2);
+        assert_eq!(u32::from(SceneError::TooManyScenes), 3);
+        assert_eq!(Flags::NeverReadable.bits(), 1);
+        assert_eq!(u32::from(InvokeRefusal::NoAct), 0);
+        assert_eq!(u32::from(InvokeRefusal::Gone), 1);
+        assert_eq!(u32::from(InvokeRefusal::RateLimited), 2);
+        assert_eq!(u32::from(InvokeRefusal::Locked), 3);
+        assert_eq!(u32::from(ConsumerError::PayloadTooLarge), 0);
+    }
+
+    /// An exhaustive match: adding or removing an event breaks the build here.
+    #[test]
+    fn plutos_agent_scene_events_are_the_ones_the_compositor_sends() {
+        use super::plutos_agent::client::plutos_agent_scene_v1::Event as S;
+        let all = [
+            S::Observed {
+                on: 1,
+                features: String::new(),
+            },
+            S::Invoke { payload: vec![] },
+            S::TeachAnchor {
+                request: 0,
+                node_hi: 0,
+                node_lo: 0,
+            },
+        ];
+        let names: Vec<&str> = all
+            .iter()
+            .map(|e| match e {
+                S::Observed { .. } => "observed",
+                S::Invoke { .. } => "invoke",
+                S::TeachAnchor { .. } => "teach_anchor",
+            })
+            .collect();
+        assert_eq!(names, ["observed", "invoke", "teach_anchor"]);
+    }
+
+    /// The consumer's events in the protocol's order: the compositor and the
+    /// input helper are built from the same file, so an event is only ever
+    /// added at the end.
+    #[test]
+    fn plutos_agent_consumer_events_keep_their_numbers() {
+        use super::plutos_agent::client::plutos_agent_consumer_v1 as c;
+        assert_eq!(
+            [
+                c::EVT_SCENE_ADDED_OPCODE,
+                c::EVT_SCENE_COMMITTED_OPCODE,
+                c::EVT_SCENE_REMOVED_OPCODE,
+                c::EVT_SCENE_RIGHTS_OPCODE,
+                c::EVT_INVOKE_REFUSED_OPCODE,
+                c::EVT_SHELL_SCENE_ADDED_OPCODE,
+                c::EVT_SHELL_SCENE_GEOMETRY_OPCODE,
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
     }
 }

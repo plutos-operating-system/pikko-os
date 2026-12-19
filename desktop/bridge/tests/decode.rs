@@ -8,17 +8,18 @@ use pikko_bridge::{
     AccessSetting, AccessView, AgentCard, AppGroup, BackgroundView, BatteryView, BinItem,
     BridgeError, Call, ClipKind, ClipView, DEFAULT_APPROVE_LABEL, DockApp, Envelope, Event,
     FirstPlugView, GreeterPowerAction, GreeterState, HomeReview, IndicatorKind, IndicatorView,
-    LockAuthState, LockCard, MAX_MESSAGE_BYTES, MediaAction, MediaState, MediaView, MovedItem,
-    Namespace, NativeSlot, NetworkKind, NotificationAction, NotificationView, OpenWithApp, OsdKind,
-    PlugChoice, PowerAction, PowerView, Rect, Reply, ResultAction, ResultGroup, ResultItem,
-    ResultKind, SearchMode, ShellTarget, Side, SleptCardView, SleptKind, SnippetView, SoundOutput,
-    Surface, TextScale, TierGroup, TierKind, ToastChoice, TrayMenuRow, UserTile, WallpaperScreen,
-    WifiNet, WifiView, WindowAction, WindowView, allowed, decode, pap_surface_name,
+    LockAuthState, LockCard, MAX_MESSAGE_BYTES, MediaAction, MediaState, MediaView, MissedView,
+    MovedItem, Namespace, NativeSlot, NetworkKind, NotificationAction, NotificationView,
+    OpenWithApp, OsdKind, PapReadingView, PlugChoice, PowerAction, PowerView, Rect, Reply,
+    ResultAction, ResultGroup, ResultItem, ResultKind, RingAnswer, RingKind, RingView, RingingView,
+    SearchMode, ShellTarget, Side, SleptCardView, SleptKind, SnippetView, SoundOutput, Surface,
+    TextScale, TierGroup, TierKind, ToastChoice, TrayMenuRow, UserTile, WallpaperScreen, WifiNet,
+    WifiView, WindowAction, WindowView, allowed, decode, pap_surface_name,
 };
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
 
-const ALL_SURFACES: [Surface; 14] = [
+const ALL_SURFACES: [Surface; 15] = [
     Surface::MenuBar,
     Surface::Dock,
     Surface::ControlCentre,
@@ -29,13 +30,14 @@ const ALL_SURFACES: [Surface; 14] = [
     Surface::Dialog,
     Surface::WallpaperPicker,
     Surface::ComputerControlBar,
+    Surface::Ringing,
     Surface::Lock,
     Surface::Greeter,
     Surface::FirstRun,
     Surface::TestPage,
 ];
 
-const ALL_NAMESPACES: [Namespace; 25] = [
+const ALL_NAMESPACES: [Namespace; 26] = [
     Namespace::Surface,
     Namespace::Shell,
     Namespace::Agent,
@@ -61,6 +63,7 @@ const ALL_NAMESPACES: [Namespace; 25] = [
     Namespace::Background,
     Namespace::Home,
     Namespace::Pap,
+    Namespace::Ringer,
 ];
 
 fn ask(text: &str) -> String {
@@ -226,6 +229,36 @@ fn the_menu_bar_can_ask_to_stop_all_jobs_with_no_arguments() {
     // Arguments are refused, not ignored.
     let with_args = body(serde_json::json!({"call":"shell_stop_jobs","args":{"id":"x"}}));
     assert!(decode(Surface::MenuBar, &with_args).is_err());
+}
+
+/// The looking dot's "Stop reading <App>": one app id, in the shell's
+/// namespace (the host answers only the menu bar), nothing else.
+#[test]
+fn the_menu_bar_can_ask_to_stop_reading_one_app() {
+    let stop =
+        body(serde_json::json!({"call":"shell_stop_reading","args":{"app_id":"org.example.Mail"}}));
+    let call = Call::ShellStopReading {
+        app_id: "org.example.Mail".into(),
+    };
+    assert_eq!(decode(Surface::MenuBar, &stop).unwrap().body, call);
+    assert_eq!(call.namespace(), Namespace::Shell);
+    // No other field, and the id is needed.
+    let extra =
+        body(serde_json::json!({"call":"shell_stop_reading","args":{"app_id":"a","all":true}}));
+    assert!(decode(Surface::MenuBar, &extra).is_err());
+    let none = body(serde_json::json!({"call":"shell_stop_reading"}));
+    assert!(decode(Surface::MenuBar, &none).is_err());
+    // The event it follows: the apps read, each by id and plain name.
+    assert_eq!(
+        serde_json::to_value(Event::PapReading {
+            apps: vec![PapReadingView {
+                app_id: "org.example.Mail".into(),
+                name: "Mail".into(),
+            }],
+        })
+        .unwrap(),
+        serde_json::json!({"event":"pap_reading","data":{"apps":[{"app_id":"org.example.Mail","name":"Mail"}]}})
+    );
 }
 
 /// The menu bar opens shell things and asks to log out; it never reaches
@@ -1215,6 +1248,7 @@ fn shell_targets_and_power_actions_are_closed_sets() {
             "about",
             "app_store",
             "apps_grid",
+            "apps_side",
             "ask_bar",
             "bin_window",
             "command_bar",
@@ -1589,7 +1623,7 @@ fn banners_cannot_touch_net() {
 #[test]
 fn permission_table_matches_spec_7_4() {
     use Namespace as N;
-    let table: [(Surface, &[Namespace]); 15] = [
+    let table: [(Surface, &[Namespace]); 17] = [
         (
             Surface::MenuBar,
             &[
@@ -1646,7 +1680,8 @@ fn permission_table_matches_spec_7_4() {
         (Surface::Dialog, &[N::Surface, N::Power, N::Displays]),
         (Surface::WallpaperPicker, &[N::Surface, N::Wallpaper]),
         (Surface::ComputerControlBar, &[N::Surface, N::Cc]),
-        (Surface::Lock, &[N::Surface, N::Lock]),
+        (Surface::Ringing, &[N::Surface, N::Ringer]),
+        (Surface::Lock, &[N::Surface, N::Lock, N::Ringer]),
         (Surface::Greeter, &[N::Surface, N::Greeter]),
         (Surface::FirstRun, &[N::Surface, N::FirstRun]),
         (
@@ -1661,6 +1696,7 @@ fn permission_table_matches_spec_7_4() {
                 N::Pap,
             ],
         ),
+        (Surface::Teach, &[N::Surface]),
         (Surface::TestPage, &[N::Surface]),
     ];
     for (s, list) in table {
@@ -1787,6 +1823,11 @@ fn every_call_decodes_and_names_its_namespace() {
             Namespace::Agent,
         ),
         (
+            serde_json::json!({"call":"agent_approve_always","args":{"id":id}}),
+            Call::AgentApproveAlways { id },
+            Namespace::Agent,
+        ),
+        (
             serde_json::json!({"call":"agent_decline","args":{"id":id}}),
             Call::AgentDecline { id },
             Namespace::Agent,
@@ -1834,6 +1875,13 @@ fn every_call_decodes_and_names_its_namespace() {
             serde_json::json!({"call":"shell_open","args":{"target":"settings"}}),
             Call::ShellOpen {
                 target: ShellTarget::Settings,
+            },
+            Namespace::Shell,
+        ),
+        (
+            serde_json::json!({"call":"shell_open","args":{"target":"apps_side"}}),
+            Call::ShellOpen {
+                target: ShellTarget::AppsSide,
             },
             Namespace::Shell,
         ),
@@ -2306,7 +2354,7 @@ fn no_call_takes_a_path_or_command() {
     // tag (a field may be a union too: `id: number | null`).
     let call_inline = &types[0].1;
     let variants = call_inline.matches("{ \"call\": ").count();
-    assert_eq!(variants, 112, "{call_inline}");
+    assert_eq!(variants, 117, "{call_inline}");
 
     let mut seen_fields = Vec::new();
     for (ty, inline) in &types {
@@ -2467,15 +2515,21 @@ fn no_call_takes_a_float() {
 }
 
 /// Host-to-UI floats are fine (JSON.parse keeps 1.25), but each one is
-/// deliberate: today only `A11y.text_scale`, which the brief defines as f32.
+/// deliberate: `A11y.text_scale`, which the brief defines as f32, and the
+/// teach layer's rectangles (PAP Task 31), in points that may be fractional,
+/// as the helper's are (f64).
 #[test]
 fn events_have_only_the_briefed_float() {
     assert!(floats_from::<AgentCard>().is_empty());
     assert!(floats_from::<IndicatorView>().is_empty());
     assert_eq!(
         floats_from::<Event>(),
-        BTreeSet::from(["f32"]),
+        BTreeSet::from(["f32", "f64"]),
         "update this test when adding a float to Event"
+    );
+    assert_eq!(
+        floats_from::<pikko_bridge::TeachMark>(),
+        BTreeSet::from(["f64"])
     );
 }
 
@@ -2856,7 +2910,7 @@ fn native_slots_are_a_closed_list_and_signin_surfaces_are_fenced() {
             let own = matches!(
                 (s, ns),
                 (_, Namespace::Surface)
-                    | (Surface::Lock, Namespace::Lock)
+                    | (Surface::Lock, Namespace::Lock | Namespace::Ringer)
                     | (Surface::Greeter, Namespace::Greeter)
                     | (Surface::FirstRun, Namespace::FirstRun)
             );
@@ -3087,6 +3141,8 @@ fn a_queued_chat_card_has_its_own_event() {
         not_run: vec![],
         approve_label: "Move them".into(),
         place: Some(pikko_ipc::Where::Device),
+        always_label: None,
+        decline_label: None,
     };
     let v = serde_json::to_value(Event::AgentCardQueued(card.clone())).unwrap();
     assert_eq!(v["event"], "agent_card_queued");
@@ -3201,8 +3257,8 @@ fn the_background_event_has_the_documented_shape() {
 mod home {
     use super::*;
     use pikko_bridge::{
-        HomeDay, HomeJob, HomeJobAct, HomeJobEventKind, HomeJobSpec, HomeJobState, HomeOpenWith,
-        HomeSchedule, HomeScope,
+        HomeClockAct, HomeClockRow, HomeDay, HomeJob, HomeJobAct, HomeJobEventKind, HomeJobSpec,
+        HomeJobState, HomeOpenWith, HomeSchedule, HomeScope,
     };
 
     fn msg(call: serde_json::Value) -> String {
@@ -3217,6 +3273,7 @@ mod home {
             serde_json::json!({"call":"home_thread_clear"}),
             serde_json::json!({"call":"home_ask","args":{"text":"hi"}}),
             serde_json::json!({"call":"home_open_file","args":{"token":"f1","with":"default"}}),
+            serde_json::json!({"call":"home_clock_act","args":{"id":3,"kind":"alarm","title":"7:00","act":"turn_off"}}),
             serde_json::json!({"call":"home_jobs"}),
             serde_json::json!({"call":"home_job_act","args":{"id":Uuid::nil(),"act":"run_now"}}),
             serde_json::json!({"call":"home_side_panel","args":{"on":true}}),
@@ -3267,6 +3324,61 @@ mod home {
             "asks_first":[],"never":[],"command":"rm -rf ~"}}}));
         assert_eq!(decode(Surface::Home, &bad), Err(BridgeError::Malformed));
         let _ = (HomeJobAct::Pause, HomeOpenWith::Files);
+    }
+
+    #[test]
+    fn an_alarm_is_changed_or_turned_off_and_nothing_else() {
+        let act = |args: serde_json::Value| {
+            let raw = msg(serde_json::json!({ "call": "home_clock_act", "args": args }));
+            decode(Surface::Home, &raw).map(|e| e.body)
+        };
+        for (word, means) in [
+            ("change", HomeClockAct::Change),
+            ("turn_off", HomeClockAct::TurnOff),
+        ] {
+            let args =
+                serde_json::json!({"id":3,"kind":"timer","title":"10 minute timer","act":word});
+            let call = Call::HomeClockAct {
+                id: 3,
+                kind: RingKind::Timer,
+                title: "10 minute timer".into(),
+                act: means,
+            };
+            assert_eq!(act(args), Ok(call));
+        }
+        for bad in [
+            serde_json::json!({"id":3,"kind":"alarm","title":"7:00","act":"delete"}),
+            serde_json::json!({"id":3,"kind":"file","title":"7:00","act":"change"}),
+            serde_json::json!({"id":"3","kind":"alarm","title":"7:00","act":"change"}),
+            serde_json::json!({"id":-1,"kind":"alarm","title":"7:00","act":"change"}),
+            serde_json::json!({"id":3,"kind":"alarm","act":"turn_off"}),
+            serde_json::json!({"id":3,"kind":"alarm","title":"7:00","act":"change","args":["--x"]}),
+        ] {
+            assert_eq!(act(bad.clone()), Err(BridgeError::Malformed), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_alarms_in_an_answer_have_the_documented_shape() {
+        let ev = Event::HomeClock {
+            message: "Next alarm in 9 hours 12 minutes.".into(),
+            rows: vec![HomeClockRow {
+                id: 3,
+                kind: RingKind::Alarm,
+                title: "7:00".into(),
+                when: "Weekdays".into(),
+                on: true,
+                name: None,
+            }],
+            place: Some(pikko_ipc::Where::Device),
+        };
+        assert_eq!(
+            serde_json::to_value(ev).unwrap(),
+            serde_json::json!({"event":"home_clock","data":{
+                "message":"Next alarm in 9 hours 12 minutes.",
+                "rows":[{"id":3,"kind":"alarm","title":"7:00","when":"Weekdays","on":true,"name":null}],
+                "place":"device"}})
+        );
     }
 
     #[test]
@@ -3423,7 +3535,7 @@ mod home {
 // ------------------------------------------------- PAP: see-only shell trees
 
 /// Every surface the shell hosts.
-const EVERY_SURFACE: [Surface; 18] = [
+const EVERY_SURFACE: [Surface; 19] = [
     Surface::MenuBar,
     Surface::Dock,
     Surface::ControlCentre,
@@ -3441,6 +3553,7 @@ const EVERY_SURFACE: [Surface; 18] = [
     Surface::Greeter,
     Surface::FirstRun,
     Surface::Home,
+    Surface::Teach,
     Surface::TestPage,
 ];
 
@@ -3498,6 +3611,7 @@ fn ccbar_banners_dialogs_and_the_lock_screen_never_start_a_provider() {
         Surface::ControlCentre,
         Surface::CommandBar,
         Surface::Osd,
+        Surface::Teach,
     ] {
         assert_eq!(pap_surface_name(s), None, "{s:?}");
         assert!(!allowed(s, Namespace::Pap), "{s:?}");
@@ -3626,5 +3740,161 @@ fn never_show_marks_are_sent_only_when_set() {
     assert_eq!(
         serde_json::to_value(&bar).unwrap()["data"]["front_never_show"],
         serde_json::json!(true)
+    );
+}
+
+/// PAP Task 31: the teach layer's marks, as the page reads them, and the
+/// surface asks for nothing but the surface namespace (no tree, no clicks
+/// of its own).
+#[test]
+fn teach_marks_have_the_documented_shape() {
+    use pikko_bridge::{TeachKind, TeachMark, TeachRect};
+    let ev = Event::TeachMarks {
+        marks: vec![TeachMark {
+            kind: TeachKind::Steps,
+            rect: TeachRect {
+                x: 10.0,
+                y: 20.5,
+                w: 30.0,
+                h: 40.0,
+            },
+            text: String::new(),
+            n: 2,
+        }],
+        keep_clear: vec![TeachRect {
+            x: 0.0,
+            y: 0.0,
+            w: 720.0,
+            h: 40.0,
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&ev).unwrap(),
+        serde_json::json!({"event":"teach_marks","data":{"marks":[
+            {"kind":"steps","rect":{"x":10.0,"y":20.5,"w":30.0,"h":40.0},"text":"","n":2}
+        ],"keep_clear":[{"x":0.0,"y":0.0,"w":720.0,"h":40.0}]}})
+    );
+    assert_eq!(serde_json::to_value(Surface::Teach).unwrap(), "teach");
+    for ns in ALL_NAMESPACES {
+        assert_eq!(
+            allowed(Surface::Teach, ns),
+            ns == Namespace::Surface,
+            "{ns:?}"
+        );
+    }
+    assert_eq!(pap_surface_name(Surface::Teach), None);
+}
+
+/// An alarm is stopped on its card or on the lock screen, and nowhere else:
+/// not by the assistant's surfaces, and not by a page that shows outside text.
+#[test]
+fn only_the_ringing_card_and_the_lock_screen_answer_a_ring() {
+    let answer =
+        |how: &str| body(serde_json::json!({"call":"ringer_answer","args":{"id":7,"answer":how}}));
+    let dismiss = body(serde_json::json!({"call":"ringer_dismiss","args":{"ids":[3,4]}}));
+    for s in ALL_SURFACES {
+        for (raw, call) in [
+            (
+                answer("stop"),
+                Call::RingerAnswer {
+                    id: 7,
+                    answer: RingAnswer::Stop,
+                },
+            ),
+            (
+                answer("snooze"),
+                Call::RingerAnswer {
+                    id: 7,
+                    answer: RingAnswer::Snooze,
+                },
+            ),
+            (
+                answer("add_minute"),
+                Call::RingerAnswer {
+                    id: 7,
+                    answer: RingAnswer::AddMinute,
+                },
+            ),
+            (dismiss.clone(), Call::RingerDismiss { ids: vec![3, 4] }),
+        ] {
+            let got = decode(s, &raw).map(|e| e.body);
+            if matches!(s, Surface::Ringing | Surface::Lock) {
+                assert_eq!(got, Ok(call), "{s:?}");
+            } else {
+                assert_eq!(
+                    got,
+                    Err(BridgeError::NotAllowed(Namespace::Ringer)),
+                    "{s:?}"
+                );
+            }
+        }
+        for how in ["", "Stop", "snooze_30", "delete"] {
+            assert_eq!(
+                decode(s, &answer(how)),
+                Err(BridgeError::Malformed),
+                "{how:?}"
+            );
+        }
+    }
+    for bad in [
+        serde_json::json!({"call":"ringer_answer","args":{"id":7}}),
+        serde_json::json!({"call":"ringer_answer","args":{"id":-1,"answer":"stop"}}),
+        serde_json::json!({"call":"ringer_answer","args":{"id":7,"answer":"stop","name":"x"}}),
+        serde_json::json!({"call":"ringer_dismiss"}),
+        serde_json::json!({"call":"ringer_dismiss","args":{"ids":["3"]}}),
+    ] {
+        assert_eq!(
+            decode(Surface::Ringing, &body(bad.clone())),
+            Err(BridgeError::Malformed),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn one_ok_carries_no_more_than_there_can_be() {
+    let ok = |n: u32| {
+        let ids: Vec<u32> = (0..n).collect();
+        let raw = body(serde_json::json!({"call":"ringer_dismiss","args":{"ids":ids}}));
+        decode(Surface::Ringing, &raw).map(|e| e.body)
+    };
+    let all = (0..120).collect();
+    assert_eq!(ok(120), Ok(Call::RingerDismiss { ids: all }));
+    assert_eq!(ok(121), Err(BridgeError::Malformed));
+}
+
+#[test]
+fn the_ringing_event_has_the_documented_shape() {
+    let view = RingingView {
+        rings: vec![
+            RingView {
+                id: 1,
+                kind: RingKind::Alarm,
+                time: "7:00".into(),
+                label: "Alarm".into(),
+                name: Some("Wake up".into()),
+                alarm: Some(4),
+            },
+            RingView {
+                id: 2,
+                kind: RingKind::Timer,
+                time: "7:00".into(),
+                label: "10 minute timer".into(),
+                name: None,
+                alarm: None,
+            },
+        ],
+        missed: vec![MissedView {
+            id: 3,
+            text: "You missed the 6:30 alarm.".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(Event::Ringing(view)).unwrap(),
+        serde_json::json!({"event":"ringing","data":{
+            "rings":[
+                {"id":1,"kind":"alarm","time":"7:00","label":"Alarm","name":"Wake up","alarm":4},
+                {"id":2,"kind":"timer","time":"7:00","label":"10 minute timer","name":null,"alarm":null}],
+            "missed":[{"id":3,"text":"You missed the 6:30 alarm."}]}})
     );
 }

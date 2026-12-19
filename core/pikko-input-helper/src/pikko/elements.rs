@@ -137,7 +137,29 @@ pub trait ShellGuard: Send + Sync {
     }
     async fn events(&self) -> Result<Vec<HelperEvent>, HelperError>;
     async fn open_app(&self, name: &str) -> Result<(), HelperError>;
+    /// `TeachHide` (PAP Task 31): the shell hides its teach layer for one
+    /// picture and says until when, in Unix milliseconds; 0 when it draws
+    /// nothing. A guard with no shell behind it has nothing drawn.
+    async fn teach_hide(&self) -> Result<u64, HelperError> {
+        Ok(0)
+    }
+    /// `TeachShow(until)`: the picture taken after the hide that answered
+    /// `until` is done, so the shell may show its marks again (that hold
+    /// only). Best effort: the shell's hold ends by itself anyway.
+    async fn teach_show(&self, _until: u64) -> Result<(), HelperError> {
+        Ok(())
+    }
+    /// `TeachMarks(json)` (PAP Task 32): the marks the shell draws from now
+    /// on, in the JSON desktop/shell-core's `teach::parse` reads;
+    /// `{"marks":[]}` takes them away. A guard with no shell behind it
+    /// draws nothing.
+    async fn teach_marks(&self, _json: &str) -> Result<(), HelperError> {
+        Err(HelperError::Failed(CANT_DRAW.into()))
+    }
 }
+
+/// What a helper with no shell to draw them answers teaching marks with.
+pub const CANT_DRAW: &str = "I can't show teaching marks on this screen.";
 
 /// `do --even-while-sharing`: wraps the shell's guard so that, while the flag
 /// is set (for one session), a shared screen is not a reason to refuse. A
@@ -174,6 +196,15 @@ impl ShellGuard for SharedOk {
     async fn open_app(&self, name: &str) -> Result<(), HelperError> {
         self.inner.open_app(name).await
     }
+    async fn teach_hide(&self) -> Result<u64, HelperError> {
+        self.inner.teach_hide().await
+    }
+    async fn teach_show(&self, until: u64) -> Result<(), HelperError> {
+        self.inner.teach_show(until).await
+    }
+    async fn teach_marks(&self, json: &str) -> Result<(), HelperError> {
+        self.inner.teach_marks(json).await
+    }
 }
 
 /// The guard of a helper that has no way to reach the shell: it never
@@ -203,6 +234,14 @@ struct FakeInner {
     bars: Vec<BarState>,
     opened: Vec<String>,
     events: std::collections::VecDeque<Vec<HelperEvent>>,
+    /// What `teach_hide` answers (0 by default: nothing drawn), whether it
+    /// fails instead, and how often it was asked.
+    teach_until: u64,
+    teach_fails: bool,
+    teach_hides: u32,
+    teach_shows: Vec<u64>,
+    /// Each `TeachMarks` JSON, in order.
+    teach_marks: Vec<String>,
 }
 
 /// A scripted guard, like `FakeHelper`: it answers what it was told and
@@ -249,6 +288,33 @@ impl FakeGuard {
         self.lock().opened.clone()
     }
 
+    /// What `teach_hide` answers from now: until when, or `None` for an error.
+    pub fn set_teach(&self, until: Option<u64>) {
+        let mut i = self.lock();
+        i.teach_until = until.unwrap_or(0);
+        i.teach_fails = until.is_none();
+    }
+
+    /// How many times `teach_hide` was asked.
+    pub fn teach_hides(&self) -> u32 {
+        self.lock().teach_hides
+    }
+
+    /// How many times `teach_show` was asked.
+    pub fn teach_shows(&self) -> u32 {
+        u32::try_from(self.lock().teach_shows.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The `until` each `teach_show` named.
+    pub fn teach_shown_untils(&self) -> Vec<u64> {
+        self.lock().teach_shows.clone()
+    }
+
+    /// Each `teach_marks` JSON, in order.
+    pub fn teach_marks_sent(&self) -> Vec<String> {
+        self.lock().teach_marks.clone()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, FakeInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -275,6 +341,22 @@ impl ShellGuard for FakeGuard {
     }
     async fn open_app(&self, name: &str) -> Result<(), HelperError> {
         self.lock().opened.push(name.to_string());
+        Ok(())
+    }
+    async fn teach_hide(&self) -> Result<u64, HelperError> {
+        let mut i = self.lock();
+        i.teach_hides += 1;
+        if i.teach_fails {
+            return Err(HelperError::Failed("the shell said no".into()));
+        }
+        Ok(i.teach_until)
+    }
+    async fn teach_show(&self, until: u64) -> Result<(), HelperError> {
+        self.lock().teach_shows.push(until);
+        Ok(())
+    }
+    async fn teach_marks(&self, json: &str) -> Result<(), HelperError> {
+        self.lock().teach_marks.push(json.to_string());
         Ok(())
     }
 }
@@ -314,8 +396,25 @@ impl ShellGuard for FileGuard {
         }
         Ok(())
     }
+    /// The bar's buttons: each line of `FILE.events` (`stop`, `pause` or
+    /// `resume`) is one press, taken once (the file is emptied).
     async fn events(&self) -> Result<Vec<HelperEvent>, HelperError> {
-        Ok(Vec::new())
+        let mut path = self.0.clone().into_os_string();
+        path.push(".events");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _ = std::fs::write(&path, "");
+        Ok(text
+            .lines()
+            .filter_map(|l| match l.trim() {
+                "stop" => Some(HelperEvent::Stop),
+                "pause" => Some(HelperEvent::Pause),
+                "resume" => Some(HelperEvent::Resume),
+                _ => None,
+            })
+            .collect())
     }
     async fn open_app(&self, _name: &str) -> Result<(), HelperError> {
         Ok(())

@@ -603,6 +603,7 @@ Notes's 29 settles fall in three groups. An idle frame that came during the wait
 - The last two rows are other apps, and the last is older code too, so they are context, not a like-for-like comparison. A fair one is the same app both ways in the same build: Notes over its own ring against Notes read through the accessibility bridge. That is not measured yet.
 - **`settle_ms` stays 150.** In Notes the app's tree stops changing at most 33 ms after its idle frame (10 samples), so the window still catches the redraw after an idle frame more than four times over. Only Notes is measured; Office's save and Files's operations are not in the bench yet.
 - The rest after the window (p50 53 ms, up to 110 ms) is the largest part that isn't the window itself. Which hop takes it is not measured yet.
+- "During the wait" means the helper first saw the idle frame during the wait, not that the app sent it then. In that group the median wait (219 ms) is shorter than the median idle to awake (233 ms): the median frame was sent about 14 ms before the wait began and was still on its way to the helper. So the rest includes that transit, some of it before the wait. Idle to stable, and the `settle_ms` decision, are not affected.
 - Only test builds of the apps, the helper and agentd make or use the stamp (ADR-0038), so these numbers come from test builds only.
 - The reference laptop run is still to do. It needs a test-hooks build of `pikko-app`, because only test builds stamp their idle frames.
 

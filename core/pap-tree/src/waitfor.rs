@@ -492,7 +492,12 @@ impl WaitView for Mirror {
         self.seq()
     }
 
+    /// Test builds only: built without test hooks, a waiter never sees a
+    /// stamp (ADR-0038).
     fn idle_stamp(&self) -> Option<u64> {
+        if !cfg!(feature = "test-hooks") {
+            return None;
+        }
         Mirror::idle_stamp(self)
     }
 }

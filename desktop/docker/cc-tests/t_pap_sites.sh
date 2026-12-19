@@ -112,7 +112,8 @@ rig_wait 'jq -e "select(.type == \"pap_grant\") | .data | select(.app_id == \"fi
 # The shell saved it under [sites], with the browser, and kept the rest.
 rig_wait 'grep -qF "[sites.\"$SITE\"]" "$RIGHTS"' 15 || fail "the shell didn't save the site"
 grep -qF 'browser = "firefox"' "$RIGHTS" || fail "the site was saved without its browser"
-grep -qF '[apps."firefox"]' "$RIGHTS" || fail "the shell lost the browser's entry"
+# (TOML writes a bare key without quotes.)
+grep -qE '^\[apps\.("firefox"|firefox)\]$' "$RIGHTS" || fail "the shell lost the browser's entry"
 # The next step reads the page, and Compose is pressed by name.
 rig_wait 'case " Done HandedOver GaveUp Stopped LimitReached " in *" $(cc_phase "$EVENTS") "*) true ;; *) false ;; esac' 120 \
   || fail "the session never ended; phase: $(cc_phase "$EVENTS")"

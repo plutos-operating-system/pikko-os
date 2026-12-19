@@ -876,7 +876,6 @@ fn look_do_stop_pending_round_trip() {
         details: vec!["d".into()],
         approve_label: Some("Look".into()),
         place: Some(Where::Cloud),
-        away_note: None,
     };
     let view = SessionView {
         phase: SessionPhase::LimitReached,
@@ -925,7 +924,6 @@ fn where_spelled_where_on_looked() {
         details: vec![],
         approve_label: None,
         place: Some(Where::Cloud),
-        away_note: None,
     };
     assert!(json(&Response::Pending(vec![q])).contains(r#""where":"cloud""#));
     // A reply without the place still reads.
@@ -1483,10 +1481,9 @@ fn pap_ask_round_trips() {
 // ------------------------------------------------- approval card pictures (Task 36)
 
 /// A risky screen step's picture is an event of its own, for the
-/// computer's card; a question's line for a phone rides on the question,
-/// and a question without one is the line it always was.
+/// computer's card. The question it belongs to is the line it always was.
 #[test]
-fn question_picture_and_away_note_round_trip() {
+fn question_picture_round_trips_and_questions_are_unchanged() {
     let pic = Response::QuestionPicture {
         id: Uuid::nil(),
         png_base64: "iVBORw0K".into(),
@@ -1499,32 +1496,16 @@ fn question_picture_and_away_note_round_trip() {
     // An older client doesn't know it, and shows the question without it.
     assert!(serde_json::from_str::<v030::Response>(&json(&pic)).is_err());
 
-    let plain = PendingQuestion {
+    let q = PendingQuestion {
         id: Uuid::nil(),
         summary: "Send now on \"Save\"".into(),
-        details: vec![],
+        details: vec![CHECK_ON_COMPUTER.into()],
         approve_label: Some("Click".into()),
         place: Some(Where::Cloud),
-        away_note: None,
     };
-    let line = r#"{"id":"00000000-0000-0000-0000-000000000000","summary":"Send now on \"Save\"","details":[],"approve_label":"Click","where":"cloud"}"#;
-    assert_eq!(json(&plain), line, "byte for byte as before");
-    assert_eq!(
-        serde_json::from_str::<PendingQuestion>(line).unwrap(),
-        plain
-    );
-    let away = PendingQuestion {
-        away_note: Some(CHECK_ON_COMPUTER.into()),
-        ..plain
-    };
-    assert!(
-        json(&away)
-            .ends_with(r#","away_note":"Check the screen on your computer before you approve."}"#)
-    );
-    assert_eq!(
-        serde_json::from_str::<PendingQuestion>(&json(&away)).unwrap(),
-        away
-    );
+    let line = r#"{"id":"00000000-0000-0000-0000-000000000000","summary":"Send now on \"Save\"","details":["Check the screen on your computer before you approve."],"approve_label":"Click","where":"cloud"}"#;
+    assert_eq!(json(&q), line, "byte for byte as before");
+    assert_eq!(serde_json::from_str::<PendingQuestion>(line).unwrap(), q);
 }
 
 // ------------------------------------------------------------ show-me (Task 33)

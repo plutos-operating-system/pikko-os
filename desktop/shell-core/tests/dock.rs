@@ -1119,3 +1119,77 @@ fn a_card_picture_rides_on_its_own_question() {
     }
     assert!(card_picture_ok(&"A".repeat(MAX_CARD_PICTURE)));
 }
+
+/// Task 36: the picture is kept only until its question closes, answered
+/// anywhere, expired or ended with its session. From then it is never
+/// shown again, nor handed to a dock made again.
+#[test]
+fn a_closed_question_drops_its_picture() {
+    let mut agent = DockAgent::default();
+    let ask = |n: u128| Response::NeedsApproval {
+        id: id(n),
+        summary: "Send now on \"Save\"".into(),
+        details: vec!["Check the screen on your computer before you approve.".into()],
+        not_run: vec![],
+        approve_label: Some("Click".into()),
+        place: Some(Where::Cloud),
+    };
+    let pic = |n: u128| {
+        AgentSignal::Event(Response::QuestionPicture {
+            id: id(n),
+            png_base64: "iVBORw0KGgo=".into(),
+        })
+    };
+    let closed = |n: u128, how| AgentSignal::Event(Response::QuestionClosed { id: id(n), how });
+    for how in [
+        pikko_ipc::Settled::Approved,
+        pikko_ipc::Settled::Declined,
+        pikko_ipc::Settled::Expired,
+    ] {
+        agent.on_signal(&pic(7));
+        let shown = agent.on_signal(&AgentSignal::Event(ask(7)));
+        assert!(
+            matches!(
+                &shown,
+                Some(AgentCard::NeedsApproval {
+                    picture: Some(_),
+                    ..
+                })
+            ),
+            "{shown:?}"
+        );
+        assert_eq!(agent.on_signal(&closed(7, how)), None);
+        assert!(
+            !agent.replay().iter().any(|e| matches!(
+                e,
+                pikko_bridge::Event::AgentCardPushed(AgentCard::NeedsApproval {
+                    picture: Some(_),
+                    ..
+                })
+            )),
+            "{how:?}: no picture handed again"
+        );
+        assert!(
+            !agent.replay().iter().any(|e| matches!(e,
+                pikko_bridge::Event::AgentCardPushed(AgentCard::NeedsApproval { id: i, .. }) if *i == id(7))),
+            "{how:?}: nor its card"
+        );
+    }
+    // A picture whose question closed before it reached the dock goes too.
+    agent.on_signal(&pic(9));
+    agent.on_signal(&closed(9, pikko_ipc::Settled::Expired));
+    match agent.on_signal(&AgentSignal::Event(ask(9))) {
+        Some(AgentCard::NeedsApproval {
+            picture: None,
+            details,
+            ..
+        }) => {
+            // Without its picture the card still says to check the screen.
+            assert_eq!(
+                details,
+                ["Check the screen on your computer before you approve."]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

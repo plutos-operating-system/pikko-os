@@ -1575,7 +1575,7 @@ fn the_rights_switches_are_refused_in_any_loop_and_the_rest_of_settings_is_as_be
 // ---- approval cards show the real button (Task 36) -----------------------------
 
 use base64::Engine as _;
-use pikko_agent::computer::session::CANT_SHOW_BUTTON;
+use pikko_agent::computer::pap::WORDS_NOT_CHECKED;
 use pikko_agent::ipc::CHECK_ON_COMPUTER;
 
 const MAIL_WITH_PIXELS: &str = "[apps.\"org.example.Mail\"]\nsee = true\nsee_text = true\nact = true\npixels = true\nteach = true\n";
@@ -1675,12 +1675,17 @@ async fn a_card_shows_its_crop_whatever_the_pixels_switch() {
                 assert_eq!(*p, screen_px(80 + x, 10 + y), "{saved}: at {x},{y}");
             }
         }
-        assert!(card.notes.is_empty(), "{:?}", card.notes);
+        assert_eq!(
+            card.notes,
+            vec![WORDS_NOT_CHECKED.to_string(), CHECK_ON_COMPUTER.to_string()]
+        );
     }
 }
 
+/// "This device only" keeps the card's picture: it never leaves this
+/// computer. The model is still sent none.
 #[tokio::test(start_paused = true)]
-async fn this_device_only_takes_no_picture_for_a_card() {
+async fn this_device_only_keeps_the_card_picture() {
     let mut r = rig(true, gate(Some(MAIL_WITH_PIXELS)));
     r.deps.pictures = false;
     r.helper.push_pap(snap(&card_desk(), 10));
@@ -1688,12 +1693,9 @@ async fn this_device_only_takes_no_picture_for_a_card() {
     let st = step(&r, &mut s, ACT, send_by_name()).await;
     assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
     let card = s.card().expect("a card");
-    assert_eq!(card.picture, None);
-    assert_eq!(
-        card.notes,
-        vec![CANT_SHOW_BUTTON.to_string(), CHECK_ON_COMPUTER.to_string()]
-    );
-    assert_eq!(r.helper.captures(), 0, "no picture is ever taken");
+    assert!(card.picture.is_some(), "the person's picture");
+    assert_eq!(r.helper.captures(), 1, "the card's alone");
+    assert!(r.model.calls().iter().all(|c| c.picture.is_none()));
 }
 
 /// The card's picture goes to this computer's card alone: an event just
@@ -1712,8 +1714,11 @@ async fn crop_never_goes_to_phone_or_model() {
     until("the send question", || s.computer.pending().len() == 1).await;
     let q = s.computer.pending().remove(0);
     assert!(q.summary.contains("Send"), "{}", q.summary);
-    assert!(q.details.is_empty(), "{:?}", q.details);
-    assert_eq!(q.away_note.as_deref(), Some(CHECK_ON_COMPUTER));
+    // The question itself carries its lines, so a card that never gets the
+    // picture (a phone's, or this computer's after a reconnect) still says
+    // to check the screen.
+    let lines = vec![WORDS_NOT_CHECKED.to_string(), CHECK_ON_COMPUTER.to_string()];
+    assert_eq!(q.details, lines);
     // The events: the picture, then the question it belongs to.
     let mut events = Vec::new();
     while let Ok(e) = rx.try_recv() {
@@ -1725,6 +1730,10 @@ async fn crop_never_goes_to_phone_or_model() {
     let asked = at(&|e| matches!(e, Response::NeedsApproval { id, .. } if *id == q.id))
         .expect("the question");
     assert!(pic < asked, "the picture comes first");
+    let Response::NeedsApproval { details, .. } = &events[asked] else {
+        unreachable!()
+    };
+    assert_eq!(details, &lines, "without the picture too");
     let Response::QuestionPicture { png_base64, .. } = &events[pic] else {
         unreachable!()
     };

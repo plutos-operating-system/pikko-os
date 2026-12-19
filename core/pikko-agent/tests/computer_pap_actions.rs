@@ -1423,8 +1423,11 @@ async fn an_old_helper_cant_show_marks() {
 
 use std::sync::Mutex;
 
-use pikko_agent::computer::pap::{LabelCheck, MISMATCH, PapRights, TesseractCheck, label_says};
-use pikko_agent::computer::session::CANT_SHOW_BUTTON;
+use pap_schema::{StringTable, encode_parts};
+use pikko_agent::computer::pap::{
+    LabelCheck, MISMATCH, PapRights, TesseractCheck, WORDS_MATCH, WORDS_NOT_CHECKED, label_says,
+};
+use pikko_agent::computer::session::{BUTTON_MOVED, CANT_SHOW_BUTTON, CHANGED_AFTER_YES};
 use pikko_agent::ipc::CHECK_ON_COMPUTER;
 
 /// The card tests' screen: 800x600, every pixel saying where it is.
@@ -1440,8 +1443,16 @@ fn screen_png() -> Vec<u8> {
     out
 }
 
-/// `rig()` on the 800x600 screen.
-fn card_rig() -> Rig {
+/// `m` as the helper's answer to a read, its last frame at `seq`.
+fn snap(m: &Mirror, seq: u64) -> Vec<Vec<u8>> {
+    let mut strings = StringTable::default();
+    let parts = m.to_snapshot(&mut strings);
+    encode_parts(seq + 1 - parts.len() as u64, &parts)
+}
+
+/// `rig()` on the 800x600 screen. The card reads the tree again around
+/// its picture: the helper answers `m` (the last answer repeats).
+fn card_rig_on(m: &Mirror) -> Rig {
     let helper = Arc::new(FakeHelper::new());
     helper.set_screens(vec![Rect {
         x: 0.0,
@@ -1457,6 +1468,7 @@ fn card_rig() -> Rig {
             scale: 1.0,
         },
     );
+    helper.push_pap(snap(m, SEQ));
     let model = Arc::new(FakeVisionModel::new());
     let mut deps = SessionDeps::new(helper.clone(), model.clone());
     deps.clock = Arc::new(FakeClock::new());
@@ -1465,6 +1477,10 @@ fn card_rig() -> Rig {
         model,
         deps,
     }
+}
+
+fn card_rig() -> Rig {
+    card_rig_on(&tree())
 }
 
 /// A session the person said yes to, shown `m`.
@@ -1482,6 +1498,16 @@ fn decoded(png: &[u8]) -> RgbaImage {
     image::load_from_memory_with_format(png, ImageFormat::Png)
         .unwrap()
         .to_rgba8()
+}
+
+/// `tree()` with "Save" (8) at `bounds`.
+fn save_at(bounds: Option<RectI>) -> Mirror {
+    tree_with(|nodes| nodes.iter_mut().find(|n| n.id == 8).unwrap().bounds = bounds)
+}
+
+/// The lines a card with a picture has, after the words line.
+fn lines(words: &str) -> Vec<String> {
+    vec![words.to_string(), CHECK_ON_COMPUTER.to_string()]
 }
 
 /// The practice app's saved rights: seen, read and used, and Pixels as
@@ -1544,9 +1570,9 @@ async fn send_card_carries_local_crop() {
     }
     // Cut from today's picture of the screen, taken for the card.
     assert_eq!(r.helper.captures(), 2, "the step's look, then the card's");
-    // A phone's card says where to look instead.
-    assert_eq!(card.away.as_deref(), Some(CHECK_ON_COMPUTER));
-    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    // Its lines are the question's own, so every card has them, with or
+    // without the picture (a phone's, or one that missed it).
+    assert_eq!(card.notes, lines(WORDS_NOT_CHECKED));
     assert!(r.helper.invokes().is_empty(), "nothing before the yes");
     // The answer takes the card away.
     s.approve(id);
@@ -1572,11 +1598,10 @@ async fn send_card_carries_local_crop() {
 
 #[tokio::test]
 async fn crop_has_the_same_black_outs_as_any_look() {
-    let r = card_rig();
     // "Save" moved over the password field (10,60 200x30).
-    let mut s = session_on(tree_with(|nodes| {
-        nodes.iter_mut().find(|n| n.id == 8).unwrap().bounds = rect(10, 55, 220, 40);
-    }));
+    let on = save_at(rect(10, 55, 220, 40));
+    let r = card_rig_on(&on);
+    let mut s = session_on(on);
     ask_send_on_save(&r, &mut s).await;
     let img = decoded(s.card().unwrap().picture.as_deref().unwrap());
     assert_eq!(img.dimensions(), (220, 40));
@@ -1606,8 +1631,7 @@ async fn crop_works_without_pixels_right() {
     for (x, y, p) in img.enumerate_pixels() {
         assert_eq!(*p, screen_px(120 + x, 10 + y), "at {x},{y}");
     }
-    assert!(card.notes.is_empty(), "{:?}", card.notes);
-    assert_eq!(card.away.as_deref(), Some(CHECK_ON_COMPUTER));
+    assert_eq!(card.notes, lines(WORDS_NOT_CHECKED));
     assert_eq!(r.helper.captures(), 2, "the step's look, then the card's");
     // A window no app owns gets one too.
     let mut s = session_on(tree_with(|nodes| nodes[1].key = None));
@@ -1615,22 +1639,77 @@ async fn crop_works_without_pixels_right() {
     assert!(s.card().unwrap().picture.is_some());
 }
 
-/// A node with no place on the picture: no picture, said plainly. ("This
-/// device only" takes none either: `computer_pap_rights`, in the text loop.)
+/// A node with no place on the picture: no picture, said plainly.
 #[tokio::test]
 async fn no_picture_of_a_node_off_screen() {
-    let r = card_rig();
-    let mut s = session_on(tree_with(|nodes| {
-        nodes.iter_mut().find(|n| n.id == 8).unwrap().bounds = rect(2000, 2000, 50, 20);
-    }));
+    let off = save_at(rect(2000, 2000, 50, 20));
+    let r = card_rig_on(&off);
+    let mut s = session_on(off);
     ask_send_on_save(&r, &mut s).await;
     let card = s.card().unwrap();
     assert_eq!(card.picture, None);
-    assert_eq!(
-        card.notes,
-        vec![CANT_SHOW_BUTTON.to_string(), CHECK_ON_COMPUTER.to_string()]
+    assert_eq!(card.notes, lines(CANT_SHOW_BUTTON));
+}
+
+/// The picture shows the node where it is when the picture is taken: the
+/// tree is read again just before and just after, and a node that moved or
+/// changed (since the model's tree, or during the capture) gets no picture.
+/// The yes is for that node as it was then: if it changed before the
+/// press, the yes is set aside and the person is asked again, with a
+/// picture of it where it is now.
+#[tokio::test]
+async fn a_card_is_for_that_node_at_that_moment() {
+    // Moved since the tree the model saw: no picture is taken.
+    let r = card_rig_on(&save_at(rect(300, 10, 100, 40)));
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap();
+    assert_eq!(card.picture, None);
+    assert_eq!(card.notes, lines(BUTTON_MOVED));
+    assert_eq!(r.helper.captures(), 1, "only the step's look");
+
+    // Moved while the picture was taken: it is thrown away.
+    let r = card_rig();
+    r.helper
+        .push_pap(snap(&save_at(rect(300, 10, 100, 40)), SEQ + 1));
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap();
+    assert_eq!(card.picture, None);
+    assert_eq!(card.notes, lines(BUTTON_MOVED));
+
+    // Moved after the yes, before the press: nothing is pressed, and the
+    // person is asked again about it where it is now.
+    let r = card_rig();
+    let mut s = session_on(tree());
+    let id = ask_send_on_save(&r, &mut s).await;
+    assert!(s.card().unwrap().picture.is_some());
+    r.helper
+        .push_pap(snap(&save_at(rect(300, 10, 100, 40)), SEQ + 1));
+    s.approve(id);
+    let st = s.step(&r.deps).await;
+    assert!(
+        r.helper.invokes().is_empty(),
+        "the yes was for the old place"
     );
-    assert_eq!(card.away, None);
+    assert!(
+        logs(&s).iter().any(|l| l == CHANGED_AFTER_YES),
+        "{:?}",
+        logs(&s)
+    );
+    let SessionState::WaitingApproval { id: again, .. } = st else {
+        panic!("asked again, got {st:?}");
+    };
+    assert_ne!(again, id);
+    let img = decoded(s.card().unwrap().picture.as_deref().expect("a new picture"));
+    assert_eq!(img.get_pixel(0, 0), &screen_px(300, 10), "where it is now");
+    // That yes is for the node where it is now: it is pressed.
+    s.approve(again);
+    s.step(&r.deps).await;
+    let inv = r.helper.invokes();
+    assert_eq!(inv.len(), 1);
+    assert_eq!(inv[0].node, Some(8));
+    assert_eq!(inv[0].pap_seq, SEQ + 1, "the tree the picture was taken in");
 }
 
 #[tokio::test]
@@ -1664,7 +1743,7 @@ async fn label_mismatch_adds_warning() {
     let mut s = session_on(tree());
     ask_send_on_save(&r, &mut s).await;
     let card = s.card().unwrap().clone();
-    assert_eq!(card.notes, vec![MISMATCH.to_string()]);
+    assert_eq!(card.notes, lines(MISMATCH));
     assert_eq!(
         MISMATCH,
         "The button on screen doesn't say what the app told me. Check before you approve."
@@ -1674,22 +1753,37 @@ async fn label_mismatch_adds_warning() {
     // It read the card's own picture (grown for reading).
     let read = decoded(&lie.given.lock().unwrap()[0]);
     assert_eq!(read.dimensions(), (200, 80));
+    // Whole words: "Don't save" is not "Save".
+    r.deps.label_check = Some(Reads::new(Some("Don't save")));
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    assert_eq!(s.card().unwrap().notes, lines(MISMATCH));
 
-    // The same words, any case and spacing: no warning.
+    // The same words, any case and spacing: the card says they match,
+    // which is not what an unchecked card says.
     let truth = Reads::new(Some("  SAVE \n"));
     r.deps.label_check = Some(truth.clone());
     let mut s = session_on(tree());
     ask_send_on_save(&r, &mut s).await;
-    assert!(s.card().unwrap().notes.is_empty());
+    assert_eq!(s.card().unwrap().notes, lines(WORDS_MATCH));
+    assert_ne!(WORDS_MATCH, WORDS_NOT_CHECKED);
     // A window's name is its title: not checked.
     let mut s = session_on(tree());
     step(&r, &mut s, VERB, verb(Some("#2"), "mail.discard")).await;
-    assert!(s.card().unwrap().notes.is_empty());
+    assert_eq!(s.card().unwrap().notes, lines(WORDS_NOT_CHECKED));
     assert_eq!(truth.calls(), 1, "the window wasn't read");
 
-    assert!(label_says("Send  NOW", "send now"));
-    assert!(label_says("anything", "   "));
-    assert!(!label_says("Save", "Send"));
+    assert_eq!(label_says("Send  NOW", "send now"), Some(true));
+    assert_eq!(label_says("Save |", "Save"), Some(true), "stray marks");
+    assert_eq!(label_says("Don't save", "Save"), Some(false));
+    assert_eq!(label_says("Save draft", "Save"), Some(false));
+    assert_eq!(label_says("", "Save"), Some(false), "no words at all");
+    assert_eq!(label_says("Save", "Send"), Some(false));
+    assert_eq!(
+        label_says("anything", "   "),
+        None,
+        "a blank name: not checked"
+    );
 }
 
 #[tokio::test]
@@ -1702,15 +1796,24 @@ async fn no_tesseract_no_check_no_warning() {
     ask_send_on_save(&r, &mut s).await;
     let card = s.card().unwrap();
     assert!(card.picture.is_some());
-    assert!(card.notes.is_empty());
+    assert_eq!(card.notes, lines(WORDS_NOT_CHECKED));
     // A check that couldn't read: no warning either.
     let mut r = card_rig();
     let blind = Reads::new(None);
     r.deps.label_check = Some(blind.clone());
     let mut s = session_on(tree());
     ask_send_on_save(&r, &mut s).await;
-    assert!(s.card().unwrap().notes.is_empty());
+    assert_eq!(s.card().unwrap().notes, lines(WORDS_NOT_CHECKED));
     assert_eq!(blind.calls(), 1);
+    // A node with a blank name: nothing to check it against.
+    let blank =
+        tree_with(|nodes| nodes.iter_mut().find(|n| n.id == 8).unwrap().name = String::new());
+    let mut r = card_rig_on(&blank);
+    let seen = Reads::new(Some("Save"));
+    r.deps.label_check = Some(seen.clone());
+    let mut s = session_on(blank);
+    ask_send_on_save(&r, &mut s).await;
+    assert_eq!(s.card().unwrap().notes, lines(WORDS_NOT_CHECKED));
 }
 
 /// A stand-in for tesseract at `dir/tesseract`, running `body` (sh).
@@ -1746,11 +1849,12 @@ fn tesseract_runs_with_fixed_args_no_environment_and_a_time_limit() {
     let dir = tempfile::tempdir().unwrap();
     let echo = fake_tesseract(
         dir.path(),
-        "/bin/cat > /dev/null\necho \"$@|$HOME|$OMP_THREAD_LIMIT\"",
+        "/bin/cat > /dev/null\necho \"$@|$HOME|$OMP_THREAD_LIMIT|$(ulimit -c)\"",
     );
+    // No core file can be left with the picture in it.
     assert_eq!(
         read_with(&echo, b"png").as_deref(),
-        Some("stdin stdout --psm 6||1\n")
+        Some("stdin stdout --psm 6||1|0\n")
     );
     let dir = tempfile::tempdir().unwrap();
     let slow = fake_tesseract(dir.path(), "exec /bin/sleep 5")

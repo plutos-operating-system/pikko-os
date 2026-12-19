@@ -194,6 +194,9 @@ test("a risky screen step's card shows what it would press, from its own bytes",
   expect(px).toEqual({ w: 3, h: 2, first: [255, 0, 0, 255], second: [0, 0, 255, 255] });
   // It loads nothing: no image element, no URL.
   await expect(card(page).locator("img")).toHaveCount(0);
+  // The question closed (answered elsewhere, expired, or its session ended): the picture goes.
+  await emit(page, { event: "agent_card_closed", data: { id: ID } } as Event);
+  await expect(card(page).locator('[data-part="shot"]')).toHaveCount(0);
 });
 
 test("approval lists stay text", async ({ page }) => {

@@ -411,6 +411,8 @@ pixels right.
 - **Capture:** the helper uses `ext-image-copy-capture-v1` per surface. The
   compositor reports damage for each frame after the first, so the helper
   captures and encodes only changed tiles of 64 by 64 pixels.
+  Until Plutos moves to wlroots 0.20 (which brings a toplevel capture
+  source), a canvas is cut from its screen's masked picture (ADR-0039).
 - **Rate:** driven by damage and capped, by default at 5 frames a second
   (estimate, to be tuned). It drops to zero when nothing in the canvas
   changes.

@@ -931,6 +931,24 @@ impl Session {
         let thin = crop.is_some() || focus.is_none_or(|w| is_thin_without_canvas(&tree, w, min));
         let look = std::mem::take(&mut self.look_next);
         let no_picture = (thin || look) && !deps.pictures;
+        // A thin step's canvas is pictured alone (Task 35), before the turn
+        // is written: a crop the helper refuses is said in it. A look the
+        // model asked for is of the screen (or the window it named).
+        let crop = crop.filter(|_| !look);
+        let t = Instant::now();
+        let (canvas, not_shown) = match crop.filter(|_| deps.pictures) {
+            Some(node) => match h.pap_canvas(node).await {
+                Ok(c) => (Some(c), None),
+                // An older helper, or a canvas it may not show: no picture,
+                // never the whole screen in its place.
+                Err(HelperError::Failed(w)) if w == CANT_CROP || w == NO_CANVAS_PIXELS => {
+                    (None, Some(w))
+                }
+                Err(e) => return Err(e),
+            },
+            None => (None, None),
+        };
+        let crop_read = t.elapsed();
 
         // The turn: a whole outline, or what changed since the last one shown.
         let moved = self
@@ -953,6 +971,9 @@ impl Session {
         let mut notes: Vec<String> = self.read_out.take().into_iter().collect();
         if no_picture {
             notes.push(PICTURE_NEEDS_CLOUD.to_string());
+        }
+        if not_shown.is_some() {
+            notes.push(CANVAS_NOT_SHOWN.to_string());
         }
         if !deps.pictures {
             notes.extend(
@@ -998,26 +1019,17 @@ impl Session {
         self.lap.screen_bytes = screen;
 
         let window = self.window.take();
-        // A look the model asked for is of the screen (or the window it
-        // named); a thin step's canvas is pictured alone (Task 35).
-        let crop = crop.filter(|_| !look);
+        self.lap.read += crop_read;
         let picture = if (thin || look) && deps.pictures {
-            let t = Instant::now();
-            let capture = match crop {
-                Some(node) => match h.pap_canvas(node).await {
-                    Ok(c) => Some(c),
-                    // An older helper, or a canvas it may not show: no
-                    // picture, never the whole screen in its place.
-                    Err(HelperError::Failed(w)) if w == CANT_CROP || w == NO_CANVAS_PIXELS => {
-                        self.log(w);
-                        None
-                    }
-                    Err(e) => return Err(e),
-                },
-                None => Some(h.capture(window.as_deref()).await?),
-            };
-            self.lap.read += t.elapsed();
-            capture
+            match crop {
+                Some(_) => canvas,
+                None => {
+                    let t = Instant::now();
+                    let capture = h.capture(window.as_deref()).await?;
+                    self.lap.read += t.elapsed();
+                    Some(capture)
+                }
+            }
         } else {
             None
         };
@@ -1059,6 +1071,10 @@ impl Session {
         if no_picture {
             // In the log, and not in the next turn's history: this turn says it.
             self.log(PICTURE_NEEDS_CLOUD.into());
+        }
+        if let Some(w) = not_shown {
+            // The helper's words, in the log only: this turn says it.
+            self.log(w);
         }
         self.lap.open = true;
         self.text.logged_upto = self.steps.len();
@@ -2128,6 +2144,11 @@ const NO_TREE: &str = "I can't use apps' named actions here.";
 pub(crate) const CANT_READ_SCREEN: &str = "I couldn't read the screen.";
 /// What the on-device model is told, and the step log says, when the text
 /// loop would send a picture with "This device only" on (Task 38).
+/// What the model is told when a thin step's canvas couldn't be pictured
+/// (the helper refused the crop, or can't make one): it gets no picture,
+/// never the whole screen instead (Task 35).
+pub const CANVAS_NOT_SHOWN: &str =
+    "I couldn't show you the drawing area's pixels this time, so there is no picture of it.";
 pub const PICTURE_NEEDS_CLOUD: &str =
     "Part of this screen can only be read with a picture, which needs the cloud.";
 /// Why a session or a look on the device stops when the apps' trees can't

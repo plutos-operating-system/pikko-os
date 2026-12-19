@@ -57,6 +57,11 @@ pub struct State {
     /// The canvas copies' session, kept between copies (its frame is in
     /// `job` while one is under way).
     pub watch: Option<Job>,
+    /// The canvas node the kept session last copied for.
+    pub watch_node: Option<u64>,
+    /// The kept session's last frame was dropped unanswered at its
+    /// deadline: what changed may have been told to it and lost.
+    pub watch_stale: bool,
 }
 
 impl State {
@@ -97,6 +102,7 @@ enum Cmd {
         output: String,
         force_screencopy: bool,
         mask: Option<Vec<String>>,
+        node: u64,
         restart: bool,
         wait: Duration,
         reply: oneshot::Sender<Result<CanvasCopy, HelperError>>,
@@ -194,12 +200,16 @@ impl WlHandle {
     /// all new): a copy comes only once something on the screen changed
     /// since the last, with what changed; when nothing did within `wait`,
     /// nothing is copied. Without ext-image-copy-capture every call is one
-    /// whole new picture.
+    /// whole new picture. A copy for canvas `node` whose session last
+    /// copied for another node, or whose last frame was dropped at its
+    /// deadline, opens a fresh one: the changes the other copy (or the lost
+    /// frame) took are never missed (Task 35 fix round 1).
     pub async fn canvas_copy(
         &self,
         output: &str,
         force_screencopy: bool,
         mask: Option<Vec<String>>,
+        node: u64,
         restart: bool,
         wait: Duration,
     ) -> Result<CanvasCopy, HelperError> {
@@ -208,6 +218,7 @@ impl WlHandle {
             output: output.to_string(),
             force_screencopy,
             mask,
+            node,
             restart,
             wait,
             reply,
@@ -340,16 +351,22 @@ fn handle(cmd: Cmd, conn: &Connection, queue: &mut EventQueue<State>, state: &mu
             output,
             force_screencopy,
             mask,
+            node,
             restart,
             wait,
             reply,
         } => {
             let masked = mask.is_some();
+            let ask = CanvasAsk {
+                name: &output,
+                force_screencopy,
+                node,
+                restart,
+                wait,
+            };
             let result = if fresh {
                 set_mask(state, mask.as_deref())
-                    .and_then(|()| {
-                        canvas_copy(&output, force_screencopy, restart, wait, conn, queue, state)
-                    })
+                    .and_then(|()| canvas_copy(&ask, conn, queue, state))
                     .map_err(|e| match e {
                         HelperError::Failed(w)
                             if masked && (w == COPY_FAILED || w == UNREADABLE) =>
@@ -376,20 +393,48 @@ fn end_watch(state: &mut State) {
     if let Some(job) = state.watch.take() {
         job.destroy();
     }
+    state.watch_node = None;
+    state.watch_stale = false;
+}
+
+/// One canvas copy asked for.
+struct CanvasAsk<'a> {
+    name: &'a str,
+    force_screencopy: bool,
+    node: u64,
+    restart: bool,
+    wait: Duration,
+}
+
+/// Whether a canvas copy for `node` on screen `global` needs a fresh copy
+/// session (whose first frame is all new and comes at once) rather than
+/// the kept one, `kept` being that session's screen, the node it last
+/// copied for, and whether its last frame was dropped at its deadline.
+/// Fresh when asked, when none is kept, for another screen or another
+/// node (that copy took what changed since this node's last), or after a
+/// dropped frame (its changes may have been told to it and lost).
+fn fresh_watch(
+    restart: bool,
+    kept: Option<(u32, Option<u64>, bool)>,
+    global: u32,
+    node: u64,
+) -> bool {
+    match kept {
+        None => true,
+        Some((screen, last, stale)) => restart || stale || screen != global || last != Some(node),
+    }
 }
 
 /// One canvas copy (see [`WlHandle::canvas_copy`]). A kept session that
 /// fails (the screen changed size, the session stopped) is closed and the
 /// copy tried once more on a fresh one.
 fn canvas_copy(
-    name: &str,
-    force_screencopy: bool,
-    restart: bool,
-    wait: Duration,
+    ask: &CanvasAsk,
     conn: &Connection,
     queue: &mut EventQueue<State>,
     state: &mut State,
 ) -> Result<CanvasCopy, HelperError> {
+    let (name, wait) = (ask.name, ask.wait);
     let Some(entry) = state
         .outputs
         .iter()
@@ -400,20 +445,24 @@ fn canvas_copy(
     };
     let (global, wl) = (entry.global, entry.wl.clone());
     // No ext capture: one whole picture, all of it new.
-    if force_screencopy || state.ext_source_manager.is_none() || state.ext_copy_manager.is_none() {
+    if ask.force_screencopy
+        || state.ext_source_manager.is_none()
+        || state.ext_copy_manager.is_none()
+    {
         end_watch(state);
-        let frame = capture(name, force_screencopy, conn, queue, state)?;
+        let frame = capture(name, ask.force_screencopy, conn, queue, state)?;
         let all = PxRect::new(0, 0, frame.width, frame.height);
         return Ok(CanvasCopy::Frame(frame, vec![all]));
     }
-    if restart
-        || state
-            .watch
-            .as_ref()
-            .is_some_and(|j| j.output_global != global)
-    {
+    let kept = state
+        .watch
+        .as_ref()
+        .map(|j| (j.output_global, state.watch_node, state.watch_stale));
+    if fresh_watch(ask.restart, kept, global, ask.node) {
         end_watch(state);
     }
+    state.watch_node = Some(ask.node);
+    state.watch_stale = false;
     let qh = queue.handle();
     let kept = state.watch.take();
     let again = kept.is_some();
@@ -440,7 +489,9 @@ fn canvas_copy(
             break Some(r);
         }
         if Instant::now() >= deadline {
-            break None;
+            // A last look at what already came, then the frame is given up.
+            let _ = pump(conn, queue, state, None, 0);
+            break state.job.as_mut().and_then(|j| j.result.take());
         }
         if pump(conn, queue, state, None, 50).is_err() {
             break Some(Err(Fail::Other(
@@ -453,9 +504,12 @@ fn canvas_copy(
     };
     let result = match outcome {
         // Nothing changed in the wait: the frame goes, the session stays.
+        // Its `ready` may yet be on the way, with what changed: the next
+        // copy opens a fresh session, so nothing it told is lost.
         None if again => {
             job.drop_frame();
             state.watch = Some(job);
+            state.watch_stale = true;
             Ok(CanvasCopy::Unchanged)
         }
         None => {
@@ -472,7 +526,12 @@ fn canvas_copy(
             job.destroy();
             let _ = conn.flush();
             if again {
-                return canvas_copy(name, false, true, wait, conn, queue, state);
+                let again = CanvasAsk {
+                    force_screencopy: false,
+                    restart: true,
+                    ..*ask
+                };
+                return canvas_copy(&again, conn, queue, state);
             }
             Err(match f {
                 Fail::Gone => failed(SCREEN_GONE),
@@ -595,4 +654,43 @@ fn pump(
     }
     queue.dispatch_pending(state).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fresh_watch;
+
+    #[test]
+    fn a_dropped_frame_or_another_canvas_opens_a_fresh_copy_session() {
+        // Fix round 1, Important 2: a kept session's changes are this
+        // node's only while nothing else took them.
+        let (screen, node) = (7, 42);
+        assert!(!fresh_watch(
+            false,
+            Some((screen, Some(node), false)),
+            screen,
+            node
+        ));
+        assert!(fresh_watch(false, None, screen, node), "none kept");
+        assert!(
+            fresh_watch(true, Some((screen, Some(node), false)), screen, node),
+            "asked"
+        );
+        assert!(
+            fresh_watch(false, Some((screen, Some(node), true)), screen, node),
+            "the last frame was dropped at its deadline"
+        );
+        assert!(
+            fresh_watch(false, Some((screen, Some(43), false)), screen, node),
+            "another canvas copied last"
+        );
+        assert!(
+            fresh_watch(false, Some((screen, None, false)), screen, node),
+            "nobody's yet"
+        );
+        assert!(
+            fresh_watch(false, Some((8, Some(node), false)), screen, node),
+            "another screen"
+        );
+    }
 }

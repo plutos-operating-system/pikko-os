@@ -599,6 +599,14 @@ fn keep_seen(
     decided: &crate::pap::invoke::Decided,
     list: &[CompWindow],
 ) {
+    let (shown, all_black) = seen_by(decided, list);
+    keep_only(frame, out, &shown, all_black);
+}
+
+/// What [`keep_seen`] goes by: each shown window and whether it is
+/// allowed (decided with see and see text, and proven), and whether the
+/// whole picture is black (the focused window isn't allowed).
+fn seen_by(decided: &crate::pap::invoke::Decided, list: &[CompWindow]) -> (Vec<Shown>, bool) {
     let allowed = |w: &CompWindow| {
         let (app, unproven) = crate::pap::desktop::identity(w, &super::windows::proc_scope_app_id);
         !unproven && decided.get(&app).is_some_and(|r| r & 3 == 3)
@@ -613,7 +621,7 @@ fn keep_seen(
         })
         .collect();
     let all_black = list.iter().any(|w| w.focused() && !allowed(w));
-    keep_only(frame, out, &shown, all_black);
+    (shown, all_black)
 }
 
 /// How long a canvas copy waits for something on the screen to change
@@ -881,8 +889,11 @@ impl PikkoHelper {
             .find(|o| o.name == w.output)
             .cloned()
             .ok_or_else(|| words("I can't tell which screen that window is on."))?;
-        let mut canvases = self.canvases.lock().await;
+        // The canvases' lock is never held across a wait or a copy: each
+        // look at a session is short, and `epoch` tells whether the rights
+        // changed (or the session ended) while the copy was under way.
         let mut tries = 0;
+        let mut forced = false;
         loop {
             let before = self.window_list().await.map_err(|_| cant_hide())?;
             let mask = crate::pap::invoke::picture_apps(
@@ -898,46 +909,81 @@ impl PikkoHelper {
             );
             let area = px_rect(fw, fh, &out, rect)
                 .ok_or_else(|| words("That window is off the screen."))?;
-            let session = canvases.session(node, area, cfg, &mask);
+            let (wait, restart, epoch) = {
+                let mut canvases = self.canvases.lock().await;
+                let epoch = canvases.epoch();
+                let session = canvases.session(node, area, cfg, &mask);
+                let restart = forced || session.kept().is_none();
+                (
+                    session.next_copy_in(std::time::Instant::now()),
+                    restart,
+                    epoch,
+                )
+            };
             // At most `canvas_fps` copies a second: the compositor copies
             // as soon as the screen changes, so the copy waits its turn.
-            let wait = session.next_copy_in(std::time::Instant::now());
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            let restart = session.kept().is_none();
             let wl = self.wl().await?;
             let force = self.config.force_screencopy;
             let (wl, name, apps): (&super::wl::WlHandle, &str, &[String]) = (&wl, &out.name, &mask);
             let copy = without_teach(&*self.guard, now_ms, move || {
-                wl.canvas_copy(name, force, Some(apps.to_vec()), restart, CANVAS_IDLE_WAIT)
+                wl.canvas_copy(
+                    name,
+                    force,
+                    Some(apps.to_vec()),
+                    node,
+                    restart,
+                    CANVAS_IDLE_WAIT,
+                )
             })
             .await?;
             let after = self.window_list().await.map_err(|_| cant_hide())?;
+            let mut canvases = self.canvases.lock().await;
+            if canvases.epoch() != epoch {
+                // The rights changed or the session ended meanwhile: the
+                // copy was taken under the old ones. Nothing is kept or sent.
+                return Err(refuse());
+            }
             if !super::windows::same_windows(&before, &after) {
                 tries += 1;
+                // What changed may have been on the canvas: copy afresh.
+                canvases.forget(node);
                 if tries >= 3 {
-                    canvases.clear();
                     return Err(cant_hide());
                 }
-                // What changed may have been on the canvas: copy afresh.
-                canvases.clear();
                 continue;
             }
+            // Today's black-out over the canvas (Task 24's rules, by the
+            // list as it is now), which a kept picture must have been
+            // taken under to be sent again.
+            let (shown, all_black) = seen_by(&decided, &after);
+            let seen = crate::pikko::layout::black_out_over(&shown, all_black, rect);
             let (mut frame, damage) = match copy {
                 super::wl::CanvasCopy::Unchanged => {
-                    #[cfg(feature = "test-hooks")]
-                    eprintln!("canvas: unchanged");
                     let black: Vec<PxRect> = secure
                         .iter()
                         .filter_map(|b| px_rect(fw, fh, &out, rect_of(*b)))
                         .collect();
                     let session = canvases.session(node, area, cfg, &mask);
-                    match session.kept() {
-                        Some(_) => return canvas_capture(session, &out, &black),
-                        // A fresh session's first copy always comes.
-                        None => return Err(words("The screen didn't answer in time.")),
+                    if session.kept_for(&seen).is_some() {
+                        #[cfg(feature = "test-hooks")]
+                        eprintln!("canvas: unchanged");
+                        return canvas_capture(session, &out, &black);
                     }
+                    // Nothing on the screen changed, but what the picture
+                    // may show did (focus, or a window over the canvas):
+                    // a fresh copy, through today's black-out.
+                    #[cfg(feature = "test-hooks")]
+                    eprintln!("canvas: unchanged, but its black-out changed");
+                    canvases.forget(node);
+                    if forced {
+                        // A fresh session's first copy always comes.
+                        return Err(words("The screen didn't answer in time."));
+                    }
+                    forced = true;
+                    continue;
                 }
                 super::wl::CanvasCopy::Frame(f, d) => (f, d),
             };
@@ -957,16 +1003,18 @@ impl PikkoHelper {
             let session = canvases.session(node, area, cfg, &mask);
             let now = std::time::Instant::now();
             session.damage(&damage);
-            if session.kept().is_none() || session.due(now) != crate::pap::canvas::Due::Idle {
+            let reuse = session.kept_for(&seen).is_some()
+                && session.due(now) == crate::pap::canvas::Due::Idle;
+            if reuse {
+                #[cfg(feature = "test-hooks")]
+                eprintln!("canvas: copied; nothing on the canvas changed");
+            } else {
                 let changed = session
-                    .take(&frame, &black, now)
+                    .take(&frame, &black, now, seen)
                     .ok_or_else(|| words("That window is off the screen."))?;
                 #[cfg(feature = "test-hooks")]
                 eprintln!("canvas: copied; {} tile(s) changed", changed.len());
                 let _ = changed;
-            } else {
-                #[cfg(feature = "test-hooks")]
-                eprintln!("canvas: copied; nothing on the canvas changed");
             }
             drop(frame);
             return canvas_capture(session, &out, &black);

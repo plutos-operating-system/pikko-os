@@ -16,6 +16,10 @@
 //! A session is for one canvas where it is: one that moved or changed
 //! size, or a different mask (the apps the picture may show), starts
 //! afresh. All of them go when the session's rights change or it ends.
+//! The kept picture is sent again only under the same black-out it was
+//! taken with (`BlackOut`: the focus rule and the windows over it), so a
+//! change of focus or stacking that draws nothing on the canvas still
+//! gives a new picture through today's black-out (Task 35 fix round 1).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -23,7 +27,7 @@ use std::time::{Duration, Instant};
 use pap_tree::{Mirror, RectI, Role, States};
 use pikko_agent::computer::pap::PapConfig;
 
-use crate::pikko::layout::RgbaFrame;
+use crate::pikko::layout::{BlackOut, RgbaFrame};
 use crate::pikko::tiles::{self, PxRect, TileId};
 
 /// What the canvas sessions take from agentd's `[pap]`.
@@ -87,6 +91,8 @@ pub struct CanvasSession {
     pending: Vec<PxRect>,
     hashes: HashMap<TileId, u64>,
     kept: Option<RgbaFrame>,
+    /// The black-out the kept picture was taken under.
+    seen: Option<BlackOut>,
     copies: u64,
 }
 
@@ -100,6 +106,7 @@ impl CanvasSession {
             pending: Vec::new(),
             hashes: HashMap::new(),
             kept: None,
+            seen: None,
             copies: 0,
         }
     }
@@ -147,6 +154,7 @@ impl CanvasSession {
         screen: &RgbaFrame,
         secure: &[PxRect],
         now: Instant,
+        seen: BlackOut,
     ) -> Option<Vec<Tile>> {
         let mut pic = tiles::crop(screen, &self.area)?;
         if (pic.width, pic.height) != (self.area.w, self.area.h) {
@@ -165,6 +173,7 @@ impl CanvasSession {
             }
         }
         self.kept = Some(pic);
+        self.seen = Some(seen);
         self.pending.clear();
         self.last = Some(now);
         self.copies += 1;
@@ -174,6 +183,14 @@ impl CanvasSession {
     /// The last picture of the canvas, secure parts black.
     pub fn kept(&self) -> Option<&RgbaFrame> {
         self.kept.as_ref()
+    }
+
+    /// The kept picture, if it was taken under the black-out `seen`
+    /// (today's): else None, and a new copy must be taken.
+    pub fn kept_for(&self, seen: &BlackOut) -> Option<&RgbaFrame> {
+        self.kept
+            .as_ref()
+            .filter(|_| self.seen.as_ref() == Some(seen))
     }
 
     /// How many copies were taken.
@@ -186,6 +203,9 @@ impl CanvasSession {
 #[derive(Debug, Default)]
 pub struct Canvases {
     sessions: HashMap<u64, CanvasSession>,
+    /// Counts `clear`s: a copy that began before one (the rights changed
+    /// or the session ended meanwhile) is neither kept nor sent.
+    epoch: u64,
 }
 
 impl Canvases {
@@ -216,6 +236,17 @@ impl Canvases {
     /// Every session goes (the rights changed, or the session ended).
     pub fn clear(&mut self) {
         self.sessions.clear();
+        self.epoch += 1;
+    }
+
+    /// Node `node`'s session goes; the next is fresh.
+    pub fn forget(&mut self, node: u64) {
+        self.sessions.remove(&node);
+    }
+
+    /// See `epoch`.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn is_empty(&self) -> bool {
@@ -227,6 +258,12 @@ impl Canvases {
 /// agentd blacks out a whole picture (`hidden_elements`): every node of a
 /// protected pane (role `Pane`, not a shell surface), and every hidden,
 /// secure or password node.
+///
+/// A window hidden whole is black over its whole rectangle, even where an
+/// allowed window in front covers it: this over-masks (a canvas window
+/// above a hidden app's window loses that part), but fails closed and is
+/// what agentd's redaction of a whole picture does too. Using
+/// `keep_only`'s stacking instead would be a follow-up.
 pub fn secure_bounds(m: &Mirror) -> Vec<RectI> {
     let Some(root) = m.root() else {
         return Vec::new();

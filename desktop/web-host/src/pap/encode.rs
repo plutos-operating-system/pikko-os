@@ -295,6 +295,8 @@ pub(crate) fn node_pb(
             line_starts: t.line_starts.clone().unwrap_or_default(),
         }),
         row_count: n.row_count,
+        // A page never names its own site: only the helper sets it.
+        site_ref: None,
     })
 }
 

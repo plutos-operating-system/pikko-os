@@ -414,6 +414,11 @@ struct TextLoop {
     rights_sent: Option<std::collections::BTreeMap<String, u8>>,
     /// Apps on screen whose first-use question has no answer yet.
     waiting: Vec<String>,
+    /// The sites' rights last sent to the helper (`pap_sites`, Task 44a).
+    sites_sent: Option<std::collections::BTreeMap<String, u8>>,
+    /// Sites on screen (as people read them) whose first-use question has
+    /// no answer yet.
+    waiting_sites: Vec<String>,
 }
 
 /// What the text-first step did.
@@ -925,6 +930,18 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+        // The sites' rights (Task 44a), on their own line, before the read:
+        // the helper closes every page whose site it has no `see` for.
+        let sites = {
+            let r = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+            (!r.is_open()).then(|| r.helper_sites())
+        };
+        if let Some(sites) = sites
+            && self.text.sites_sent.as_ref() != Some(&sites)
+        {
+            h.pap_sites(sites.clone()).await?;
+            self.text.sites_sent = Some(sites);
+        }
         match self.read_tree(deps).await {
             Ok(true) => {}
             Ok(false) => return Ok(TextStep::NoTrees),
@@ -955,6 +972,7 @@ impl Session {
         self.text.blackout = gated.blackout;
         self.text.no_act = gated.no_act;
         self.text.waiting = gated.waiting;
+        self.text.waiting_sites = gated.waiting_sites;
         if gated.cant_hide {
             self.end(SessionState::GaveUp {
                 reason: CANT_HIDE.into(),
@@ -1064,6 +1082,12 @@ impl Session {
                     .waiting
                     .iter()
                     .map(|app| waiting_hidden_words(&app_name(app))),
+            );
+            notes.extend(
+                self.text
+                    .waiting_sites
+                    .iter()
+                    .map(|site| waiting_site_words(site.as_str())),
             );
         }
         let read = (!notes.is_empty()).then(|| notes.join("\n"));
@@ -2519,15 +2543,16 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
 }
 
 /// True when this session's rights let `app` be seen (and its text read).
+/// A browser isn't, with a gate (Task 44a): without a read, nobody knows
+/// which site its page is.
 fn may_see(deps: &SessionDeps, app: &str) -> bool {
     use pikko_ipc::pap_rights::Rights;
-    match deps
-        .rights
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .decision(app)
-    {
-        super::pap::Decision::Decided(r) => r.contains(Rights::SEE | Rights::SEE_TEXT),
+    let rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
+    match rights.decision(app) {
+        super::pap::Decision::Decided(r) => {
+            r.contains(Rights::SEE | Rights::SEE_TEXT)
+                && (rights.is_open() || !pap_tree::is_browser(app))
+        }
         super::pap::Decision::Undecided => false,
     }
 }
@@ -3075,4 +3100,9 @@ pub fn waiting_words(app: &str) -> String {
 /// the app's windows are left out of the tree until the person answers.
 pub fn waiting_hidden_words(app: &str) -> String {
     format!("Waiting for you to allow {app}: its windows are hidden until you answer.")
+}
+
+/// The same for a site (Task 44a), named as its browser reported it.
+pub fn waiting_site_words(site: &str) -> String {
+    format!("Waiting for you to allow {site}: its pages are hidden until you answer.")
 }

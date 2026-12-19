@@ -286,3 +286,4 @@ Value.text = 1 oneof kind string
 Invoke reserved "wait_for"
 Invoke reserved 6
 Diff.more = 6 bool
+Node.site_ref = 15 optional uint32

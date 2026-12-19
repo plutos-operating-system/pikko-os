@@ -3172,8 +3172,9 @@ impl Host {
         match s {
             AgentSignal::Event(Response::PapReading { apps }) => {
                 let never_show = self.menubar.borrow().never_show_now();
-                let list = pikko_shell_core::pap_rights::reading_list(
-                    apps.iter().map(|a| (a.app_id.as_str(), a.name.as_str())),
+                let list = pikko_shell_core::pap_rights::reading_list_with_sites(
+                    apps.iter()
+                        .map(|a| (a.app_id.as_str(), a.name.as_str(), a.site.as_deref())),
                     &never_show,
                 );
                 self.set_reading(list);

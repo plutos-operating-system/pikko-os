@@ -208,6 +208,18 @@ pub trait InputHelper: Send + Sync {
         let _ = rights;
         Ok(())
     }
+    /// The sites' rights the text loop decided (Task 44a), by site (as
+    /// `pap_tree::Site` writes it), sent before a read whenever they
+    /// change: from then until `pap_end` a browser's page whose site isn't
+    /// in it with `see` is one closed node, and nothing lands in one whose
+    /// site isn't in it with `act`. A helper that can't tell does nothing.
+    async fn pap_sites(
+        &self,
+        sites: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let _ = sites;
+        Ok(())
+    }
     /// One named action (Task 17): sent to the app that owns the node, with
     /// input only as the risk rules allow when it doesn't answer. A helper
     /// without named actions says it can't.
@@ -307,6 +319,8 @@ struct State {
     pap_configs: Vec<PapConfig>,
     /// What `pap_rights` was told, in order.
     pap_rights: Vec<std::collections::BTreeMap<String, u8>>,
+    /// What `pap_sites` was told, in order.
+    pap_sites: Vec<std::collections::BTreeMap<String, u8>>,
     pap_ends: usize,
     /// "config" and "read", in the order they came.
     pap_calls: Vec<&'static str>,
@@ -449,6 +463,10 @@ impl FakeHelper {
     /// What `pap_rights` was told, in order.
     pub fn pap_rights_sent(&self) -> Vec<std::collections::BTreeMap<String, u8>> {
         self.st().pap_rights.clone()
+    }
+    /// What `pap_sites` was told, in order.
+    pub fn pap_sites_sent(&self) -> Vec<std::collections::BTreeMap<String, u8>> {
+        self.st().pap_sites.clone()
     }
     /// How many times it was told nobody needs the trees (`pap_end`).
     pub fn pap_ends(&self) -> usize {
@@ -728,6 +746,14 @@ impl InputHelper for FakeHelper {
     ) -> Result<(), HelperError> {
         self.check()?;
         self.st().pap_rights.push(rights);
+        Ok(())
+    }
+    async fn pap_sites(
+        &self,
+        sites: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        self.check()?;
+        self.st().pap_sites.push(sites);
         Ok(())
     }
     async fn pap_config(&self, c: PapConfig) -> Result<(), HelperError> {

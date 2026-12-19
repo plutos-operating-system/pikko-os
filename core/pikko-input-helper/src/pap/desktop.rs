@@ -147,6 +147,9 @@ pub struct Desktop {
     /// The AT-SPI window object each window was last read from by the
     /// bridge (Task 41).
     bridge_roots: HashMap<u32, crate::pikko::atspi::NodeRef>,
+    /// The sites' rights a text-loop session decided (Task 44a). None: no
+    /// browser's page is read.
+    sites: Option<HashMap<String, u8>>,
 }
 
 /// Where a desktop app-verb index goes: the source, its own index, and the
@@ -266,7 +269,20 @@ impl Desktop {
             next_seq: seq.max(1),
             caps: Caps::desktop(),
             bridge_roots: HashMap::new(),
+            sites: None,
         }
+    }
+
+    /// The sites' rights a text-loop session decided (Task 44a), by site:
+    /// from the next read, a browser's page is read only when its site has
+    /// `see` here. None (no session) reads no page.
+    pub fn set_sites(&mut self, sites: Option<HashMap<String, u8>>) {
+        self.sites = sites;
+    }
+
+    /// The sites' rights last given.
+    pub fn sites(&self) -> Option<&HashMap<String, u8>> {
+        self.sites.as_ref()
     }
 
     /// Turns `see text` for `app_id` on or off: while it is off no value of
@@ -602,7 +618,10 @@ impl Desktop {
                     .into_iter()
                     .filter(|w| !no_unit(w) || private(w, view.never_show))
                     .collect();
-            let mut cx = BridgeCtx::new(view.never_show, view.screens).with_caps(self.caps.clone());
+            let sites = self.sites.clone();
+            let mut cx = BridgeCtx::new(view.never_show, view.screens)
+                .with_caps(self.caps.clone())
+                .with_sites(sites.as_ref());
             let mut answers: HashMap<u32, BridgeRead> = if to_read.is_empty() {
                 HashMap::new()
             } else {
@@ -858,6 +877,11 @@ impl Desktop {
         }
         // Teaching marks on nodes the bridge read move with this tree.
         super::teach::moved();
+    }
+
+    /// The trees sent and kept, newest first.
+    pub fn sent_trees(&self) -> Vec<&Mirror> {
+        self.kept.iter().rev().map(|k| &k.mirror).collect()
     }
 
     /// The newest tree sent that has node `id` (Task 32).
@@ -1230,6 +1254,9 @@ impl Native<'_, '_> {
             relations: src.relations.clone(),
             text: src.text.clone(),
             row_count: src.row_count,
+            // Only the helper names a page's site (Task 44a): a provider's
+            // word for it is dropped.
+            site: None,
         };
         // Whatever the provider says: a secure node, a password field, a
         // field around one, and every node of an app without `see text`
@@ -1326,9 +1353,9 @@ fn place_rect(b: RectI, origin: (i32, i32), clip: RectI) -> Option<RectI> {
 }
 
 /// One read window's nodes for the desktop tree: screen bounds, the window
-/// key, no `HIDDEN` (only the helper sets it, and only on a window hidden
-/// whole), no values without `see_text`, and with `viewport_only`, no
-/// offscreen node.
+/// key, no `HIDDEN` on the window (only the helper sets it: on a window
+/// hidden whole, and on a browser's page the bridge closed), no values
+/// without `see_text`, and with `viewport_only`, no offscreen node.
 fn window_nodes(
     mut read: Vec<Node>,
     w: &CompWindow,
@@ -1337,8 +1364,13 @@ fn window_nodes(
     see_text: bool,
 ) -> Vec<Node> {
     let (ox, oy) = origin(&w.rect);
-    for n in &mut read {
-        n.states.remove(States::HIDDEN | States::UNPROVEN);
+    for (i, n) in read.iter_mut().enumerate() {
+        // The bridge sets `HIDDEN` only on a browser's page it closed (Task
+        // 44a); never on the window node here.
+        n.states.remove(States::UNPROVEN);
+        if i == 0 {
+            n.states.remove(States::HIDDEN);
+        }
         if n.key.as_deref().is_some_and(helpers_key) {
             n.key = None;
         }
@@ -1477,6 +1509,7 @@ fn cost(m: &Mirror) -> usize {
                 + n.description.len()
                 + n.key.as_ref().map_or(0, String::len)
                 + n.role_raw.as_ref().map_or(0, String::len)
+                + n.site.as_ref().map_or(0, String::len)
                 + match &n.value {
                     Some(NodeValue::Text(t)) => t.len(),
                     _ => 0,
@@ -1502,6 +1535,7 @@ pub fn strings_fit(m: &Mirror) -> bool {
                 Some(n.description.as_str()),
                 n.key.as_deref(),
                 n.role_raw.as_deref(),
+                n.site.as_deref(),
             ]
         })
         .flatten()

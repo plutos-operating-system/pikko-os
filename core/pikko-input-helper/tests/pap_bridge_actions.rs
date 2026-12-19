@@ -901,6 +901,7 @@ async fn password_shown_as_text_stays_secure() {
         name: "Password".into(),
         checked: false,
         window_root: at("/0/0"),
+        page: None,
         call: pap::bridge_act::Call::SetText("x".into()),
         wait: Duration::from_secs(2),
     };

@@ -59,6 +59,16 @@ pub struct Raw {
     pub actions: Vec<String>,
     /// The object has `EditableText`: its text can be set (Task 41).
     pub editable_text: bool,
+    /// A document's address as its browser publishes it on the
+    /// `Document` interface: `DocURL` (Firefox) or `URI` (Chromium, WebKit).
+    /// Read only in a detailed read, only of a document (Task 44a). It
+    /// never leaves the helper: only its site does.
+    pub doc_url: Option<String>,
+}
+
+/// AT-SPI roles of a document whose address is read (Task 44a).
+pub fn is_document_role(role: &str) -> bool {
+    matches!(role, "document web" | "document frame")
 }
 
 /// Why an AT-SPI call gave no answer (Task 41).
@@ -264,6 +274,12 @@ pub trait AtspiRead {
     fn grab_focus(&mut self, _n: &NodeRef, _wait: Duration) -> Result<bool, CallMiss> {
         Err(CallMiss::Error)
     }
+    /// A document's address now (`Document.GetAttributes`: `DocURL` or
+    /// `URI`), within `wait`; None when it gives none (Task 44a: the check
+    /// before an action on a page).
+    fn doc_url(&mut self, _n: &NodeRef, _wait: Duration) -> Result<Option<String>, CallMiss> {
+        Err(CallMiss::Error)
+    }
 }
 
 /// How a made-up object answers an action (`FixtureAtspi::answer`).
@@ -285,7 +301,8 @@ struct FixtureNode {
 /// "default":bool,"children":[NODE..]}`. A node with `"unanswered":true`
 /// answers nothing (as a hung app). Optional keys, given only to a detailed
 /// read: `"description"`, `"value"` (a string is the text, a number the
-/// current value), `"accessible_id"` and `"actions":[name..]`. Nodes get bus
+/// current value), `"accessible_id"`, `"actions":[name..]` and, on a
+/// document, `"doc_url"` (its address, Task 44a). Nodes get bus
 /// `:fixture.<app index>` and the path `/0`, `/0/<child>`,
 /// `/0/<child>/<grandchild>`. A child `{"ref":{"app":i,"path":p}}` names
 /// node `p` of app `i` instead of a node of its own.
@@ -455,6 +472,7 @@ impl FixtureAtspi {
                 })
                 .unwrap_or_default(),
             editable_text,
+            doc_url: v.get("doc_url").and_then(Value::as_str).map(str::to_string),
         };
         let unanswered = v
             .get("unanswered")
@@ -581,8 +599,17 @@ impl AtspiRead for FixtureAtspi {
             raw.accessible_id = None;
             raw.actions.clear();
             raw.editable_text = false;
+            raw.doc_url = None;
             self.secure.check(n, &mut raw);
             return Some(raw);
+        }
+        // A document's address, as the real reader asks a document that
+        // has the interface (here: one the fixture gives an address).
+        if !is_document_role(&raw.role) {
+            raw.doc_url = None;
+        } else if raw.doc_url.is_some() {
+            self.detail_calls
+                .push(("Document.GetAttributes", n.clone()));
         }
         // A field that ever was a password is one still.
         self.secure.check(n, &mut raw);
@@ -732,5 +759,14 @@ impl AtspiRead for FixtureAtspi {
 
     fn grab_focus(&mut self, n: &NodeRef, _wait: Duration) -> Result<bool, CallMiss> {
         self.act("GrabFocus", n, String::new())
+    }
+    fn doc_url(&mut self, n: &NodeRef, _wait: Duration) -> Result<Option<String>, CallMiss> {
+        let f = self.nodes.get(n).ok_or(CallMiss::Error)?;
+        if f.unanswered {
+            return Err(CallMiss::Timeout);
+        }
+        self.detail_calls
+            .push(("Document.GetAttributes", n.clone()));
+        Ok(f.raw.doc_url.clone())
     }
 }

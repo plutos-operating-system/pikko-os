@@ -22,6 +22,24 @@
 //!   can be set, and a slider, spin button or dial, also have `focus` and
 //!   `set_value` (3), unless secure (Task 41).
 //!
+//! Browsers' pages (Task 44a). In a browser's window (`pap_tree::is_browser`,
+//! by the window's app id or its unit's) each document's address is read
+//! (`DocURL` or `URI`, `Raw::doc_url`) and only its site leaves the helper:
+//! - a top-level page carries its site (`Node::site`); it is read only when
+//!   the session's site rights (`BridgeCtx::sites`) give that site `see`.
+//!   Otherwise (no rights yet, a no, a never-show site, no address, not
+//!   https) it is one closed node: `HIDDEN`, its site when it has one (none
+//!   for a never-show site), no name and nothing under it. Its title goes
+//!   too, from every name in the window that shows it (the window, its tab),
+//!   and so does its host from every name and value (the address bar).
+//!   Without `see text` for its site, nothing in it has a value;
+//! - a document inside a page that is another site's (an ad, a payment
+//!   form, a sign-in), or has none, is one closed node named for its site
+//!   ("Part of this page belongs to ads.example.net"); a yes to the page is
+//!   never a yes to it. One of the page's own site is read as the page.
+//! - Nothing of a closed document is read into the tree, and the full
+//!   address is never sent or logged.
+//!
 //! The output is capped (`Caps`), so agentd's mirror never refuses it: a
 //! node that would pass a cap is left out with everything under it, and its
 //! parent's `row_count` says how many children it really has, the way
@@ -30,13 +48,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use pap_tree::{Action, Node, NodeValue, RectI, Role, States};
+use pap_tree::{Action, Node, NodeValue, RectI, Role, Site, States, closed_frame_name, is_browser};
 use pikko_agent::computer::pap::SettleView;
 use pikko_agent::computer::{NeverShow, Rect};
 
 use super::ids::{IdAlloc, SourceKey};
 use crate::logic::window_id;
-use crate::pikko::atspi::{AtspiRead, AtspiTree, NodeRef, Raw, is_secure};
+use crate::pikko::atspi::{AtspiRead, AtspiTree, NodeRef, Raw, is_document_role, is_secure};
 use crate::pikko::atspi_roles::translate_role_with_states;
 use crate::pikko::read_plan::{MAX_DEPTH, NODE_BUDGET, READ_TIME, plan, private};
 use crate::pikko::windows::{CompWindow, to_listed};
@@ -267,6 +285,11 @@ pub struct BridgeCtx<'a> {
     /// The AT-SPI window object each read window was read from (Task 41:
     /// an action checks its node is still inside it).
     pub roots: HashMap<u32, NodeRef>,
+    /// The sites' rights the session decided (Task 44a), by site: a page
+    /// whose site has no `see` here is closed. None: no page is read.
+    pub sites: Option<&'a HashMap<String, u8>>,
+    /// The windows (compositor ids) whose app is a browser.
+    browsers: HashSet<u32>,
 }
 
 impl<'a> BridgeCtx<'a> {
@@ -281,11 +304,29 @@ impl<'a> BridgeCtx<'a> {
             caps: Caps::desktop(),
             used: Used::default(),
             roots: HashMap::new(),
+            sites: None,
+            browsers: HashSet::new(),
         }
     }
 
     pub fn with_caps(self, caps: Caps) -> BridgeCtx<'a> {
         BridgeCtx { caps, ..self }
+    }
+
+    /// The session's sites' rights (Task 44a).
+    pub fn with_sites(self, sites: Option<&'a HashMap<String, u8>>) -> BridgeCtx<'a> {
+        BridgeCtx { sites, ..self }
+    }
+
+    /// The rights decided for `site`: none unless told.
+    fn site_rights(&self, site: &Site) -> u8 {
+        if self.never_show.hides_site(site.as_str()) {
+            return 0;
+        }
+        self.sites
+            .and_then(|m| m.get(site.as_str()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Takes `n` into the response if it fits every cap, as the
@@ -307,6 +348,7 @@ impl<'a> BridgeCtx<'a> {
             Some(n.description.as_str()),
             n.key.as_deref(),
             n.role_raw.as_deref(),
+            n.site.as_deref(),
         ];
         let mut new: Vec<&str> = Vec::new();
         for s in strs.into_iter().flatten() {
@@ -324,6 +366,7 @@ impl<'a> BridgeCtx<'a> {
             + n.description.len()
             + n.key.as_ref().map_or(0, String::len)
             + n.role_raw.as_ref().map_or(0, String::len)
+            + n.site.as_ref().map_or(0, String::len)
             + value
             + 4 * n.actions.len()
             + extra;
@@ -393,6 +436,13 @@ pub fn bridge_windows<R: AtspiRead>(
     cx: &mut BridgeCtx,
 ) -> Vec<(u32, BridgeRead)> {
     let plan = plan(tree.as_deref_mut(), windows, cx.never_show, scope, true);
+    // A browser by the app id the window gives, or its unit's: a page in
+    // either is a site (an app calling itself a browser only gets less).
+    cx.browsers = windows
+        .iter()
+        .filter(|w| is_browser(&w.app_id) || scope(w.pid).is_some_and(|a| is_browser(&a)))
+        .map(|w| w.id)
+        .collect();
     let mut answers: HashMap<u32, BridgeRead> = HashMap::new();
     for &w in &plan.private {
         answers.insert(w, hidden(Hidden::NeverShow));
@@ -574,9 +624,18 @@ fn build_nodes<R: AtspiRead>(
     // Per node: how many children it has in the tree, and whether any of
     // them was left out.
     let mut kids_of: Vec<(usize, bool)> = Vec::new();
-    let mut queue: VecDeque<(&NodeRef, Option<usize>)> = VecDeque::from([(root, None)]);
+    // Each queued node with its parent and the page it is in (Task 44a).
+    let mut queue: VecDeque<(&NodeRef, Option<usize>, Option<Page>)> =
+        VecDeque::from([(root, None, None)]);
+    let browser = cx.browsers.contains(&win.id);
+    // The closed pages' titles and hosts, taken out of the window after;
+    // the open pages' hosts, whose addresses are cut to them; and which
+    // nodes are a page's own.
+    let mut scrub: Vec<(String, Option<String>)> = Vec::new();
+    let mut open_hosts: Vec<String> = Vec::new();
+    let mut paged: Vec<bool> = Vec::new();
     let mut full = false;
-    while let Some((n, parent)) = queue.pop_front() {
+    while let Some((n, parent, page)) = queue.pop_front() {
         let raw = tree.cached(n).filter(|_| !cx.used.seen.contains(n));
         let taken = match raw {
             None => None,
@@ -605,15 +664,52 @@ fn build_nodes<R: AtspiRead>(
                     node.value = None;
                     node.actions.retain(|a| *a != VERB_SET_VALUE);
                 }
+                // A browser's page, by its site (Task 44a).
+                let doc = (browser && is_document_role(&raw.role))
+                    .then(|| page_of(raw, page.as_ref(), cx));
+                let closed = matches!(doc, Some(Doc::Closed { .. } | Doc::Frame(_)));
+                let in_page = page.is_some() || doc.is_some();
+                let inside = match doc {
+                    Some(Doc::Open(p)) => {
+                        node.site = Some(p.site.as_str().to_string());
+                        open_hosts.push(p.site.host().to_string());
+                        Some(p)
+                    }
+                    Some(Doc::Closed { site, scrub: s }) => {
+                        node = Node {
+                            role: node.role,
+                            states: States::HIDDEN,
+                            bounds: node.bounds,
+                            site,
+                            ..Node::default()
+                        };
+                        scrub.extend(s);
+                        None
+                    }
+                    Some(Doc::Frame(name)) => {
+                        node = Node {
+                            role: node.role,
+                            name,
+                            states: States::HIDDEN,
+                            bounds: node.bounds,
+                            ..Node::default()
+                        };
+                        None
+                    }
+                    Some(Doc::Same) | None => page.clone(),
+                };
+                if inside.as_ref().is_some_and(|p| !p.text) {
+                    node.value = None;
+                }
                 if !full && cx.admit(&node, nodes.len()) {
-                    Some((raw, node))
+                    Some((raw, node, inside, closed, in_page))
                 } else {
                     full = true;
                     None
                 }
             }
         };
-        let Some((raw, mut node)) = taken else {
+        let Some((raw, mut node, inside, closed, in_page)) = taken else {
             match parent {
                 Some(p) => kids_of[p].1 = true,
                 // Not even the window node fits: the response is full.
@@ -634,21 +730,138 @@ fn build_nodes<R: AtspiRead>(
         }
         let at = nodes.len();
         nodes.push(node);
+        paged.push(in_page);
         // Only children on the window's own bus: the read never followed
         // the others (`AtspiTree::followed`), and an object of another app's
         // that this read did see for that app's own window isn't this one's.
+        // A closed document has nothing under it: not even a count.
+        if closed {
+            kids_of.push((0, false));
+            continue;
+        }
         let (own, foreign): (Vec<&NodeRef>, Vec<&NodeRef>) =
             raw.children.iter().partition(|k| k.bus == root.bus);
         kids_of.push((raw.children.len(), !foreign.is_empty()));
-        queue.extend(own.into_iter().map(|k| (k, Some(at))));
+        queue.extend(own.into_iter().map(|k| (k, Some(at), inside.clone())));
     }
     for (n, (count, cut)) in nodes.iter_mut().zip(kids_of) {
         if cut && n.row_count.is_none() {
             n.row_count = Some(u32::try_from(count).unwrap_or(u32::MAX));
         }
     }
+    for (title, host) in &scrub {
+        for n in nodes.iter_mut() {
+            scrub_node(n, title, host.as_deref());
+        }
+    }
+    // The browser's own parts (the address bar) show an open page's site,
+    // never its whole address.
+    for host in &open_hosts {
+        for (n, _) in nodes.iter_mut().zip(&paged).filter(|(_, p)| !**p) {
+            cut_address(n, host);
+        }
+    }
     let window = nodes[0].id;
     BridgeRead::Read(nodes, window)
+}
+
+/// The open page a node is in: its site, and whether its text is read.
+#[derive(Debug, Clone)]
+struct Page {
+    site: Site,
+    text: bool,
+}
+
+/// What a browser's document is (Task 44a).
+enum Doc {
+    /// A top-level page whose site may be seen: read, with its site.
+    Open(Page),
+    /// A top-level page that may not be: closed, with its site (none for a
+    /// never-show site or no site), and its title and host to take out of
+    /// the window.
+    Closed {
+        site: Option<String>,
+        scrub: Option<(String, Option<String>)>,
+    },
+    /// A document of the page's own site, inside it: read as the page.
+    Same,
+    /// A document inside the page of another site, or none: closed, named
+    /// for its site.
+    Frame(String),
+}
+
+/// Document `raw`, in page `page` (None: at the top), as the session's
+/// site rights in `cx` take it. Only its site is kept of its address.
+fn page_of(raw: &Raw, page: Option<&Page>, cx: &BridgeCtx) -> Doc {
+    let site = raw.doc_url.as_deref().and_then(Site::from_url);
+    let never = site
+        .as_ref()
+        .is_some_and(|s| cx.never_show.hides_site(s.as_str()));
+    if let Some(page) = page {
+        return match site {
+            Some(s) if s == page.site => Doc::Same,
+            s => Doc::Frame(closed_frame_name(s.filter(|_| !never).as_ref())),
+        };
+    }
+    let rights = site.as_ref().map_or(0, |s| cx.site_rights(s));
+    match site {
+        Some(site) if !never && rights & SITE_SEE != 0 => Doc::Open(Page {
+            site,
+            text: rights & SITE_SEE_TEXT != 0,
+        }),
+        site => {
+            let title = label(&raw.name);
+            let host = site.as_ref().map(|s| s.host().to_string());
+            Doc::Closed {
+                site: site.filter(|_| !never).map(|s| s.as_str().to_string()),
+                scrub: (!title.trim().is_empty() || host.is_some()).then_some((title, host)),
+            }
+        }
+    }
+}
+
+/// The rights bits a page's site needs (`plutos_agent_v1`'s).
+const SITE_SEE: u8 = 1;
+const SITE_SEE_TEXT: u8 = 2;
+
+/// Takes a closed page's `title` (and `host`) out of node `n`: a name that
+/// is the title or holds it (a title of four or more letters), and any name,
+/// description or value that holds the host. The closed page itself has
+/// none to take.
+fn scrub_node(n: &mut Node, title: &str, host: Option<&str>) {
+    let title = title.trim();
+    let shows = |s: &str| {
+        (!title.is_empty() && (s == title || (title.chars().count() >= 4 && s.contains(title))))
+            || host.is_some_and(|h| s.to_lowercase().contains(h))
+    };
+    if shows(&n.name) {
+        n.name.clear();
+    }
+    if shows(&n.description) {
+        n.description.clear();
+    }
+    if n.value_text().is_some_and(shows) {
+        n.value = None;
+    }
+}
+
+/// An open page's address in the browser's own node `n` (the address bar,
+/// a tooltip) is cut to its `host`: a value holding the host becomes the
+/// host, and a name or description holding the host and more goes.
+fn cut_address(n: &mut Node, host: &str) {
+    let more = |s: &str| {
+        let lower = s.to_lowercase();
+        lower.contains(host) && lower.trim() != host
+    };
+    if n.value_text().is_some_and(more) {
+        n.value = Some(NodeValue::Text(host.to_string()));
+    }
+    if more(&n.name) {
+        n.name.clear();
+    }
+    if more(&n.description) {
+        n.description.clear();
+    }
 }
 
 /// One AT-SPI object as a node (id 0, no children yet). `window` is the

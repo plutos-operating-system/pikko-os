@@ -18,7 +18,10 @@ use uuid::Uuid;
 use super::consent::{PendingStore, QUESTION_TTL, ScreenAccess};
 pub use super::helper::HELPER_STOPPED;
 use super::helper::{BarState, Capture, HelperError, HelperEvent, InputHelper, Permission};
-use super::pap::rights::{ALWAYS, NO, THIS_TIME, app_name, question_details, question_summary};
+use super::pap::rights::{
+    ALWAYS, NO, THIS_TIME, app_name, question_details, question_summary, site_question_details,
+    site_question_summary,
+};
 use super::pap::undo::{AppUndo, ScreenChanges, ScreenToken};
 use super::pap::{
     APP_REFUSED, CANT_READ_TREES, CHANGED, Mark, PapConfig, PapFiles, PapFilesQuery, PapInvoke,
@@ -185,12 +188,16 @@ enum Question {
         answers: mpsc::UnboundedSender<Answer>,
     },
     /// An app's first-use question in session `sid` (Task 24). The session
-    /// carries on meanwhile, the app on today's screenshot step.
+    /// carries on meanwhile, the app on today's screenshot step. With
+    /// `site` (Task 44a), the question is about that site (as
+    /// `pap_tree::Site` writes it) in browser `app_id`, and `name` is the
+    /// site as people read it.
     Rights {
         sid: u64,
         app_id: String,
         name: String,
         rights: Arc<Mutex<PapRights>>,
+        site: Option<String>,
     },
 }
 
@@ -810,16 +817,24 @@ impl ComputerService {
     /// The apps the session reads, when that changed since the shell was
     /// last told (`PapReading`, for the looking dot).
     fn publish_reading(&self, rights: &Arc<Mutex<PapRights>>) {
-        let news = rights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reading_news();
+        let news = {
+            let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
+            r.reading_news().map(|ids| {
+                ids.into_iter()
+                    .map(|app_id| {
+                        let site = r.reading_site(&app_id);
+                        (app_id, site)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
         if let Some(ids) = news {
             let apps = ids
                 .into_iter()
-                .map(|app_id| PapReadingApp {
+                .map(|(app_id, site)| PapReadingApp {
                     name: app_name(&app_id),
                     app_id,
+                    site,
                 })
                 .collect();
             self.events.publish(Response::PapReading { apps });
@@ -942,10 +957,11 @@ impl ComputerService {
             app_id,
             name,
             rights,
+            site,
             ..
         } = &what
         {
-            return Some(self.grant(app_id, name, rights, GrantUntil::Session));
+            return Some(self.grant(app_id, site.as_deref(), name, rights, GrantUntil::Session));
         }
         // The switch, the lock and "This device only" are read again: they may have changed while it waited.
         if let Some(refusal) = self.gate() {
@@ -999,6 +1015,7 @@ impl ComputerService {
                 app_id,
                 name,
                 rights,
+                site,
                 ..
             },
         )) = self.questions.take(id, now)
@@ -1011,7 +1028,7 @@ impl ComputerService {
             id,
             how: Settled::Approved,
         });
-        self.grant(&app_id, &name, &rights, GrantUntil::Always)
+        self.grant(&app_id, site.as_deref(), &name, &rights, GrantUntil::Always)
     }
 
     /// A yes to an app's first-use question: the session reads and uses it
@@ -1020,6 +1037,7 @@ impl ComputerService {
     fn grant(
         &self,
         app_id: &str,
+        site: Option<&str>,
         name: &str,
         rights: &Arc<Mutex<PapRights>>,
         until: GrantUntil,
@@ -1030,7 +1048,11 @@ impl ComputerService {
             // shell never hears of a grant after it ended the session's.
             let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
             // The job ended while the answer was on its way: nothing to give.
-            if !r.grant(app_id, FIRST_USE_YES) {
+            let given = match site {
+                Some(site) => r.grant_site(site, FIRST_USE_YES),
+                None => r.grant(app_id, FIRST_USE_YES),
+            };
+            if !given {
                 return Response::Done {
                     message: JOB_ENDED.into(),
                     place: None,
@@ -1048,6 +1070,7 @@ impl ComputerService {
                 app_id: app_id.to_string(),
                 rights: FIRST_USE_YES.bits(),
                 until: until.unwrap_or(GrantUntil::Session),
+                site: site.map(str::to_string),
             });
             until
         };
@@ -1064,15 +1087,37 @@ impl ComputerService {
         }
     }
 
-    /// Asks about each app the session saw with no answer yet (once each).
+    /// Asks about each app, then each site, the session saw with no answer
+    /// yet (once each).
     fn ask_rights(&self, sid: u64, rights: &Arc<Mutex<PapRights>>) {
-        let asks = rights.lock().unwrap_or_else(|e| e.into_inner()).take_asks();
-        for app_id in asks {
+        let (asks, site_asks) = {
+            let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
+            (r.take_asks(), r.take_site_asks())
+        };
+        let apps = asks.into_iter().map(|app_id| {
             let name = app_name(&app_id);
+            let summary = question_summary(&name);
+            let details = question_details(&name);
+            (app_id, name, None, summary, details)
+        });
+        // A site is named as its browser reported it, never by the page.
+        let sites = site_asks.into_iter().filter_map(|ask| {
+            let site = pap_tree::Site::parse(&ask.site)?;
+            let name = site.host().to_string();
+            let summary = site_question_summary(&name);
+            Some((
+                ask.browser,
+                name,
+                Some(ask.site),
+                summary,
+                site_question_details(),
+            ))
+        });
+        for (app_id, name, site, summary, details) in apps.chain(sites) {
             let question = PendingQuestion {
                 id: Uuid::new_v4(),
-                summary: question_summary(&name),
-                details: vec![question_details(&name)],
+                summary,
+                details: vec![details],
                 approve_label: Some(THIS_TIME.into()),
                 place: None,
             };
@@ -1083,6 +1128,7 @@ impl ComputerService {
                     app_id,
                     name,
                     rights: rights.clone(),
+                    site,
                 },
                 self.clock.now(),
             );
@@ -1112,16 +1158,22 @@ impl ComputerService {
                 result: None,
             });
         }
-        // "No": the app is hidden whole for the rest of the session.
+        // "No": the app is hidden whole for the rest of the session; a
+        // site's pages are closed.
         if let Question::Rights {
             app_id,
             name,
             rights,
+            site,
             ..
         } = &what
         {
             let mut r = rights.lock().unwrap_or_else(|e| e.into_inner());
-            if !r.grant(app_id, FIRST_USE_NO) {
+            let given = match site {
+                Some(site) => r.grant_site(site, FIRST_USE_NO),
+                None => r.grant(app_id, FIRST_USE_NO),
+            };
+            if !given {
                 return Some(Response::Done {
                     message: JOB_ENDED.into(),
                     place: None,

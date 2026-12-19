@@ -42,7 +42,7 @@ pub use access::AccessReply;
 pub use accounts::{AccountView, AccountsListReply, PasswordChangeReply};
 pub use ai::{
     AiAppChoice, AiCloudLogItem, AiEvent, AiFormality, AiKeyReply, AiNeverShowReply, AiNotesCloud,
-    AiOverviewReply, AiPapApp, AiPapReply, AiPapSwitches, AiPrefChoice, AiPrefsView,
+    AiOverviewReply, AiPapApp, AiPapReply, AiPapSite, AiPapSwitches, AiPrefChoice, AiPrefsView,
     AiPrivacyReply, AiSpendView, AiStatusView, AiTier, AiTierChoice, AiTierView, AiTone,
 };
 pub use apps::{

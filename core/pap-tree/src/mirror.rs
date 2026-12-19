@@ -928,6 +928,7 @@ struct Patch {
     relations: Option<Vec<Relation>>,
     text: Option<Option<TextInfo>>,
     row_count: Option<Option<u32>>,
+    site: Option<Option<String>>,
 }
 
 /// The string behind a ref; `None` for 0. A ref past the table is an error.
@@ -1023,6 +1024,7 @@ impl Patch {
                 .as_ref()
                 .map(|t| (*t != TextInfo::default()).then(|| t.clone())),
             row_count: n.row_count.map(|c| (c != 0).then_some(c)),
+            site: n.site_ref.map(s).transpose()?,
         })
     }
 
@@ -1045,6 +1047,7 @@ impl Patch {
             + pick(&self.role_raw, old, opt_str_cost, |o| {
                 opt_str_cost(&o.role_raw)
             })
+            + pick(&self.site, old, opt_str_cost, |o| opt_str_cost(&o.site))
             + pick(&self.name, old, String::len, |o| o.name.len())
             + pick(&self.description, old, String::len, |o| o.description.len())
             + pick(&self.value, old, value_cost, |o| value_cost(&o.value))
@@ -1108,6 +1111,9 @@ impl Patch {
         }
         if let Some(v) = self.row_count {
             n.row_count = v;
+        }
+        if let Some(v) = self.site {
+            n.site = v;
         }
     }
 }

@@ -997,10 +997,18 @@ pub enum Response {
     /// question): `rights` is a bitmask of [`pap_rights::Rights`], for this
     /// screen session or `always`. The shell, the only writer of the rights
     /// table and of `pap-rights.toml`, passes it on.
+    ///
+    /// With `site` (Task 44a), the person let Plutos read and use that site
+    /// (`https://mail.example.com`, as the browser reported it) in browser
+    /// `app_id`: the shell keeps it under `[sites]`. A site never has more
+    /// rights than its browser. An older shell ignores the field and takes
+    /// it as the browser's own grant, which the browser already has.
     PapGrant {
         app_id: String,
         rights: u8,
         until: GrantUntil,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
     },
     /// Event, just before the `NeedsApproval` of question `id`: it takes
     /// a third answer, "Always" (`ApproveAlways`), and its decline is
@@ -1027,4 +1035,8 @@ pub enum Response {
 pub struct PapReadingApp {
     pub app_id: String,
     pub name: String,
+    /// For a browser, the site of the page read (`mail.example.com`, as
+    /// people read it), so the looking dot names it (Task 44a).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }

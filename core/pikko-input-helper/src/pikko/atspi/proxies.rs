@@ -34,7 +34,8 @@ use zbus::export::futures_core::Stream;
 use zbus::{Connection, Message, MessageStream, OwnedObjectPath, OwnedVariant, Variant};
 
 use super::{
-    AtspiApp, AtspiRead, CallMiss, Changes, Fresh, NodeRef, Raw, SecureMemory, may_read_text,
+    AtspiApp, AtspiRead, CallMiss, Changes, Fresh, NodeRef, Raw, SecureMemory, is_document_role,
+    may_read_text,
 };
 
 pub const CALL_TIMEOUT: Duration = Duration::from_millis(300);
@@ -58,6 +59,7 @@ const IFACE_EDITABLE: &str = "org.a11y.atspi.EditableText";
 const IFACE_TEXT: &str = "org.a11y.atspi.Text";
 const IFACE_ACTION: &str = "org.a11y.atspi.Action";
 const IFACE_VALUE: &str = "org.a11y.atspi.Value";
+const IFACE_DOCUMENT: &str = "org.a11y.atspi.Document";
 /// At most this many characters of one object's text are read, so the value
 /// stays within the PAP mirror's per-node limit (4 bytes a character at most).
 const MAX_TEXT_CHARS: i32 = (pap_tree::MAX_VALUE_BYTES / 4) as i32;
@@ -485,6 +487,11 @@ async fn read_detail(
         .unwrap_or_default();
     let has = |i: &str| interfaces.iter().any(|x| x == i);
     raw.editable_text = has(IFACE_EDITABLE);
+    // A browser's page: its address, for its site (Task 44a). It stays in
+    // the helper.
+    if is_document_role(&raw.role) && has(IFACE_DOCUMENT) {
+        raw.doc_url = optional(doc_attributes(conn, n, CALL_TIMEOUT).await)?.flatten();
+    }
     // A field that ever was a password is one still (Task 41).
     known.mark(n, raw);
     let (actions, value) = tokio::join!(
@@ -570,6 +577,28 @@ async fn read_detail(
         }
     }
     Some(())
+}
+
+/// A document's address from `Document.GetAttributes`: Firefox names it
+/// `DocURL`, Chromium and WebKit `URI`. None when it gives neither.
+async fn doc_attributes(
+    conn: &Connection,
+    n: &NodeRef,
+    wait: Duration,
+) -> Result<Option<String>, Miss> {
+    let m = call_within(
+        conn,
+        (n.bus.as_str(), n.path.as_str()),
+        IFACE_DOCUMENT,
+        "GetAttributes",
+        &(),
+        wait,
+    )
+    .await?;
+    let attrs: HashMap<String, String> = m.body().deserialize().map_err(|_| Miss::Error)?;
+    Ok(["DocURL", "URI"]
+        .iter()
+        .find_map(|k| attrs.get(*k).filter(|v| !v.is_empty()).cloned()))
 }
 
 /// What a text field's first children say about reading its text.
@@ -1167,6 +1196,13 @@ impl AtspiRead for ZbusAtspi {
         let conn = self.conn.clone();
         self.rt
             .block_on(act_call(&conn, n, IFACE_COMPONENT, "GrabFocus", &(), wait))
+    }
+
+    fn doc_url(&mut self, n: &NodeRef, wait: Duration) -> Result<Option<String>, CallMiss> {
+        let conn = self.conn.clone();
+        self.rt
+            .block_on(doc_attributes(&conn, n, wait))
+            .map_err(CallMiss::from)
     }
 }
 

@@ -55,6 +55,12 @@ fn fragile(kept: &HashMap<NodeRef, Option<Raw>>) -> HashSet<NodeRef> {
     let mut out = HashSet::new();
     for (n, raw) in kept {
         let Some(raw) = raw else { continue };
+        // A page's address may change with nothing said (Task 44a): a
+        // document is read again each time, so its site is never stale.
+        if super::is_document_role(&raw.role) {
+            out.insert(n.clone());
+            continue;
+        }
         let texty = is_secure(&raw.role, &raw.states)
             || raw.states.iter().any(|s| s == "editable" || s == "secure")
             || raw.value.is_some()

@@ -52,6 +52,9 @@ pub const MAX_FILE: u64 = 64 * 1024;
 pub struct NeverShow {
     ids: Vec<String>,
     names: Vec<String>,
+    /// Sites never read (Task 44a), as `pap_tree::Site` writes them: the
+    /// built-in password managers' pages and the file's `sites`.
+    sites: Vec<String>,
     /// The list couldn't be read: every app is hidden.
     all: bool,
 }
@@ -61,6 +64,10 @@ impl Default for NeverShow {
         NeverShow {
             ids: BUILT_IN_IDS.map(String::from).to_vec(),
             names: BUILT_IN_NAMES.map(String::from).to_vec(),
+            sites: pap_tree::NEVER_SHOW_SITES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             all: false,
         }
     }
@@ -75,6 +82,7 @@ impl NeverShow {
         struct Raw {
             bundle_ids: Vec<String>,
             app_names: Vec<String>,
+            sites: Vec<String>,
         }
         let text = match read {
             Ok(t) => t,
@@ -89,7 +97,20 @@ impl NeverShow {
             .extend(raw.bundle_ids.into_iter().filter(|s| !s.trim().is_empty()));
         me.names
             .extend(raw.app_names.into_iter().filter(|s| !s.trim().is_empty()));
+        // A site as the person wrote it (an address will do).
+        me.sites.extend(
+            raw.sites
+                .iter()
+                .filter_map(|s| pap_tree::Site::from_url(s.trim()))
+                .map(|s| s.as_str().to_string()),
+        );
         me
+    }
+
+    /// Whether `site` (as `pap_tree::Site` writes it) is never read. A
+    /// list that couldn't be read hides every site.
+    pub fn hides_site(&self, site: &str) -> bool {
+        self.all || self.sites.iter().any(|s| s == site)
     }
 
     /// Hides every app (the list couldn't be read).

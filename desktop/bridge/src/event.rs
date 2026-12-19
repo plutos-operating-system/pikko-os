@@ -604,6 +604,11 @@ pub struct SnippetView {
 pub struct PapReadingView {
     pub app_id: String,
     pub name: String,
+    /// For a browser, the site of the page read (`mail.example.com`, as
+    /// people read it), so the dot names it (Task 44a).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub site: Option<String>,
 }
 
 /// One app window, for the command bar's Windows mode. `title` and `app`

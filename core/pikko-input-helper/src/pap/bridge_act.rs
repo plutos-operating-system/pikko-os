@@ -20,6 +20,11 @@
 //!   in, and an action of that kind, or nothing is done ([`CHANGED`]). A
 //!   look that isn't answered in time does nothing and is never clicked.
 //!   A field that is, or ever was, a password is never written.
+//! - On a browser's page (Task 44a) it also needs the `act` right the
+//!   session decided for the page's site (`BridgeBus::site_acts`; none is
+//!   no), and the page must still be that site when it looks: its address
+//!   is read again, and the node must still be inside it ([`CHANGED`]
+//!   otherwise).
 //! - An AT-SPI "yes" means the app took the request, not that it worked:
 //!   the answer is `Done` with no seq known to show it.
 //! - A call that wasn't answered in time may still happen: it is never
@@ -34,7 +39,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use pap_tree::{Mirror, Node, Risk, Role};
+use pap_tree::{Mirror, Node, Risk, Role, Site};
 use pikko_agent::computer::HelperError;
 use pikko_agent::computer::pap::{CHANGED, PapInvoke, PapInvokeOutcome};
 use pikko_agent::computer::rules::{
@@ -49,8 +54,8 @@ use super::bridge::{
 };
 use super::desktop::{Desktop, identity};
 use super::invoke::{
-    BAD_PARAMS, BUSY, Decided, LATE_HAND_OVER, NO_ACT_WORDS, PASSWORD, TIMED_OUT, app_refusal,
-    input_refusal,
+    BAD_PARAMS, BUSY, Decided, LATE_HAND_OVER, NO_ACT_SITE_WORDS, NO_ACT_WORDS, PASSWORD,
+    TIMED_OUT, app_refusal, input_refusal,
 };
 use super::sources::{ACT, Sources};
 use crate::pikko::atspi::{AtspiRead, CallMiss, NodeRef, is_secure};
@@ -92,6 +97,9 @@ pub struct BridgeJob {
     pub checked: bool,
     /// The AT-SPI window object the node was read inside.
     pub window_root: NodeRef,
+    /// On a browser's page (Task 44a): the page's document object and its
+    /// site as judged.
+    pub page: Option<(NodeRef, String)>,
     pub call: Call,
     /// How long the app has to answer.
     pub wait: Duration,
@@ -149,12 +157,29 @@ pub fn act<R: AtspiRead>(r: &mut R, job: &BridgeJob, typing: &dyn Fn() -> bool) 
     if job.call == Call::Press && is_checked(&now) != job.checked {
         return BusDone::Changed;
     }
-    // Still inside the window it was judged in.
+    // Still inside the window it was judged in, and the page.
     if job.node != job.window_root {
         match r.ancestors(&job.node, left()) {
-            Ok(up) if up.contains(&job.window_root) => {}
+            Ok(up)
+                if up.contains(&job.window_root)
+                    && job
+                        .page
+                        .as_ref()
+                        .is_none_or(|(doc, _)| *doc == job.node || up.contains(doc)) => {}
             Ok(_) => return BusDone::Changed,
             Err(CallMiss::Error) => return BusDone::Gone,
+            Err(CallMiss::Timeout) => return BusDone::Unanswered,
+        }
+    }
+    // The page is still the site judged (it may have moved on).
+    if let Some((doc, site)) = &job.page {
+        match r.doc_url(doc, left()) {
+            Ok(url)
+                if url
+                    .as_deref()
+                    .and_then(Site::from_url)
+                    .is_some_and(|s| s.as_str() == site.as_str()) => {}
+            Ok(_) | Err(CallMiss::Error) => return BusDone::Changed,
             Err(CallMiss::Timeout) => return BusDone::Unanswered,
         }
     }
@@ -301,20 +326,31 @@ pub fn plan(
     };
     let window = path.get(1).and_then(|w| desktop.window_of_node(w.id));
     let root = window.and_then(|w| desktop.bridge_root(w)).cloned();
-    let job =
-        desktop
-            .atspi_object(id)
-            .zip(window.zip(root))
-            .map(|(node, (window, window_root))| BridgeJob {
-                node,
-                window,
-                role: was.role,
-                name: was.name.clone(),
-                checked: was.states.contains(pap_tree::States::CHECKED),
-                window_root,
-                call,
-                wait: Duration::from_millis(u64::from(inv.timeout_ms)),
-            });
+    // The page it is on (Task 44a): the nearest node with a site. A page
+    // whose object isn't known gives no job (input stands in, by its rules).
+    let page = path.iter().rev().find(|n| n.site.is_some());
+    let page_job = match page {
+        Some(p) => match desktop.atspi_object(p.id) {
+            Some(doc) => Some(Some((doc, p.site.clone().unwrap_or_default()))),
+            None => None,
+        },
+        None => Some(None),
+    };
+    let job = desktop
+        .atspi_object(id)
+        .zip(window.zip(root))
+        .zip(page_job)
+        .map(|((node, (window, window_root)), page)| BridgeJob {
+            node,
+            window,
+            role: was.role,
+            name: was.name.clone(),
+            checked: was.states.contains(pap_tree::States::CHECKED),
+            window_root,
+            page,
+            call,
+            wait: Duration::from_millis(u64::from(inv.timeout_ms)),
+        });
     Ok(BridgePlan {
         risk: plutos_risk(verb, "", risk_name(&path)),
         press: index == VERB_PRESS,
@@ -401,6 +437,12 @@ pub trait BridgeBus: Send + Sync {
     async fn gate(&self, window: u32) -> Result<Gate, HelperError>;
     /// The helper's rate limit for the apps' accessibility actions.
     fn rate(&self) -> &BridgeRate;
+    /// Whether the session decided `act` for `site` (Task 44a). None
+    /// decided is no.
+    fn site_acts(&self, site: &str) -> bool {
+        let _ = site;
+        false
+    }
     /// Does `job` on the accessibility bus ([`act`]); the action began at
     /// `began` (for the person's input).
     async fn run(&self, job: BridgeJob, began: Instant) -> Result<BusDone, HelperError>;
@@ -455,6 +497,13 @@ pub async fn run(
         Gate::No(w) => return Ok(Some(PapInvokeOutcome::Refused(w))),
         Gate::Gone => return Ok(Some(PapInvokeOutcome::Gone)),
     };
+    // A page's site needs `act` too: never more than its browser, and
+    // never without its own.
+    if let Some((_, site)) = &job.page
+        && !bus.site_acts(site)
+    {
+        return Ok(Some(refused(NO_ACT_SITE_WORDS)));
+    }
     if !bus.rate().take(&app, Instant::now()) {
         return Ok(Some(refused(BUSY)));
     }

@@ -97,6 +97,11 @@ pub enum Request {
     PapRights {
         rights: std::collections::BTreeMap<String, u8>,
     },
+    /// The sites' rights the text loop decided (`InputHelper::pap_sites`,
+    /// Task 44a), on their own line.
+    PapSites {
+        sites: std::collections::BTreeMap<String, u8>,
+    },
     /// One named action (Task 17).
     PapInvoke {
         invoke: PapInvoke,
@@ -347,6 +352,7 @@ pub async fn handle(helper: &dyn InputHelper, req: Request) -> Response {
         Request::PapConfig { config } => helper.pap_config(config).await.map(|()| Response::Done),
         Request::PapEnd => helper.pap_end().await.map(|()| Response::Done),
         Request::PapRights { rights } => helper.pap_rights(rights).await.map(|()| Response::Done),
+        Request::PapSites { sites } => helper.pap_sites(sites).await.map(|()| Response::Done),
         Request::PapInvoke { invoke } => helper.pap_invoke(invoke).await.map(Response::PapInvoked),
         Request::PapFiles { query } => helper.pap_files(query).await.map(Response::PapFiles),
         Request::PapWait { cond, timeout_ms } => helper

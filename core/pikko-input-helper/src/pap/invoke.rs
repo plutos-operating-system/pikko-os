@@ -62,7 +62,7 @@ use pikko_agent::computer::rules::{
     window_app,
 };
 pub use pikko_agent::computer::rules::{
-    NO_ACT_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS, UNPROVEN_WORDS,
+    NO_ACT_SITE_WORDS, NO_ACT_WORDS, SEE_ONLY_WORDS, SETTINGS_WORDS, UNPROVEN_WORDS,
 };
 use pikko_agent::computer::{HelperError, Point};
 use serde_json::Value;
@@ -950,6 +950,114 @@ fn refusal_at(
         None => m.focus().is_some_and(|f| covered.contains(&f)),
     };
     hit.then_some(SEE_ONLY_WORDS)
+}
+
+/// Why no click or keystroke of a text-loop session may land at `at` (None
+/// for keys: the focused window's focus) on a browser's page (Task 44a):
+/// the page there is closed, or its site isn't decided with `act` in
+/// `sites`. Told by `sent`, the trees sent (newest first) and `window_of`,
+/// which compositor window a tree's window node is. Fail closed: a browser
+/// window no tree read, a closed page with no place, and keys whose focus
+/// isn't known to be outside every such page are refused. None for any
+/// other window, and when every page there may be used.
+pub fn site_refusal(
+    windows: &[CompWindow],
+    at: Option<Point>,
+    sent: &[&Mirror],
+    window_of: &dyn Fn(u64) -> Option<u32>,
+    sites: Option<&Decided>,
+    scope_of: &dyn Fn(i32) -> Option<String>,
+) -> Option<&'static str> {
+    let w = window_at(windows, at)?;
+    let browser = pap_tree::is_browser(&w.app_id)
+        || scope_of(w.pid).is_some_and(|a| pap_tree::is_browser(&a));
+    if !browser {
+        return None;
+    }
+    // The newest tree that read the window.
+    let found = sent.iter().find_map(|m| {
+        let win = m.root()?.children.iter().copied().find(|c| {
+            window_of(*c) == Some(w.id) && m.node(*c).is_some_and(|n| !n.children.is_empty())
+        })?;
+        Some((*m, win))
+    });
+    let Some((m, win)) = found else {
+        return Some(NO_ACT_SITE_WORDS);
+    };
+    let may = |n: &Node| {
+        !n.states.contains(States::HIDDEN)
+            && n.site.as_deref().is_some_and(|s| {
+                sites
+                    .and_then(|d| d.get(s))
+                    .is_some_and(|r| u32::from(*r) & ACT != 0)
+            })
+    };
+    // The window's pages: the first document on each path down.
+    let mut blocked: Vec<u64> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<u64> = m.node(win).map(|n| n.children.clone()).unwrap_or_default();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(n) = m.node(id) else { continue };
+        let page = matches!(
+            n.role,
+            pap_tree::Role::RootWebArea | pap_tree::Role::Document
+        ) || n.site.is_some();
+        if page {
+            if !may(n) {
+                blocked.push(id);
+            }
+            continue;
+        }
+        stack.extend(n.children.iter().copied());
+    }
+    if blocked.is_empty() {
+        return None;
+    }
+    let refused = match at {
+        Some(p) => blocked.iter().any(|id| {
+            m.node(*id).is_none_or(|n| {
+                n.bounds.is_none_or(|b| {
+                    p.x >= f64::from(b.x)
+                        && p.x < f64::from(b.x) + f64::from(b.w)
+                        && p.y >= f64::from(b.y)
+                        && p.y < f64::from(b.y) + f64::from(b.h)
+                })
+            })
+        }),
+        // Keys: only to a focus known to be in the window and outside
+        // every such page.
+        None => {
+            let parents: std::collections::HashMap<u64, u64> = m
+                .iter()
+                .flat_map(|p| p.children.iter().map(move |c| (*c, p.id)))
+                .collect();
+            let focus = m.focus().filter(|f| *f != win);
+            match focus {
+                None => true,
+                Some(f) => {
+                    let mut at = f;
+                    let mut in_window = false;
+                    let mut in_blocked = false;
+                    for _ in 0..=m.len() {
+                        in_blocked |= blocked.contains(&at);
+                        if at == win {
+                            in_window = true;
+                            break;
+                        }
+                        match parents.get(&at) {
+                            Some(p) => at = *p,
+                            None => break,
+                        }
+                    }
+                    !in_window || in_blocked
+                }
+            }
+        }
+    };
+    refused.then_some(NO_ACT_SITE_WORDS)
 }
 
 /// Every node of `m` that is see-only or under one.

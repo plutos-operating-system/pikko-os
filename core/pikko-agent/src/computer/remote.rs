@@ -573,6 +573,17 @@ impl InputHelper for RemoteHelper {
             other => other,
         }
     }
+    async fn pap_sites(
+        &self,
+        sites: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        match self.ask(&Request::PapSites { sites }, done).await {
+            // A helper from before sites: it reads no page by site, and
+            // agentd's gate still closes what it must.
+            Err(HelperError::Failed(w)) if w == BAD_REQUEST => Ok(()),
+            other => other,
+        }
+    }
     async fn pap_invoke(&self, invoke: PapInvoke) -> Result<PapInvokeOutcome, HelperError> {
         // The helper may wait for the app and then press: it starts no
         // input past INVOKE_INPUT_BY, well inside this wait.

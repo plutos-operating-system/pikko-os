@@ -1445,6 +1445,7 @@ fn approve_always_and_pap_grant_round_trip_and_old_lines_stay() {
         app_id: "org.example.Mail".into(),
         rights: 23,
         until: GrantUntil::Always,
+        site: None,
     };
     assert_eq!(
         json(&grant),
@@ -1458,8 +1459,42 @@ fn approve_always_and_pap_grant_round_trip_and_old_lines_stay() {
         app_id: "org.example.Mail".into(),
         rights: 23,
         until: GrantUntil::Session,
+        site: None,
     };
     assert!(json(&session).contains(r#""until":"session""#));
+}
+
+/// Task 44a: a site's grant rides on `PapGrant` with its site; a grant
+/// without one is the line every older shell knows, byte for byte.
+#[test]
+fn pap_grant_carries_a_site_and_old_lines_stay() {
+    let site = Response::PapGrant {
+        app_id: "firefox".into(),
+        rights: 23,
+        until: GrantUntil::Session,
+        site: Some("https://mail.example.com".into()),
+    };
+    let line = r#"{"type":"pap_grant","data":{"app_id":"firefox","rights":23,"until":"session","site":"https://mail.example.com"}}"#;
+    assert_eq!(json(&site), line);
+    assert_eq!(serde_json::from_str::<Response>(line).unwrap(), site);
+    let old =
+        r#"{"type":"pap_grant","data":{"app_id":"org.example.Mail","rights":23,"until":"always"}}"#;
+    match serde_json::from_str::<Response>(old).unwrap() {
+        Response::PapGrant { site, .. } => assert_eq!(site, None),
+        other => panic!("{other:?}"),
+    }
+    // The looking dot names a browser's site; an app without one is as before.
+    let reading = Response::PapReading {
+        apps: vec![PapReadingApp {
+            app_id: "firefox".into(),
+            name: "Firefox".into(),
+            site: Some("mail.example.com".into()),
+        }],
+    };
+    assert_eq!(
+        json(&reading),
+        r#"{"type":"pap_reading","data":{"apps":[{"app_id":"firefox","name":"Firefox","site":"mail.example.com"}]}}"#
+    );
 }
 
 #[test]
@@ -1523,6 +1558,7 @@ fn pap_reading_and_stop_reading_round_trip() {
         apps: vec![PapReadingApp {
             app_id: "org.example.Mail".into(),
             name: "Mail".into(),
+            site: None,
         }],
     };
     assert_eq!(

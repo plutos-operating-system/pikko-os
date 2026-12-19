@@ -11,6 +11,8 @@
 //! - [`outline_line`], [`outline_diff`] and [`compact_outline`] write what
 //!   the model reads, such as `~ [save] button "Save" enabled`; [`Refs`]
 //!   names nodes `[key]` or `[#id]` and resolves the model's refs.
+//! - [`Site`] is a web page's exact origin as its browser reports it
+//!   (Task 44a): what a page's rights go by.
 //! - [`waitfor`] reads wait-for conditions (`node save enabled`, `settled
 //!   150`) and checks them with a [`Waiter`] on every applied frame.
 
@@ -21,6 +23,7 @@ mod outline;
 mod risk;
 mod risk_words;
 mod roles;
+mod site;
 pub mod waitfor;
 
 pub use diff::{diff, fits_in_one_frame};
@@ -38,6 +41,7 @@ pub use risk::{
     risk_name, risky_list_words, wire_text,
 };
 pub use roles::{is_control, role_name};
+pub use site::{BROWSERS, NEVER_SHOW_SITES, Site, closed_frame_name, is_browser};
 pub use waitfor::{
     CANT_WAIT, Cond, Found, IdleMark, StateWord, WaitOutcome, WaitView, Waiter, parse, ref_id,
 };

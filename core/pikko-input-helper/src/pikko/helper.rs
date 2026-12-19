@@ -111,6 +111,10 @@ pub struct PikkoHelper {
     /// The apps' rights the text-loop session decided (Task 24), until
     /// `pap_end`; None: today's loop, input goes by the other rules only.
     pub(super) pap_rights: Arc<std::sync::Mutex<Option<invoke::Decided>>>,
+    /// The sites' rights the text-loop session decided (Task 44a), until
+    /// `pap_end`: a browser's page is read only with its site's `see`, and
+    /// used only with its `act`.
+    pub(super) pap_sites: Arc<std::sync::Mutex<Option<invoke::Decided>>>,
     /// Teaching marks pinned to nodes (PAP Task 32), the task that follows
     /// them while there are any, and the lock that sends one push at a time.
     teach: Arc<std::sync::Mutex<Pinned>>,
@@ -331,6 +335,7 @@ impl PikkoHelper {
             pap_config: std::sync::Mutex::new(PapConfig::default()),
             canvases: tokio::sync::Mutex::new(crate::pap::canvas::Canvases::default()),
             pap_rights: Arc::new(std::sync::Mutex::new(None)),
+            pap_sites: Arc::new(std::sync::Mutex::new(None)),
             teach: Arc::default(),
             teach_task: std::sync::Mutex::new(None),
             teach_one: Arc::default(),
@@ -914,6 +919,19 @@ impl InputHelper for PikkoHelper {
         self.end_canvases().await;
         Ok(())
     }
+    async fn pap_sites(
+        &self,
+        sites: std::collections::BTreeMap<String, u8>,
+    ) -> Result<(), HelperError> {
+        let decided: invoke::Decided = sites.into_iter().collect();
+        // From the next read, a page is read by its site's rights.
+        self.desktop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_sites(Some(decided.clone()));
+        *self.pap_sites.lock().unwrap_or_else(|e| e.into_inner()) = Some(decided);
+        Ok(())
+    }
     async fn pap_end(&self) -> Result<(), HelperError> {
         // The session is over: its teaching marks go (best effort).
         self.stop_teaching();
@@ -924,10 +942,12 @@ impl InputHelper for PikkoHelper {
         }
         // Input goes by the other rules again.
         *self.pap_rights.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.desktop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pixels_from(None);
+        *self.pap_sites.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut desktop = self.desktop.lock().unwrap_or_else(|e| e.into_inner());
+            desktop.pixels_from(None);
+            desktop.set_sites(None);
+        }
         self.end_canvases().await;
         let live = self.rings.lock().await.live.take();
         if let Some(c) = live {
@@ -1269,6 +1289,19 @@ impl BridgeBus for LiveEnv<'_> {
     fn rate(&self) -> &BridgeRate {
         &self.0.bridge_rate
     }
+    fn site_acts(&self, site: &str) -> bool {
+        // Never-show sites are never in it (agentd leaves them out), and
+        // never read either.
+        !self.0.config.never_show.hides_site(site)
+            && self
+                .0
+                .pap_sites
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|s| s.get(site))
+                .is_some_and(|r| u32::from(*r) & crate::pap::sources::ACT != 0)
+    }
     async fn run(&self, job: BridgeJob, began: Instant) -> Result<BusDone, HelperError> {
         let (atspi, linger) = (self.0.atspi.clone(), self.0.linger.clone());
         let latch = self.0.latch.clone();
@@ -1370,11 +1403,30 @@ impl perform::Surface for Live<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let sources = self.0.native.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(invoke::input_refusal_with(
+        if let Some(w) =
+            invoke::input_refusal_with(&list, &sources, at, decided.as_ref(), &proc_scope_app_id)
+        {
+            return Ok(Some(w));
+        }
+        drop(sources);
+        // A text-loop session: a browser's page by its site (Task 44a).
+        if decided.is_none() {
+            return Ok(None);
+        }
+        let sites = self
+            .0
+            .pap_sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let desktop = self.0.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = desktop.sent_trees();
+        Ok(invoke::site_refusal(
             &list,
-            &sources,
             at,
-            decided.as_ref(),
+            &sent,
+            &|id| desktop.window_of_node(id),
+            sites.as_ref(),
             &proc_scope_app_id,
         ))
     }

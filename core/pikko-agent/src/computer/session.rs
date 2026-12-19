@@ -276,9 +276,10 @@ pub enum SessionState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApprovalCard {
     /// A PNG cut from today's picture of the screen at the node's bounds,
-    /// with the same black-outs as any look, of an app whose Pixels switch
-    /// is on. Only this computer's card shows it: never a model, never a
-    /// phone.
+    /// with the same black-outs as any look. It is for the person on this
+    /// computer, so it needs no Pixels switch (that is what the assistant
+    /// may see, F19). Only this computer's card shows it, from memory: never
+    /// a model, a request, a phone, a log or the disk.
     pub picture: Option<Vec<u8>>,
     /// Lines the question adds to its details, shown everywhere: why there
     /// is no picture, or that the words on screen differ from the name.
@@ -286,11 +287,6 @@ pub struct ApprovalCard {
     /// The line a card away from this computer shows in place of the
     /// picture (`PendingQuestion::away_note`).
     pub away: Option<String>,
-}
-
-/// Why a card has no picture: the app's Pixels switch is off.
-pub fn pixels_off_words(app: &str) -> String {
-    format!("Pixels is off for {app}, so I can't show the button here.")
 }
 
 /// Why a card has no picture: anything else (no place on screen, the
@@ -1217,22 +1213,14 @@ impl Session {
 
     /// The card of a send, delete or spend question by name (Task 36):
     /// the node cut from a picture of the screen taken now, through the
-    /// same black-outs as any look, and the label check. Without its app's
-    /// Pixels switch no picture is taken; the card says so, and why there
-    /// is none when it can't be shown otherwise. It never fails the step.
+    /// same black-outs as any look, and the label check. When it can't be
+    /// shown, the card says so. It never fails the step.
     async fn approval_card(&mut self, deps: &SessionDeps, t: CardTarget) -> ApprovalCard {
         let without = |why: String| ApprovalCard {
             picture: None,
             notes: vec![why, CHECK_ON_COMPUTER.to_string()],
             away: None,
         };
-        if !may_show_pixels(deps, t.app.as_deref()) {
-            let app = t
-                .app
-                .as_deref()
-                .map_or_else(|| "this app".to_string(), app_name);
-            return without(pixels_off_words(&app));
-        }
         let Some(b) = t.bounds.filter(|b| b.w > 0 && b.h > 0) else {
             return without(CANT_SHOW_BUTTON.into());
         };
@@ -2028,7 +2016,7 @@ impl Session {
                 let target = plan
                     .as_ref()
                     .filter(|p| p.risk >= Risk::Send)
-                    .map(|p| card_target(deps, &view.mirror, p));
+                    .map(|p| card_target(&view.mirror, p));
                 let id = self.next_id;
                 self.next_id += 1;
                 self.log(format!("Asked you first: {preview}"));
@@ -2559,63 +2547,23 @@ fn click_fallback(v: &PapView, action: &ComputerAction) -> Option<Fallback> {
 }
 
 /// What a card's picture is cut from (Task 36): the node's bounds and
-/// name, whether it is a window, its window's app, and what the tree says
-/// to black out besides the helper's list.
+/// name, whether it is a window, and what the tree says to black out
+/// besides the helper's list (hidden and never-readable windows, password
+/// fields, protected panes).
 struct CardTarget {
     bounds: Option<pap_tree::RectI>,
     name: String,
     window: bool,
-    app: Option<String>,
     hide: Vec<Element>,
 }
 
-fn card_target(deps: &SessionDeps, m: &Mirror, p: &PapPlan) -> CardTarget {
+fn card_target(m: &Mirror, p: &PapPlan) -> CardTarget {
     let node = p.node.and_then(|id| m.node(id));
-    let app = p
-        .window
-        .as_ref()
-        .and_then(|(_, key)| key.as_deref()?.strip_prefix("window."))
-        .filter(|a| !a.is_empty())
-        .map(str::to_string);
-    // The tree's hidden parts and password fields, and every window of an
-    // app whose Pixels switch is off (whole, wherever it lies over the node).
-    let mut hide = hidden_elements(m);
-    if let Some(root) = m.root() {
-        for w in root.children.iter().filter_map(|c| m.node(*c)) {
-            let shown = w
-                .key
-                .as_deref()
-                .and_then(|k| k.strip_prefix("window."))
-                .is_some_and(|a| may_show_pixels(deps, Some(a)));
-            if !shown && w.bounds.is_some() {
-                let mut e = node_to_element(w, w);
-                e.secure = true;
-                hide.push(e);
-            }
-        }
-    }
     CardTarget {
         bounds: node.and_then(|n| n.bounds),
         name: node.map(|n| n.name.clone()).unwrap_or_default(),
         window: node.is_some_and(|n| n.role == Role::Window),
-        app,
-        hide,
-    }
-}
-
-/// True when an approval card may show `app`'s pixels: its Pixels switch
-/// is on (or there is no gate at all). A window with no app id: no.
-fn may_show_pixels(deps: &SessionDeps, app: Option<&str>) -> bool {
-    let rights = deps.rights.lock().unwrap_or_else(|e| e.into_inner());
-    if rights.is_open() {
-        return true;
-    }
-    match app {
-        Some(a) => matches!(
-            rights.decision(a),
-            super::pap::Decision::Decided(r) if r.contains(Rights::PIXELS)
-        ),
-        None => false,
+        hide: hidden_elements(m),
     }
 }
 

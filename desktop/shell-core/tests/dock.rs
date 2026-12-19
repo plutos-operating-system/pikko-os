@@ -8,8 +8,8 @@ use pikko_shell_core::agent::{AgentDown, AgentSignal, UNREADABLE_REPLY};
 use pikko_shell_core::appmatch::AppEntry;
 use pikko_shell_core::dock::{
     ALREADY_ANSWERED, ALREADY_UNDONE, ChatAnswer, DEFAULT_PINNED, DOCK_HEIGHT, DOCK_HOT_STRIP,
-    DockAgent, MAX_UNANSWERED, NO_ALWAYS, NOT_OFFERED, app_scope_name, canonical_pin, card_for,
-    card_text, dock_apps,
+    DockAgent, MAX_CARD_PICTURE, MAX_UNANSWERED, NO_ALWAYS, NOT_OFFERED, app_scope_name,
+    canonical_pin, card_for, card_picture_ok, card_text, dock_apps,
 };
 use pikko_shell_core::shellctl::{self, Shell1, Verb};
 use pikko_shell_core::toplevel::Toplevel;
@@ -284,6 +284,7 @@ fn answers_become_cards() {
             place: Some(Where::Device),
             always_label: None,
             decline_label: None,
+            picture: None,
         }
     );
     assert_eq!(
@@ -1058,4 +1059,63 @@ fn first_use_question_takes_always_only_when_offered() {
     assert_eq!(agent.approve_always(id(7)), Ok(()));
     assert_eq!(agent.approve_always(id(7)), Err(ALREADY_ANSWERED));
     assert_eq!(agent.approve(id(7)), Err(ALREADY_ANSWERED));
+}
+
+/// Task 36: a risky screen step's question shows what it would press. The
+/// picture comes from agentd just before its question (`QuestionPicture`),
+/// rides on that question's card only, and survives a dock made again.
+#[test]
+fn a_card_picture_rides_on_its_own_question() {
+    let mut agent = DockAgent::default();
+    let ask = |n: u128| Response::NeedsApproval {
+        id: id(n),
+        summary: "Send now on \"Save\"".into(),
+        details: vec![],
+        not_run: vec![],
+        approve_label: Some("Click".into()),
+        place: Some(Where::Cloud),
+    };
+    let png = "iVBORw0KGgoAAAANSUhEUg+/=".to_owned();
+    let pic = AgentSignal::Event(Response::QuestionPicture {
+        id: id(7),
+        png_base64: png.clone(),
+    });
+    assert_eq!(agent.on_signal(&pic), None, "no card of its own");
+    match agent.on_signal(&AgentSignal::Event(ask(7))) {
+        Some(AgentCard::NeedsApproval { picture, .. }) => {
+            assert_eq!(picture.as_deref(), Some(png.as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Another question has none.
+    match agent.on_signal(&AgentSignal::Event(ask(8))) {
+        Some(AgentCard::NeedsApproval { picture: None, .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    // A dock page made again gets it again.
+    let again = agent.replay();
+    assert!(
+        again.iter().any(|e| matches!(e,
+            pikko_bridge::Event::AgentCardPushed(AgentCard::NeedsApproval { id: i, picture: Some(p), .. })
+                if *i == id(7) && *p == png)),
+        "{again:?}"
+    );
+    // Anything but base64 text, or too long, is left out.
+    for bad in [
+        "<img src=x onerror=alert(1)>".to_owned(),
+        "data:image/png;base64,AAAA".to_owned(),
+        String::new(),
+        "A".repeat(MAX_CARD_PICTURE + 1),
+    ] {
+        let mut agent = DockAgent::default();
+        agent.on_signal(&AgentSignal::Event(Response::QuestionPicture {
+            id: id(9),
+            png_base64: bad.clone(),
+        }));
+        match agent.on_signal(&AgentSignal::Event(ask(9))) {
+            Some(AgentCard::NeedsApproval { picture: None, .. }) => {}
+            other => panic!("{bad:.40}: {other:?}"),
+        }
+    }
+    assert!(card_picture_ok(&"A".repeat(MAX_CARD_PICTURE)));
 }

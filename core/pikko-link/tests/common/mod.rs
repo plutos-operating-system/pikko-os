@@ -5,7 +5,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pikko_agent::ipc::{PendingQuestion, Request, Response, Settled, StatusInfo, Where};
+use pikko_agent::ipc::{
+    CHECK_ON_COMPUTER, PendingQuestion, Request, Response, Settled, StatusInfo, Where,
+};
 use pikko_agent::secrets::MemoryStore;
 use pikko_link::link::{Config, Link};
 use pikko_link::store::Store;
@@ -51,6 +53,7 @@ impl FakeAgentd {
             details: details.iter().map(|s| s.to_string()).collect(),
             approve_label: Some("Do it".into()),
             place: Some(Where::Device),
+            away_note: None,
         };
         self.questions.lock().unwrap().push(q.clone());
         let _ = self.events.send(Response::Question {
@@ -61,6 +64,37 @@ impl FakeAgentd {
             expires_in_secs: 600,
         });
         q.id
+    }
+}
+
+impl FakeAgentd {
+    /// Raises a risky screen step's question the way agentd does: the
+    /// picture for the computer's own card (`QuestionPicture`), then the
+    /// `Question` event. The question's `away_note` is the line for a
+    /// phone. Returns its id and the picture's base64 text.
+    pub fn raise_with_picture(&self, summary: &str) -> (Uuid, String) {
+        let q = PendingQuestion {
+            id: Uuid::new_v4(),
+            summary: summary.into(),
+            details: vec![],
+            approve_label: Some("Click".into()),
+            place: Some(Where::Cloud),
+            away_note: Some(CHECK_ON_COMPUTER.into()),
+        };
+        self.questions.lock().unwrap().push(q.clone());
+        let png = "iVBORw0KGgoAAAANSUhEUgTHEBUTTONITSELF".to_string();
+        let _ = self.events.send(Response::QuestionPicture {
+            id: q.id,
+            png_base64: png.clone(),
+        });
+        let _ = self.events.send(Response::Question {
+            id: q.id,
+            summary: q.summary,
+            approve_label: q.approve_label,
+            place: q.place,
+            expires_in_secs: 600,
+        });
+        (q.id, png)
     }
 }
 
@@ -166,6 +200,7 @@ pub fn spawn_agentd() -> FakeAgentd {
                                 details: vec!["old.iso".into()],
                                 approve_label: Some("Delete".into()),
                                 place: Some(Where::Device),
+                                away_note: None,
                             };
                             questions.lock().unwrap().push(q.clone());
                             let _ = events.send(Response::Question {

@@ -1571,3 +1571,181 @@ fn the_rights_switches_are_refused_in_any_loop_and_the_rest_of_settings_is_as_be
         Verdict::Allow
     );
 }
+
+// ---- approval cards show the real button (Task 36) -----------------------------
+
+use base64::Engine as _;
+use pikko_agent::computer::session::{CANT_SHOW_BUTTON, pixels_off_words};
+use pikko_agent::ipc::CHECK_ON_COMPUTER;
+
+const MAIL_WITH_PIXELS: &str = "[apps.\"org.example.Mail\"]\nsee = true\nsee_text = true\nact = true\npixels = true\nteach = true\n";
+
+/// Mail (0,0 100x75) with "Send" (6, at 80,10 40x20, `mail.send`), half
+/// over Notes (100,0 100x75, built in: its Pixels switch is off).
+fn card_desk() -> Mirror {
+    let nodes = vec![
+        Node {
+            key: Some("desktop".into()),
+            children: vec![2, 30],
+            bounds: rect(0, 0, 200, 150),
+            ..Node::new(1, Role::Desktop)
+        },
+        Node {
+            key: Some(format!("window.{MAIL}")),
+            name: "Practice Mail".into(),
+            bounds: rect(0, 0, 100, 75),
+            children: vec![6],
+            ..Node::new(2, Role::Window)
+        },
+        Node {
+            bounds: rect(80, 10, 40, 20),
+            actions: vec![1, 100],
+            ..node(6, Role::Button, "Send")
+        },
+        Node {
+            key: Some(format!("window.{NOTES}")),
+            name: "Notes".into(),
+            bounds: rect(100, 0, 100, 75),
+            children: vec![31],
+            ..Node::new(30, Role::Window)
+        },
+        Node {
+            bounds: rect(110, 10, 40, 20),
+            actions: vec![1],
+            ..node(31, Role::Button, "New note")
+        },
+    ];
+    let mut m = Mirror::from_tree(0, 1, nodes, Some(6));
+    m.set_actions(vec![pap_tree::Action {
+        index: 100,
+        id: "mail.send".into(),
+        label: "Send".into(),
+        params: vec![],
+        risk: pap_tree::Risk::Send,
+        undo: pap_tree::UndoKind::None,
+        shortcut: None,
+    }]);
+    m
+}
+
+fn screen_px(x: u32, y: u32) -> Rgba<u8> {
+    Rgba([(x % 200) as u8 + 30, (y % 100) as u8 + 60, 200, 255])
+}
+
+fn send_by_name() -> Value {
+    json!({ "node": "#6", "action": "mail.send" })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_never_shows_an_app_whose_pixels_are_off() {
+    let r = rig(true, gate(Some(MAIL_WITH_PIXELS)));
+    r.helper.push_pap(snap(&card_desk(), 10));
+    let mut s = session();
+    let st = step(&r, &mut s, ACT, send_by_name()).await;
+    assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
+    let card = s.card().expect("a send shows what it would press");
+    let png = card.picture.as_deref().expect("Mail's Pixels switch is on");
+    let img = image::load_from_memory_with_format(png, ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (40, 20));
+    for (x, y, p) in img.enumerate_pixels() {
+        if x < 20 {
+            assert_eq!(*p, screen_px(80 + x, 10 + y), "Mail at {x},{y}");
+        } else {
+            assert_eq!(*p, Rgba([0, 0, 0, 255]), "Notes at {x},{y}");
+        }
+    }
+    // Without Mail's switch the card shows nothing of it, and says so.
+    let r = rig(true, gate(Some(MAIL_SAVED)));
+    r.helper.push_pap(snap(&card_desk(), 10));
+    let mut s = session();
+    step(&r, &mut s, ACT, send_by_name()).await;
+    let card = s.card().expect("a card");
+    assert_eq!(card.picture, None);
+    assert_eq!(
+        card.notes,
+        vec![
+            pixels_off_words(&app_name(MAIL)),
+            CHECK_ON_COMPUTER.to_string()
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn this_device_only_takes_no_picture_for_a_card() {
+    let mut r = rig(true, gate(Some(MAIL_WITH_PIXELS)));
+    r.deps.pictures = false;
+    r.helper.push_pap(snap(&card_desk(), 10));
+    let mut s = session();
+    let st = step(&r, &mut s, ACT, send_by_name()).await;
+    assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
+    let card = s.card().expect("a card");
+    assert_eq!(card.picture, None);
+    assert_eq!(
+        card.notes,
+        vec![CANT_SHOW_BUTTON.to_string(), CHECK_ON_COMPUTER.to_string()]
+    );
+    assert_eq!(r.helper.captures(), 0, "no picture is ever taken");
+}
+
+/// The card's picture goes to this computer's card alone: an event just
+/// before its question, never in the question itself (what `Pending` and
+/// `QuestionDetails` answer, and so what pikko-link shows a phone), and
+/// never to the model. A phone's card gets the line instead.
+#[tokio::test]
+async fn crop_never_goes_to_phone_or_model() {
+    let s = svc(Some(MAIL_WITH_PIXELS));
+    s.computer.set_label_check(None);
+    let mut rx = s.events.subscribe();
+    s.helper.push_pap(snap(&card_desk(), 10));
+    s.model.push(ACT, send_by_name());
+    let ask = s.computer.start("Send the draft".into(), false).await;
+    s.computer.approve(approval_id(&ask)).await.expect("ours");
+    until("the send question", || s.computer.pending().len() == 1).await;
+    let q = s.computer.pending().remove(0);
+    assert!(q.summary.contains("Send"), "{}", q.summary);
+    assert!(q.details.is_empty(), "{:?}", q.details);
+    assert_eq!(q.away_note.as_deref(), Some(CHECK_ON_COMPUTER));
+    // The events: the picture, then the question it belongs to.
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    let at = |want: &dyn Fn(&Response) -> bool| events.iter().position(want);
+    let pic = at(&|e| matches!(e, Response::QuestionPicture { id, .. } if *id == q.id))
+        .expect("the picture event");
+    let asked = at(&|e| matches!(e, Response::NeedsApproval { id, .. } if *id == q.id))
+        .expect("the question");
+    assert!(pic < asked, "the picture comes first");
+    let Response::QuestionPicture { png_base64, .. } = &events[pic] else {
+        unreachable!()
+    };
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(png_base64)
+        .unwrap();
+    let img = image::load_from_memory_with_format(&png, ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (40, 20));
+    // Nowhere else: not in any other event, not in the question as any
+    // client (a phone included) reads it.
+    for (i, e) in events.iter().enumerate() {
+        if i != pic {
+            let line = serde_json::to_string(e).unwrap();
+            assert!(!line.contains(png_base64.as_str()), "{line}");
+        }
+    }
+    let listed = serde_json::to_string(&Response::Pending(s.computer.pending())).unwrap();
+    assert!(!listed.contains(png_base64.as_str()));
+    assert!(!listed.contains("iVBOR"), "no PNG at all");
+    let one = serde_json::to_string(&s.computer.pending_one(q.id)).unwrap();
+    assert!(!one.contains("iVBOR"));
+    // Never the model's.
+    for c in s.model.calls() {
+        assert_ne!(c.picture.as_ref(), Some(&png));
+        assert_ne!(c.png, png);
+    }
+    s.computer.decline(q.id).expect("ours");
+    until("the session to end", || !s.computer.session_active()).await;
+}

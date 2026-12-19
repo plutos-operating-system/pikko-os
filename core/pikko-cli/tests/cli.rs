@@ -285,6 +285,7 @@ fn two_questions() -> (uuid::Uuid, uuid::Uuid, Response) {
         details: d.iter().map(|x| x.to_string()).collect(),
         approve_label: None,
         place: None,
+        away_note: None,
     };
     (
         a,

@@ -1418,3 +1418,362 @@ async fn an_old_helper_cant_show_marks() {
         Err(HelperError::Failed(CANT_TEACH.into()))
     );
 }
+
+// ------------------------------------------- approval cards show the real button (Task 36)
+
+use std::sync::Mutex;
+
+use pikko_agent::computer::pap::rights::app_name;
+use pikko_agent::computer::pap::{LabelCheck, MISMATCH, PapRights, TesseractCheck, label_says};
+use pikko_agent::computer::session::{CANT_SHOW_BUTTON, pixels_off_words};
+use pikko_agent::ipc::CHECK_ON_COMPUTER;
+
+/// The card tests' screen: 800x600, every pixel saying where it is.
+fn screen_px(x: u32, y: u32) -> Rgba<u8> {
+    Rgba([(x % 251) as u8, (y % 241) as u8, 77, 255])
+}
+
+fn screen_png() -> Vec<u8> {
+    let img = RgbaImage::from_fn(800, 600, screen_px);
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+/// `rig()` on the 800x600 screen.
+fn card_rig() -> Rig {
+    let helper = Arc::new(FakeHelper::new());
+    helper.set_screens(vec![Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+    }]);
+    helper.push_step(
+        vec![],
+        Capture {
+            png: screen_png(),
+            origin: Point { x: 0.0, y: 0.0 },
+            scale: 1.0,
+        },
+    );
+    let model = Arc::new(FakeVisionModel::new());
+    let mut deps = SessionDeps::new(helper.clone(), model.clone());
+    deps.clock = Arc::new(FakeClock::new());
+    Rig {
+        helper,
+        model,
+        deps,
+    }
+}
+
+/// A session the person said yes to, shown `m`.
+fn session_on(m: Mirror) -> Session {
+    let mut s = Session::new("Practice");
+    let SessionState::WaitingApproval { id, .. } = s.state().clone() else {
+        panic!("a new session waits for a yes");
+    };
+    s.approve(id);
+    s.show_tree(m);
+    s
+}
+
+fn decoded(png: &[u8]) -> RgbaImage {
+    image::load_from_memory_with_format(png, ImageFormat::Png)
+        .unwrap()
+        .to_rgba8()
+}
+
+/// The practice app's saved rights: seen, read and used, and Pixels as
+/// `pixels` says.
+fn rights_with_pixels(pixels: bool) -> Arc<Mutex<PapRights>> {
+    let text = format!(
+        "[apps.\"{APP}\"]\nsee = true\nsee_text = true\nact = true\npixels = {pixels}\nteach = true\n"
+    );
+    Arc::new(Mutex::new(PapRights::from_text(
+        Some(&text),
+        NeverShow::default(),
+    )))
+}
+
+/// A label check that answers `text` and keeps what it was given.
+struct Reads {
+    text: Option<&'static str>,
+    given: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Reads {
+    fn new(text: Option<&'static str>) -> Arc<Reads> {
+        Arc::new(Reads {
+            text,
+            given: Mutex::new(Vec::new()),
+        })
+    }
+    fn calls(&self) -> usize {
+        self.given.lock().unwrap().len()
+    }
+}
+
+impl LabelCheck for Reads {
+    fn read(&self, png: &[u8]) -> Option<String> {
+        self.given.lock().unwrap().push(png.to_vec());
+        self.text.map(str::to_string)
+    }
+}
+
+async fn ask_send_on_save(r: &Rig, s: &mut Session) -> u64 {
+    // `mail.send` on "Save": a send, whatever the app calls it.
+    let st = step(r, s, ACT, act("#8", "mail.send")).await;
+    let SessionState::WaitingApproval { id, .. } = st else {
+        panic!("expected a question, got {st:?}");
+    };
+    id
+}
+
+#[tokio::test]
+async fn send_card_carries_local_crop() {
+    let r = card_rig();
+    let mut s = session_on(tree());
+    let id = ask_send_on_save(&r, &mut s).await;
+    let card = s.card().expect("a send shows what it would press").clone();
+    // "Save" at 120,10 100x40, exactly as it is on screen.
+    let img = decoded(card.picture.as_deref().expect("its picture"));
+    assert_eq!(img.dimensions(), (100, 40));
+    for (x, y, p) in img.enumerate_pixels() {
+        assert_eq!(*p, screen_px(120 + x, 10 + y), "at {x},{y}");
+    }
+    // Cut from today's picture of the screen, taken for the card.
+    assert_eq!(r.helper.captures(), 2, "the step's look, then the card's");
+    // A phone's card says where to look instead.
+    assert_eq!(card.away.as_deref(), Some(CHECK_ON_COMPUTER));
+    assert!(card.notes.is_empty(), "{:?}", card.notes);
+    assert!(r.helper.invokes().is_empty(), "nothing before the yes");
+    // The answer takes the card away.
+    s.approve(id);
+    assert!(s.card().is_none());
+
+    // An app verb and a delete show one too; a press that doesn't ask has none.
+    let mut s = session_on(tree());
+    step(&r, &mut s, VERB, verb(None, "mail.send_now")).await;
+    assert!(
+        s.card().and_then(|c| c.picture.as_ref()).is_some(),
+        "send now"
+    );
+    let mut s = session_on(tree());
+    let st = step(&r, &mut s, VERB, verb(Some("#2"), "mail.discard")).await;
+    assert!(matches!(st, SessionState::WaitingApproval { .. }), "{st:?}");
+    let window = decoded(s.card().unwrap().picture.as_deref().unwrap());
+    assert_eq!(window.dimensions(), (320, 240), "the window, made small");
+    let mut s = session_on(tree());
+    let st = step(&r, &mut s, ACT, act("#7", "press")).await;
+    assert_eq!(st, SessionState::Running);
+    assert!(s.card().is_none());
+}
+
+#[tokio::test]
+async fn crop_has_the_same_black_outs_as_any_look() {
+    let r = card_rig();
+    // "Save" moved over the password field (10,60 200x30).
+    let mut s = session_on(tree_with(|nodes| {
+        nodes.iter_mut().find(|n| n.id == 8).unwrap().bounds = rect(10, 55, 220, 40);
+    }));
+    ask_send_on_save(&r, &mut s).await;
+    let img = decoded(s.card().unwrap().picture.as_deref().unwrap());
+    assert_eq!(img.dimensions(), (220, 40));
+    for (x, y, p) in img.enumerate_pixels() {
+        let in_password = x < 200 && (5..35).contains(&y);
+        if in_password {
+            assert_eq!(*p, Rgba([0, 0, 0, 255]), "password at {x},{y}");
+        } else if x > 200 || y < 5 || y > 35 {
+            assert_eq!(*p, screen_px(10 + x, 55 + y), "at {x},{y}");
+        }
+    }
+}
+
+/// The founder's rule for this task: a card never shows an app whose
+/// Pixels switch is off. It says so and keeps to the name. With the switch
+/// on, the picture comes from today's capture of the screen.
+#[tokio::test]
+async fn crop_needs_the_pixels_right_and_says_so() {
+    let mut r = card_rig();
+    r.deps.rights = rights_with_pixels(false);
+    let mut s = session_on(tree());
+    let id = ask_send_on_save(&r, &mut s).await;
+    let card = s.card().expect("a card").clone();
+    assert_eq!(card.picture, None, "no picture of an app without Pixels");
+    assert_eq!(
+        card.notes,
+        vec![
+            pixels_off_words(&app_name(APP)),
+            CHECK_ON_COMPUTER.to_string()
+        ]
+    );
+    assert_eq!(card.away, None, "the lines already say it, everywhere");
+    assert_eq!(r.helper.captures(), 1, "no picture is taken for the card");
+    let SessionState::WaitingApproval { preview, .. } = s.state().clone() else {
+        panic!("still asking");
+    };
+    assert!(preview.contains("Save"), "the name only: {preview}");
+    s.decline(id);
+
+    r.deps.rights = rights_with_pixels(true);
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    assert!(s.card().unwrap().picture.is_some());
+    assert_eq!(r.helper.captures(), 3, "this step's look, then the card's");
+    // A window no app owns: no.
+    let mut s = session_on(tree_with(|nodes| nodes[1].key = None));
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap();
+    assert_eq!(card.picture, None);
+    assert_eq!(card.notes[0], pixels_off_words("this app"));
+}
+
+/// A node with no place on the picture: no picture, said plainly. ("This
+/// device only" takes none either: `computer_pap_rights`, in the text loop.)
+#[tokio::test]
+async fn no_picture_of_a_node_off_screen() {
+    let r = card_rig();
+    let mut s = session_on(tree_with(|nodes| {
+        nodes.iter_mut().find(|n| n.id == 8).unwrap().bounds = rect(2000, 2000, 50, 20);
+    }));
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap();
+    assert_eq!(card.picture, None);
+    assert_eq!(
+        card.notes,
+        vec![CANT_SHOW_BUTTON.to_string(), CHECK_ON_COMPUTER.to_string()]
+    );
+    assert_eq!(card.away, None);
+}
+
+#[tokio::test]
+async fn crop_never_goes_to_the_model() {
+    let r = card_rig();
+    let mut s = session_on(tree());
+    let id = ask_send_on_save(&r, &mut s).await;
+    let crop = s.card().unwrap().picture.clone().unwrap();
+    s.approve(id);
+    // The yes: invoked (the helper's default answer is done).
+    s.step(&r.deps).await;
+    assert_eq!(r.helper.invokes().len(), 1);
+    r.model.push(ACT, act("#7", "press"));
+    s.step(&r.deps).await;
+    let calls = r.model.calls();
+    assert!(calls.len() >= 2, "{}", calls.len());
+    for c in &calls {
+        assert_ne!(c.png, crop);
+        assert_ne!(c.picture.as_ref(), Some(&crop));
+        let words = format!("{} {:?} {:?}", c.outline, c.history, c.turns);
+        assert!(!words.contains("iVBOR"), "no picture in its words");
+    }
+    assert!(logs(&s).iter().all(|l| !l.contains("iVBOR")));
+}
+
+#[tokio::test]
+async fn label_mismatch_adds_warning() {
+    let mut r = card_rig();
+    let lie = Reads::new(Some("Delete  all\nmail"));
+    r.deps.label_check = Some(lie.clone());
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap().clone();
+    assert_eq!(card.notes, vec![MISMATCH.to_string()]);
+    assert_eq!(
+        MISMATCH,
+        "The button on screen doesn't say what the app told me. Check before you approve."
+    );
+    assert!(card.picture.is_some(), "the picture stays");
+    assert_eq!(lie.calls(), 1);
+    // It read the card's own picture (grown for reading).
+    let read = decoded(&lie.given.lock().unwrap()[0]);
+    assert_eq!(read.dimensions(), (200, 80));
+
+    // The same words, any case and spacing: no warning.
+    let truth = Reads::new(Some("  SAVE \n"));
+    r.deps.label_check = Some(truth.clone());
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    assert!(s.card().unwrap().notes.is_empty());
+    // A window's name is its title: not checked.
+    let mut s = session_on(tree());
+    step(&r, &mut s, VERB, verb(Some("#2"), "mail.discard")).await;
+    assert!(s.card().unwrap().notes.is_empty());
+    assert_eq!(truth.calls(), 1, "the window wasn't read");
+
+    assert!(label_says("Send  NOW", "send now"));
+    assert!(label_says("anything", "   "));
+    assert!(!label_says("Save", "Send"));
+}
+
+#[tokio::test]
+async fn no_tesseract_no_check_no_warning() {
+    assert!(TesseractCheck::at(std::path::Path::new("/nonexistent/tesseract")).is_none());
+    // No check at all.
+    let r = card_rig();
+    assert!(r.deps.label_check.is_none());
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    let card = s.card().unwrap();
+    assert!(card.picture.is_some());
+    assert!(card.notes.is_empty());
+    // A check that couldn't read: no warning either.
+    let mut r = card_rig();
+    let blind = Reads::new(None);
+    r.deps.label_check = Some(blind.clone());
+    let mut s = session_on(tree());
+    ask_send_on_save(&r, &mut s).await;
+    assert!(s.card().unwrap().notes.is_empty());
+    assert_eq!(blind.calls(), 1);
+}
+
+/// A stand-in for tesseract at `dir/tesseract`, running `body` (sh).
+#[cfg(unix)]
+fn fake_tesseract(dir: &std::path::Path, body: &str) -> TesseractCheck {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = dir.join("tesseract");
+    {
+        let mut f = std::fs::File::create(&bin).unwrap();
+        writeln!(f, "#!/bin/sh\n{body}").unwrap();
+        f.sync_all().unwrap();
+    }
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    TesseractCheck::at(&bin).expect("a file")
+}
+
+/// Reads with `check`, again if the system said the new file was busy.
+#[cfg(unix)]
+fn read_with(check: &TesseractCheck, png: &[u8]) -> Option<String> {
+    for _ in 0..5 {
+        if let Some(t) = check.read(png) {
+            return Some(t);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    None
+}
+
+#[cfg(unix)]
+#[test]
+fn tesseract_runs_with_fixed_args_no_environment_and_a_time_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let echo = fake_tesseract(
+        dir.path(),
+        "/bin/cat > /dev/null\necho \"$@|$HOME|$OMP_THREAD_LIMIT\"",
+    );
+    assert_eq!(
+        read_with(&echo, b"png").as_deref(),
+        Some("stdin stdout --psm 6||1\n")
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let slow = fake_tesseract(dir.path(), "exec /bin/sleep 5")
+        .with_timeout(std::time::Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    assert_eq!(slow.read(b"png"), None, "too slow: no read");
+    assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    let dir = tempfile::tempdir().unwrap();
+    let failed = fake_tesseract(dir.path(), "echo Save; exit 1");
+    assert_eq!(failed.read(b"png"), None, "a failed read is no read");
+}

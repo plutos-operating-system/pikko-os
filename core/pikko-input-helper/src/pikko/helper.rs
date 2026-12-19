@@ -101,7 +101,7 @@ pub struct PikkoHelper {
     /// AT-SPI reader listens to the apps' events meanwhile, and only then.
     listening: Arc<std::sync::atomic::AtomicBool>,
     /// The PAP desktop tree's ids and the trees sent lately (Task 4).
-    desktop: Arc<std::sync::Mutex<Desktop>>,
+    pub(super) desktop: Arc<std::sync::Mutex<Desktop>>,
     /// agentd's `[pap]` values, from its last `PapConfig`.
     // Kept now, read from Task 29 (the settle stage) and Task 35 (canvases).
     pub(super) pap_config: std::sync::Mutex<PapConfig>,
